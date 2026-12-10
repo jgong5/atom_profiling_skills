@@ -74,7 +74,7 @@ def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
     with pytest.raises(H.spec.SpecError) as e:
         H.spec.parse({**tomllib.loads(H.spec.dump(bad)), "sweep": {"concurrency": [2]}})
     text = str(e.value)
-    assert "[run] mode = 'attach': one of observe" in text and "[record] unknown key 'bogus'" in text
+    assert "[run] unknown key 'mode'" in text and "[record] unknown key 'bogus'" in text
     assert "unknown table or key 'sweep'" in text and "[[server]] s: unknown key 'launch'" in text
     with pytest.raises(H.spec.SpecError, match="needs authority"):
         H.spec.parse({**tomllib.loads(H.spec.dump(d)), "gate": {"confirm": "given"}})
@@ -166,6 +166,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert rc == 0, out
         assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
         assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
+        assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
         assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out
         assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
         assert aiperf.wait(timeout=60) == 0

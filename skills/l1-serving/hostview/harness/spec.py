@@ -27,7 +27,7 @@ NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")
 RESERVED_HOSTS = ("scrape",)  # the scraper's record label in <run>/agent/
 
 DEFAULTS: dict[str, dict] = {
-    "run": {"dir": "atomprof_runs/sysprof-{utc}", "mode": "observe", "analyze": "after", "spans_root": "",
+    "run": {"dir": "atomprof_runs/sysprof-{utc}", "analyze": "after", "spans_root": "",
             "shared_fs": True, "python": "python3"},
     "gate": {"confirm": "ask", "authority": ""},
     "record": {"roles": "", "austin": "", "rates": "pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50",
@@ -35,7 +35,7 @@ DEFAULTS: dict[str, dict] = {
                "gpuclk": True, "tail_s": 30.0, "cut": "auto", "title_prefix": "ATOM", "watch": ""},
     "load": {"node": "", "url": "", "aiperf": ["aiperf"], "duration_s": 1200.0, "poll_s": 5.0},
 }
-CHOICES = {("run", "mode"): ("observe",), ("run", "analyze"): ("after", "off"), ("gate", "confirm"): ("ask", "given"),
+CHOICES = {("run", "analyze"): ("after", "off"), ("gate", "confirm"): ("ask", "given"),
            ("record", "node_telemetry"): ("host", "container", "off")}
 KEYS = {
     "host": {"name", "exec", "python", "run_dir", "sysfs", "procfs"},

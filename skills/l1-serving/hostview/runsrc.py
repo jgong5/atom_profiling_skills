@@ -49,7 +49,7 @@ class Node:
     virt: int = 0
     name: str = ""  # the run's [[node]] name (its sysprof/<name>/ dir); its host when not given
     gpus: tuple[str, ...] = ()  # PCI ids or ROCR UUIDs
-    gpu_source: str = ""  # spec | kfd | host-all | unidentified
+    gpu_source: str = ""  # spec | host-all | unidentified
 
     def __post_init__(self) -> None:
         self.short = self.host.rsplit("-", 1)[-1]
