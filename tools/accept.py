@@ -365,9 +365,11 @@ def check_overview(out) -> list:
     try:
         html = (out / "overview.html").read_text(encoding="utf-8")
         # html.parser before 3.12.12 ends a <style> at `</ style>` or `</style\v>`, which a browser
-        # does not, and raises on `<![foo[`: refuse both, and blank them so every html.parser reads text
-        # (a space, as deleting them can join their neighbours into a new one).
-        odd = r"</(?![a-z][a-z0-9]*>)|<!\[(?!CDATA\[)"
+        # does not, and raises on `<![foo[`. A browser ends a comment opened `<!-->` or `<!--->` at that
+        # `>`; html.parser does so only from 3.12.12 and only when no `-->` follows. Refuse all three, and
+        # blank them so every html.parser reads text (a space, as deleting them can join their neighbours
+        # into a new one).
+        odd = r"</(?![a-z][a-z0-9]*>)|<!\[(?!CDATA\[)|<!---?>"
         page.refused += [repr(m[:40]) for m in re.findall(f"(?:{odd}).*", html)]
         page.feed(re.sub(odd, " ", html))
         page.close()

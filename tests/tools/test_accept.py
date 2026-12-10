@@ -322,6 +322,8 @@ BROKEN_PAGES = [
      LOADS + "<style> holds '\"()/'"),
     (page_edit("</html>", "</html><style>body{background:url(https://example.com/a.png)}"),
      LOADS + "unparsed at end of file 'body{background:url(https://example.com/'"),
+    (page_edit("</html>", "</html><!--><style>body{background:url(https://example.com/a.png)}"),
+     LOADS + "'<!--><style>body{background:url(https://', unparsed at end of file 'body{background:url(https://example.com/'"),
     *((in_svg(f'<rect {attr}="url(https://example.com/a.svg#x)"></rect>'),
        LOADS + f"<rect {attr}='url(https://example.com/a.svg#x)'>")
       for attr in ("fill", "stroke", "style", "filter", "mask", "clip-path", "transform")),
@@ -330,7 +332,10 @@ BROKEN_PAGES = [
     (in_svg('<circle href="../x"></circle>'), LOADS + "<circle href='../x'>"),
     *((page_edit("</h1>", f"</h1>{markup}"), LOADS + refused) for markup, refused in [
         ("<style/>body{background:url(https://example.com/a.png)}</style>", "<style/>"),
-        ("<!--><img src=https://example.com/a.png><!-- -->", "'<!--><img src=https://example.com/a.png>'"),
+        ("<!--><img src=https://example.com/a.png><!-- -->",
+         "'<!--><img src=https://example.com/a.png>', <img>, <img src='https://example.com/a.png'>, '<!-- '"),
+        ("<!---><img src=https://example.com/a.png>",
+         "'<!---><img src=https://example.com/a.png', <img>, <img src='https://example.com/a.png'>"),
         ("<![CDATA[><img src=https://example.com/a.png>]]>", "'<![CDATA[><img src=https://example.com/a'"),
         ('<?xml-stylesheet href="https://example.com/a.css"?>', "'<?xml-stylesheet href=\"https://example.c'"),
         ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'"),
@@ -346,15 +351,6 @@ def test_broken_overview_fails_with_one_line(overview_runs, tmp_path, edit, expe
     out = generate(tmp_path, all_runs(overview_runs))
     edit(out, overview_runs)
     assert accept_overview(out) == (1, [expected])
-
-
-def test_overview_ending_in_a_comment_then_a_style_fails_with_one_line(overview_runs, tmp_path):
-    out = generate(tmp_path, all_runs(overview_runs))
-    page_edit("</html>", "</html><!--><style>body{background:url(https://example.com/a.png)}")(out, overview_runs)
-    code, lines = accept_overview(out)
-    # html.parser 3.12.12 and later also refuse the `<!-->` as an empty comment; 3.12.11 reads it as text.
-    assert code == 1 and len(lines) == 1, lines
-    assert lines[0].startswith(LOADS) and lines[0].endswith("unparsed at end of file 'body{background:url(https://example.com/'")
 
 
 def test_overview_naming_a_sysprof_run_fails_with_one_line(overview_runs, tmp_path):
