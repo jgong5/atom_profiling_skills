@@ -294,8 +294,9 @@ def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsy
     srv = hf.start_server(env["tree"], port, tmp_path / "srv.log",
                           kv=json.dumps({"kv_connector": "mooncake", "kv_role": "kv_consumer"}))
     try:
-        d = hf.fast(env["runs"], env["t"], servers=[{"name": "p", "role": "prefill",
-                                                     "url": f"http://127.0.0.1:{port}"}])
+        gpus = str(hf.fake_gpus(tmp_path / "gpus"))
+        d = hf.fast(env["runs"], env["t"], hosts=[{"name": "A", "exec": [], "sysfs": gpus}],
+                    servers=[{"name": "p", "role": "prefill", "url": f"http://127.0.0.1:{port}"}])
         assert H.cli.main(["observe", str(hf.write(tmp_path / "c.toml", d)), "--point", "C2"]) == 1
         assert "[REFUSED] p role: spec prefill, argv decode: refused" in capsys.readouterr().out
     finally:
