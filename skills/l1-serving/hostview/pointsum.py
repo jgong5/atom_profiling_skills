@@ -26,9 +26,10 @@ Fields and their sources:
                      the same rule without the file); req_s = those records / the window
   events             over each server's log slice, in the window on the log's clock: kv_transfer, the requests
                      l1_timeline.failures counts (PD only), and the line counts of LOG_EVENTS (the Store taint stays
-                     a Store count); LOG_EVENTS lines outside it in events_outside_window (a line before the slice's
-                     first stamp too); sub-request transfer lines (SUB_EVENTS) in transfer_sub_failures, in the
-                     window; null when no server log was read (events_status: M-LOG) or there is no window
+                     a Store count); LOG_EVENTS and l1_timeline.KV_FAILED lines outside it in events_outside_window
+                     (a line before the slice's first stamp too); sub-request transfer lines (SUB_EVENTS) in
+                     transfer_sub_failures, in the window; null when no server log was read (events_status: M-LOG)
+                     or there is no window
   log_slices, status: the recorder's (run.json's phase record)
 """
 
@@ -42,7 +43,7 @@ from pathlib import Path
 
 import launchfacts
 from hostview.aiperf import AiperfDir
-from l1_timeline import cancelled, failures, phase_rows, phase_span
+from l1_timeline import KV_FAILED, cancelled, failures, phase_rows, phase_span
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, SkillRun
 
 S = 1_000_000_000
@@ -82,7 +83,8 @@ def percentile_linear(values: list[float], pct: float) -> float:
 
 
 def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
-    """(LOG_EVENTS counts inside [w0, w1], those outside it, sub-request counts inside) of (t, line) pairs."""
+    """(LOG_EVENTS counts inside [w0, w1], LOG_EVENTS and KV_FAILED lines outside it, sub-request counts inside) of
+    (t, line) pairs."""
     inside = dict.fromkeys((k for k, _ in LOG_EVENTS), 0)
     sub = dict.fromkeys((k for k, _ in SUB_EVENTS), 0)
     outside = 0
@@ -96,6 +98,8 @@ def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
                     inside[k] += 1
                 else:
                     outside += 1
+        if not hit and KV_FAILED.search(line):
+            outside += 1
         if hit:
             for k, rx in SUB_EVENTS:
                 sub[k] += bool(rx.search(line))

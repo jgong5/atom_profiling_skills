@@ -95,9 +95,8 @@ def test_events_in_the_window_on_the_log_clock(skill_run):
     from hostview import pointsum
 
     d = pointsum.summarize(_src(skill_run), sf.POINT)
-    # r9 and r10 on the prefill, r20 twice on decode1 (once); r1's FAILED in the warm-up is outside
-    assert d["events"] == {"kv_transfer": 3, "store_taint": 0, "traceback": 0}
-    assert d["events_outside_window"] == 4  # three tracebacks, the taint line after the window
+    assert d["events"] == {"kv_transfer": 3, "store_taint": 0, "traceback": 0}  # r9, r10 on prefill; r20 on decode1
+    assert d["events_outside_window"] == 5  # FAILED in the warm-up, three tracebacks, the taint line after the window
     assert d["transfer_sub_failures"] == {"block": 1, "slot": 0, "staged_index": 0, "labelled": 1, "chunked": 0,
                                           "receive_not_waiting": 1}
     assert d["events_status"] == "not measured: no log for decode0 (stdout is a pipe)"
@@ -211,9 +210,9 @@ def test_count_events_splits_log_events_sub_request_and_outside():
              (5.0, "[PRODUCER] staged index transfer failed for req a region 2\n"),
              (6.0, "Chunked KV transfer failed for t1\n"), (7.0, "the Store at x holds the taint marker y\n"),
              (20.0, "Traceback (most recent call last):\n"), (7.5, "[PRODUCER] transfer failed for req a\n"),
-             (8.0, "nothing to see\n")]
+             (12.0, "[CONSUMER] req b failed; held\n"), (8.0, "nothing to see\n")]
     inside, outside, sub = count_events(lines, 0.0, 10.0)  # a request's KV transfer is l1_timeline.failures'
-    assert inside == {"store_taint": 1, "traceback": 0} and outside == 2
+    assert inside == {"store_taint": 1, "traceback": 0} and outside == 3  # two tracebacks, req b's KV line
     assert sub == {"block": 0, "slot": 1, "staged_index": 1, "labelled": 0, "chunked": 1, "receive_not_waiting": 0}
 
 
@@ -261,7 +260,7 @@ def test_without_records_no_count_reads_as_zero(skill_run):
     d = pointsum.summarize(src, sf.POINT)
     assert (d["completed"], d["errors"], d["conc"], d["window_ns"]) == (None, None, None, None)
     assert d["tok_s_source"] == d["records_status"] == f"not measured: no AIPerf records for point {sf.POINT}"
-    assert d["events"]["kv_transfer"] == 3 and d["events_outside_window"] == 4  # the profiling phase's range
+    assert d["events"]["kv_transfer"] == 3 and d["events_outside_window"] == 5  # the profiling phase's range
     args = _src(skill_run).point_args(sf.POINT)
     assert not {"conc", "completed", "errors", "window_ns"} & args.keys()  # agentx falls back on in-flight, not C 0
     assert args["conc_source"].startswith("not measured") and args["records_status"].startswith("not measured")

@@ -2473,7 +2473,7 @@ tracepoints), `test_role_declared_once` and
 `test_criterion_declared_once` (a row registered in a test copy of the
 table, followed to its consumers). The golden is recorded by the first
 task, before any behaviour change; every later PR that changes it lists
-each moved track and the #83 Goal 5 item behind it, and the last one
+each moved track and the #83 Goal or design input behind it, and the last one
 states the whole difference from bb41f47's export. No test starts a
 systemd unit or reads the host's GPUs. Basis: #83 Scope; code:
 `tests/sysprof/skillrun_fixture.py` writes a two-host skill run with

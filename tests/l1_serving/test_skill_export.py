@@ -48,7 +48,7 @@ def test_the_run_json_picks_the_skill_source(exported):
     a = win[4]
     assert (a["conc"], a["completed"], a["errors"], a["cancelled"], a["gpus"], a["topo"]) == (8, 28, 2, 2, 6, "1p2d")
     assert a["events_kv_transfer"] == 3 and a["events_traceback"] == 0
-    assert (a["events_outside_window"], a["transfer_sub_failures"]) == (4, 3)  # r1's KV line is failures'
+    assert (a["events_outside_window"], a["transfer_sub_failures"]) == (5, 3)
     assert a["events_status"] == "not measured: no log for decode0 (stdout is a pipe)"
     assert "p90_tpot_ms" not in a and a["tpot_p90_ms"] > 0
     assert any("clock warning: clock of host-b moved +2.0 ms" in n for n in notes)
