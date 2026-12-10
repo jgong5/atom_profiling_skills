@@ -87,6 +87,16 @@ def points(series, stat="mean", span=None):
             if v is not None and (span is None or span[0] <= t <= span[1])]
 
 
+def panel_series(panels):
+    """(track name '<panel> <statistic> [<instance>]', unit, points) per panel, instance and statistic with points:
+    the host view's report-data counter tracks."""
+    for panel in panels:
+        for instance, series in bundles(panel):
+            for stat in series:
+                if pts := points(series, stat):
+                    yield f"{panel['id']} {stat} [{instance}]", panel.get("unit") or "", pts
+
+
 def mean(pts):
     return statistics.fmean(v for _, v in pts) if pts else None
 
@@ -362,13 +372,15 @@ def anomalies(report):
 
 def l2_handoff(report, span=None, target=None):
     """An L2 target: the host view's `target` (its `l2_target`: role, instance, reason, stage) when given, else the
-    decode role's instance with the longest mean forward step.
+    decode role's instance with the longest mean forward step. The target's role names the report's own role: a
+    standalone server is the decode role.
 
     Baseline and regime come from the instance's own panels; means and medians cover the report points inside
     `span` (`means_window`). ValueError when the target's instance has no forward step there.
     """
     panels = {p["id"]: p for p in report["panels"]}
-    role = target["role"] if target else roles(panels)[1]
+    pre, dec, _ = roles(panels)
+    role = {"prefill": pre, "decode": dec}[target["role"]] if target else dec
     fwd = dict(bundles(panels[f"{role}_gpu_forward"]))
     if target:
         instance = target["instance"]

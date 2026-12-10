@@ -2376,7 +2376,7 @@ beside L1's findings.
 | `verdict` | `path`, `gpu_bound`, `binding_role`, `failing` (ranked ids) |
 | `roles` | the armed roles |
 | `tp_state` | the drain header's text (`armed (...)` or why not); null without spans |
-| `records_lost` | the decoder's `lost_total`; null without spans |
+| `records_lost` | the decoder's `lost_total`; null without spans, or with spans when no drain header was read (`tp_state` starts `not measured`) |
 | `missing` | `{input, status}` per absent input, in coverage's statuses |
 | `l2_target` | D84 |
 

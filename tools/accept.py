@@ -33,7 +33,7 @@ sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview"), str(ROO
 from atomprof import findings_block, read_findings, redact_env  # noqa: E402
 from hostview.analyze import REPORT  # noqa: E402
 from hostview.coverage import STATUSES  # noqa: E402
-from l1_timeline import bundles, points  # noqa: E402
+from l1_timeline import panel_series  # noqa: E402
 from overview import LAYERS, STRINGS, host_summary, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
@@ -156,8 +156,7 @@ def perfetto_timeline(path, report_path) -> list:
     if report_path.is_file():
         try:
             report = json.loads(report_path.read_text())
-            want = [f"{p['id']} {stat} [{instance}]" for p in report["panels"]
-                    for instance, series in bundles(p) for stat in series if points(series, stat)]
+            want = [name for name, _, _ in panel_series(report["panels"])]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             return [f"{REPORT} does not read: {e!r}"]
     from hostview.query import _rows, _tp
@@ -323,8 +322,9 @@ class Page(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        self.refused, self.sections, self.results, self.texts, self.host = [], set(), [], [], []
-        self.lang = self._t = self._h = self._run = None
+        self.refused, self.sections, self.results = [], set(), []
+        self.marked = {"data-t": [], "data-host": []}  # per attribute: (run, key, text, href) of each element
+        self.lang = self._m = self._run = None
         self.style, self._in_style = "", False
 
     def handle_starttag(self, tag, attrs):
@@ -341,14 +341,11 @@ class Page(HTMLParser):
             self._run = a["data-run"]
         if a.get("id") == "same-analysis":
             self.results.append(a.get("data-result"))
-        if self._t:  # a data-t element holds text only; a child element makes its text wrong
-            self._t[1] += f"<{tag}>"
-            self.texts.append(tuple(self._t[:2]))
-        self._t = [a["data-t"], "", tag] if "data-t" in a else None
-        if self._h:  # so does a data-host one
-            self._h[2] += f"<{tag}>"
-            self.host.append(tuple(self._h[:4]))
-        self._h = [self._run, a["data-host"], "", a.get("href"), tag] if "data-host" in a else None
+        if self._m:  # a data-t or data-host element holds text only; a child element makes its text wrong
+            self._m[3] += f"<{tag}>"
+            self._mark()
+        attr = next((k for k in self.marked if k in a), None)
+        self._m = [attr, self._run, a[attr], "", a.get("href"), tag] if attr else None
         self._in_style = tag == "style"
 
     # A browser and html.parser can end these at different places; the generator writes none.
@@ -369,15 +366,11 @@ class Page(HTMLParser):
         self.refused.append(repr(f"<?{data}"[:40]))
 
     def handle_endtag(self, tag):
-        if self._t:  # so does another element's end tag
-            if tag != self._t[2]:
-                self._t[1] += f"</{tag}>"
-            self.texts.append(tuple(self._t[:2]))
-        if self._h:
-            if tag != self._h[4]:
-                self._h[2] += f"</{tag}>"
-            self.host.append(tuple(self._h[:4]))
-        self._t = self._h = None
+        if self._m:  # so does another element's end tag
+            if tag != self._m[5]:
+                self._m[3] += f"</{tag}>"
+            self._mark()
+        self._m = None
         self._in_style = False
 
     def close(self):
@@ -387,16 +380,15 @@ class Page(HTMLParser):
         super().close()
         if self.rawdata:  # html.parser before 3.12.12 can open a <style> in super().close() itself
             self.refused.append(f"unparsed at end of file {self.rawdata[:40]!r}")
-        if self._t:  # an element open at end of file still shows its text
-            self.texts.append(tuple(self._t[:2]))
-        if self._h:
-            self.host.append(tuple(self._h[:4]))
+        if self._m:  # an element open at end of file still shows its text
+            self._mark()
+
+    def _mark(self):
+        self.marked[self._m[0]].append(tuple(self._m[1:5]))
 
     def handle_data(self, data):
-        if self._t:
-            self._t[1] += data
-        if self._h:
-            self._h[2] += data
+        if self._m:
+            self._m[3] += data
         if self._in_style:
             self.style += data
 
@@ -451,7 +443,7 @@ def check_overview(out) -> list:
         if missing:
             fails.append(f"sections: missing {', '.join(missing)}")
         for r in rels:
-            got = [h[1:] for h in page.host if h[0] == r]
+            got = [h[1:] for h in page.marked["data-host"] if h[0] == r]
             if got != hosts[r]:
                 wrong = [f"{k} {t!r}" + (f" -> {u}" if u else "") for k, t, u in hosts[r] if (k, t, u) not in got]
                 extra = [f"{k} {t!r}" for k, t, u in got if (k, t, u) not in hosts[r]]
@@ -462,14 +454,14 @@ def check_overview(out) -> list:
         except (OSError, ValueError) as e:
             fails.append(f"same analysis: cannot recompute: {e}")
         else:
-            sentences = [k for k, _ in page.texts if k.startswith("result_")]
+            sentences = [k for _, k, _, _ in page.marked["data-t"] if k.startswith("result_")]
             if page.results != [result] or sentences != [f"result_{result}"]:
                 fails.append(f"same analysis: #same-analysis data-result {page.results}, "
                              f"sentence {sentences}, recomputed {result!r}")
     if lang is not None:
         if page.lang != lang:
             fails.append(f"language: <html lang> {page.lang!r}, inputs.json lang {lang!r}")
-        wrong = [f"data-t {k!r} reads {t!r}" for k, t in page.texts
+        wrong = [f"data-t {k!r} reads {t!r}" for _, k, t, _ in page.marked["data-t"]
                  if t != STRINGS.get(k, {}).get(lang)]
         if wrong:
             fails.append(f"language: not the {lang!r} string: {', '.join(wrong)}")
