@@ -27,9 +27,9 @@ WHERE p.name GLOB '* · scheduler (engine metrics)' AND t.name = 'prefill contex
 -- Interval bounds over stage 0's scrapes (all stages share the scrape stamps).
 CREATE PERFETTO TABLE _atom_sf_bounds(k LONG, ts LONG, ts_end LONG) AS
 WITH RECURSIVE b(k, t) AS (
-  SELECT 0, (SELECT min(ts_prev) FROM atom_v_stage_iv WHERE stage = 0)
+  SELECT 0, (SELECT min(ts) FROM atom_v_stage_iv WHERE stage = 0)
   UNION ALL
-  SELECT k + 1, (SELECT min(ts) FROM atom_v_stage_iv WHERE stage = 0 AND ts >= b.t + 30000000000)
+  SELECT k + 1, (SELECT min(ts_next) FROM atom_v_stage_iv WHERE stage = 0 AND ts_next >= b.t + 30000000000)
   FROM b WHERE b.t IS NOT NULL
 )
 SELECT b1.k, b1.t AS ts, b2.t AS ts_end
@@ -48,14 +48,14 @@ WITH f AS (
     sum(c.value * fi.dt) AS ctx,
     count(c.value) = count(*) AS ctx_whole
   FROM _atom_sf_bounds b
-  JOIN atom_v_feed_iv fi ON fi.ts > b.ts AND fi.ts <= b.ts_end
+  JOIN atom_v_feed_iv fi ON fi.ts >= b.ts AND fi.ts_next <= b.ts_end
   LEFT JOIN _atom_sf_ctx c ON c.ts = fi.ts
   GROUP BY b.k
 ),
 s AS (
   SELECT b.k, count(DISTINCT si.stage) AS stepped
   FROM _atom_sf_bounds b
-  JOIN atom_v_stage_iv si ON si.ts_prev >= b.ts AND si.ts <= b.ts_end
+  JOIN atom_v_stage_iv si ON si.ts >= b.ts AND si.ts_next <= b.ts_end
   WHERE si.steps_per_s > 0
   GROUP BY b.k
 )
@@ -73,7 +73,7 @@ CREATE PERFETTO TABLE atom_sf_stage_iv(
 WITH g AS (
   SELECT b.k, si.stage, sum(si.f * si.dt) AS gpu_s, sum(si.steps_per_s * si.dt) AS steps
   FROM _atom_sf_bounds b
-  JOIN atom_v_stage_iv si ON si.ts_prev >= b.ts AND si.ts <= b.ts_end
+  JOIN atom_v_stage_iv si ON si.ts >= b.ts AND si.ts_next <= b.ts_end
   GROUP BY b.k, si.stage
 )
 SELECT g.k, g.stage, i.ts, i.dt, i.ok, i.tok_step, i.ctx_step, g.gpu_s / i.dt AS f, g.steps, g.gpu_s,

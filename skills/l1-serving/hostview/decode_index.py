@@ -37,14 +37,14 @@ import json
 import re
 import statistics
 
-from hostview.query import _rows, _tp
+from hostview.query import _rows, _tp, thresholds
 from launchfacts import FALLBACK, option
 
 MIN_N, MAX_N = 64, 128  # cells inside [MIN_N, MAX_N): see the module doc
 MIN_INTERVALS = 3  # 10 s intervals in a cell, node and reference side alike; peers: in the node's matched cells
 MIN_CELLS = 3  # (run, node) cells in a reference bin: a median of three outvotes one slow node
 MIN_PEERS = 2  # within-run: other decodes in a node's cell
-SLOW_INDEX = 1.03
+SLOW_INDEX = thresholds()["decode_slow_index"]  # D6: a step time above this x its peers' or the reference's
 # A decode's launch config (key, flag): the reference records it; MATCH must be equal to compare with it.
 CONFIG = (("model", "model"), ("level", "level"), ("graph_mode", "cudagraph-mode"), ("eager", "enforce-eager"),
           ("quant", "online-quant-config"), ("spec_method", "method"), ("spec_tokens", "num-speculative-tokens"),

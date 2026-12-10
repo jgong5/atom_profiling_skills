@@ -34,7 +34,7 @@ class Row:
     group: str  # V, P, D, S, C
     role: str  # producer, decode, system, demand
     scope: str  # the scope of the row when no input made it
-    target: str | None  # the target's name in atom_threshold; None: no target of its own
+    target: str | None  # the target's name in atom_threshold (its other parts: <name>.<part>); None: no target
     needs: tuple[str, ...] = ()  # coverage keys (or 'spans') whose absence leaves the row with no value
     flags: tuple[str, ...] = ()  # of FLAGS
     lever: tuple[str, ...] | str = ()  # register topic words (a row whose text holds one is a lever), or a fixed text
@@ -274,7 +274,7 @@ CRITERIA: tuple[Row, ...] = (
     Row("P11", "P", "producer", "producer", "head_gil_off_cpu", _SPANS_P),
     Row("P12", "P", "producer", "producer", "head_blocks", _SPANS_P),
     Row("D1", "D", "decode", "decode", "decode_gpu_active", _DEC, gain=_d1),
-    Row("D2", "D", "decode", "decode", None, _DEC, ("kernel",)),
+    Row("D2", "D", "decode", "decode", "collective_waits", _DEC, ("kernel",)),
     Row("D3", "D", "decode", "decode", "padding_share", _DEC, gain=_d3),
     Row("D4", "D", "decode", "decode", "decode_host_gap", _DEC, gain=_d4),
     Row("D5", "D", "decode", "decode", "parked_share", _DEC, lever=("交接塌陷",), gain=_d5, handoff=6),

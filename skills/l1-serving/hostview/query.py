@@ -7,12 +7,23 @@ rows: what the CLI and every analysis module read a trace through."""
 
 from __future__ import annotations
 
+import functools
 import os
+import sqlite3
 from pathlib import Path
 
 from hostview.overlay import overlay_check
 
 SQL_PKG = Path(__file__).parent / "sql" / "atom"
+
+
+@functools.cache
+def thresholds() -> dict[str, float]:
+    """atom_threshold's values by name (sql/atom/thresholds.sql), read once: the table's SELECT run by sqlite3."""
+    sql = (SQL_PKG / "thresholds.sql").read_text()
+    body = sql.partition("CREATE PERFETTO TABLE atom_threshold")[2].partition(" AS\n")[2].partition(";\n")[0]
+    with sqlite3.connect(":memory:") as db:
+        return {name: value for name, value, *_ in db.execute(body)}
 
 
 def sql_packages() -> list[str]:

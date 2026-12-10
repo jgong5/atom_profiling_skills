@@ -4,7 +4,7 @@
 --
 -- atom.card: the bottleneck card, one row per line. The CLI only formats it.
 -- Columns: ord (sort key), section, item, value, note. Findings are rule
--- rows (section 'finding'); every threshold is written here, next to its rule.
+-- rows (section 'finding'); every cut-off is a row of atom.thresholds (atom_th), read next to its rule.
 -- A row whose value is NULL (an aggregate over nothing) is dropped. What the
 -- trace could not measure is said, not left out: the 'not measured' section
 -- lists the importer's atom.coverage entries, and rows whose input is absent
@@ -31,6 +31,7 @@ INCLUDE PERFETTO MODULE atom.sessions;
 INCLUDE PERFETTO MODULE atom.storeload;
 INCLUDE PERFETTO MODULE atom.hold;
 INCLUDE PERFETTO MODULE atom.headreplay;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- The PP head's main thread (role pp_head_engine): the head sections below read it only.
 CREATE PERFETTO TABLE _atom_head_main(utid LONG) AS
@@ -314,9 +315,9 @@ UNION ALL
 SELECT 16, 'finding', 'router / client errors in the window',
   printf('%d 5xx and %d client errors of %d requests (%.1e per request)', coalesce(c5xx, 0), coalesce(client_errors, 0),
     started, errors_per_request),
-  'rule: (client records with an error + 5xx without a client record) > 1e-4 per request started in the window, '
-    || 'or any 5xx (S7); the requests: atom_router_events WHERE phase = ''window'''
-FROM atom_router_health_summary WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > 1e-4)
+  printf('rule: (client records with an error + 5xx without a client record) > %g per request started in the window, '
+    || 'or any 5xx (S7); the requests: atom_router_events WHERE phase = ''window''', atom_th('errors_per_request'))
+FROM atom_router_health_summary WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > atom_th('errors_per_request'))
 UNION ALL
 SELECT 17, 'finding', 'router upstream burst',
   printf('%s %s: %d failed upstream attempts (%s), %d re-attempted; their requests answered 2xx %d, 4xx/5xx %d, no answer %d; '
@@ -325,16 +326,19 @@ SELECT 17, 'finding', 'router upstream burst',
     coalesce(a.then_error, 0), coalesce(a.n, 0) - coalesce(a.then_2xx, 0) - coalesce(a.then_error, 0), coalesce(c5xx, 0),
     coalesce(started, 0), iif(router_runq_ms IS NULL, 'n/a', printf('%.0f', router_runq_ms)),
     iif(api_runq_ms IS NULL, 'n/a', printf('%.0f', api_runq_ms)), iif(client_runq_ms IS NULL, 'n/a', printf('%.0f', client_runq_ms))),
-  'rule: a second with a GoAway, a 5xx or >= 10 failed upstream attempts, any phase (atom_router_health_second); '
-    || 'a failed root warm-up request aborts aiperf, a re-attempted one reaches the client as latency'
-FROM (SELECT * FROM atom_router_health_second WHERE goaway > 0 OR c5xx > 0 OR attempt_failures >= 10 ORDER BY ts LIMIT 4) b
+  printf('rule: a second with a GoAway, a 5xx or >= %g failed upstream attempts, any phase (atom_router_health_second); '
+    || 'a failed root warm-up request aborts aiperf, a re-attempted one reaches the client as latency',
+    atom_th('router_failed_attempts'))
+FROM (SELECT * FROM atom_router_health_second
+      WHERE goaway > 0 OR c5xx > 0 OR attempt_failures >= atom_th('router_failed_attempts') ORDER BY ts LIMIT 4) b
 LEFT JOIN (SELECT ts, group_concat(substr(kind, 9) || ' ' || attempts, ', ') AS kinds, sum(attempts) AS n,
              sum(outcome_2xx) AS then_2xx, sum(outcome_error) AS then_error
            FROM atom_router_events WHERE attempts > 0 GROUP BY ts) a USING (ts)
 UNION ALL
 SELECT 17, 'finding', 'router upstream burst', printf('%d more burst seconds, up to %d failed attempts', count(*) - 4, max(attempt_failures)),
   'atom_router_health_second'
-FROM atom_router_health_second WHERE goaway > 0 OR c5xx > 0 OR attempt_failures >= 10 HAVING count(*) > 4
+FROM atom_router_health_second WHERE goaway > 0 OR c5xx > 0 OR attempt_failures >= atom_th('router_failed_attempts')
+HAVING count(*) > 4
 UNION ALL
 SELECT 18, 'finding', 'router / client waited for a CPU',
   printf('%s: %d seconds past the rule; max router %s / API server %s / client %s ms',
@@ -349,8 +353,9 @@ SELECT 19, 'finding', 'client stalls',
     iif(loop_late_max_ms IS NULL, 'not measured (no aiperf.log event-loop line)',
         printf('%.0f ms (%d s >= 350 ms)', loop_late_max_ms, coalesce(loop_late_seconds, 0))),
     iif(send_delay_max_ms IS NULL, 'not measured (no credit stamp in the client records)', printf('%.0f ms', send_delay_max_ms))),
-  'rule: aiperf''s event loop >= 350 ms late or a request sent >= 1 s after its credit (aiperf.log, client records)'
-FROM atom_router_health_summary WHERE loop_late_seconds > 0 OR send_delay_max_ms >= 1000
+  printf('rule: aiperf''s event loop >= 350 ms late or a request sent >= %g s after its credit (aiperf.log, client records)',
+    atom_th('client_send_delay_ms') / 1000)
+FROM atom_router_health_summary WHERE loop_late_seconds > 0 OR send_delay_max_ms >= atom_th('client_send_delay_ms')
 -- decode
 UNION ALL
 SELECT 600 + row_number() OVER (ORDER BY node), 'decode', node,
@@ -369,24 +374,26 @@ SELECT 9, 'finding', 'GPU queues evicted by KFD: point invalid',
     iif(onset_utc IS NULL, '', printf('; eviction run since %s UTC%s', onset_utc,
       iif(onset_before_window, ' (before the window)', ''))),
     iif(first_minute IS NULL, '', printf('; first minute above 1%%: %d (%s)', first_minute, first_minute_utc))),
-  'rule: a GPU process''s queues evicted > 1% of the window (atom_health_eviction): its forwards wait for the restore, so the device time, clock and busy rows below do not describe the point'
-FROM (SELECT * FROM atom_health_eviction WHERE share > 0.01 ORDER BY share DESC LIMIT 4)
+  printf('rule: a GPU process''s queues evicted > %g%% of the window (atom_health_eviction): its forwards wait for the restore, so the device time, clock and busy rows below do not describe the point',
+    100 * atom_th('kfd_evicted_share'))
+FROM (SELECT * FROM atom_health_eviction WHERE share > atom_th('kfd_evicted_share') ORDER BY share DESC LIMIT 4)
 UNION ALL
 SELECT 9, 'finding', 'GPU queues evicted by KFD: point invalid',
-  printf('%d more GPU processes evicted > 1%% of the window (up to %.1f%%)', count(*) - 4, 100 * min(share_4th)),
+  printf('%d more GPU processes evicted > %g%% of the window (up to %.1f%%)', count(*) - 4,
+    100 * atom_th('kfd_evicted_share'), 100 * min(share_4th)),
   'atom_health_eviction'
 FROM (SELECT share, (SELECT share FROM atom_health_eviction ORDER BY share DESC LIMIT 1 OFFSET 4) AS share_4th
-      FROM atom_health_eviction WHERE share > 0.01) HAVING count(*) > 4
+      FROM atom_health_eviction WHERE share > atom_th('kfd_evicted_share')) HAVING count(*) > 4
 UNION ALL
 SELECT 15, 'finding', 'admission gate closed longest (pp_inflight excluded)',
   printf('%s closed %.0f%% of the time; next %s %.0f%%', gate, 100 * closed_share,
     (SELECT o.gate FROM atom_admission_gates o WHERE o.gate NOT IN (g.gate, 'pp_inflight') ORDER BY o.closed_share DESC LIMIT 1),
     100 * (SELECT max(o.closed_share) FROM atom_admission_gates o WHERE o.gate NOT IN (g.gate, 'pp_inflight'))),
-  'rule: closed > 20% of the window (closed time, not stops per pass); pp_inflight = pipeline full, not a loss; '
-    || 'the loss per gate in tok/s: python -m hostview verdict'
+  printf('rule: closed > %g%% of the window (closed time, not stops per pass); pp_inflight = pipeline full, not a loss; '
+    || 'the loss per gate in tok/s: python -m hostview verdict', 100 * atom_th('gate_closed_share'))
 FROM (SELECT * FROM atom_admission_gates WHERE closed_share IS NOT NULL AND gate != 'pp_inflight'
       ORDER BY closed_share DESC LIMIT 1) g
-WHERE closed_share > 0.2
+WHERE closed_share > atom_th('gate_closed_share')
 UNION ALL
 SELECT 10, 'finding', 'busy is not compute',
   printf('busiest stage %d: busy %.3f = compute %.3f + upstream wait %.3f', stage, busy, compute, upstream_wait),
@@ -396,34 +403,36 @@ UNION ALL
 SELECT 11, 'finding', 'stage send outlier, host work (spans)',
   printf('stage %d host send share %.2f, other stages <= %.2f', s.stage, s.host_send,
          (SELECT max(host_send) FROM atom_pp_stage o WHERE o.stage != s.stage)),
-  'rule: > 3x the next highest stage'
+  printf('rule: > %gx the next highest stage', atom_th('stage_send_outlier'))
 FROM (SELECT * FROM atom_pp_stage ORDER BY host_send DESC LIMIT 1) s
-WHERE s.host_send > 3 * (SELECT max(host_send) FROM atom_pp_stage o WHERE o.stage != s.stage)
+WHERE s.host_send > atom_th('stage_send_outlier') * (SELECT max(host_send) FROM atom_pp_stage o WHERE o.stage != s.stage)
   -- engine metrics count the wait for the next stage's ring slot as send: only spans can show host work
   AND EXISTS (SELECT 1 FROM atom_pp_stage_split sp WHERE sp.stage = s.stage AND sp.host > sp.downstream_wait)
 UNION ALL
 SELECT 12, 'finding', 'head loop saturated',
   printf('head main thread at >= 0.95 core %.0f%% of the time (mean %.2f cores)', 100 * sat_share, cores_mean),
-  'rule: > 20% of the window; a single-threaded loop cannot go faster'
+  printf('rule: > %g%% of the window; a single-threaded loop cannot go faster', 100 * atom_th('head_saturated'))
 FROM (SELECT * FROM atom_thread_cpu_proc WHERE utid IN (SELECT utid FROM _atom_head_main) ORDER BY cores_mean DESC LIMIT 1)
-WHERE sat_share > 0.2
+WHERE sat_share > atom_th('head_saturated')
 UNION ALL
 SELECT 12, 'finding', 'head process near one core (no thread data)',
   printf('%s at >= 0.95 core %.0f%% of the time (mean %.2f cores)', role, 100 * sat_share, cores_mean),
-  'rule: > 20% of the window; whole-process CPU, so the loop thread''s own share is unknown'
+  printf('rule: > %g%% of the window; whole-process CPU, so the loop thread''s own share is unknown',
+    100 * atom_th('head_saturated'))
 FROM (SELECT * FROM atom_proc_cpu WHERE node GLOB 'P-*' AND (role GLOB 'EngineCore_PP0*' OR role = 'EngineCore')
       ORDER BY cores_mean DESC LIMIT 1)
-WHERE sat_share > 0.2 AND NOT EXISTS (SELECT 1 FROM atom_thread_cpu_proc WHERE utid IN (SELECT utid FROM _atom_head_main))
+WHERE sat_share > atom_th('head_saturated') AND NOT EXISTS (SELECT 1 FROM atom_thread_cpu_proc WHERE utid IN (SELECT utid FROM _atom_head_main))
 UNION ALL
 SELECT 13, 'finding', 'P->D sends queue longer than they write',
   printf('queue %.0f-%.0f ms vs write %.0f-%.0f ms per send', min(pd_queue_ms), max(pd_queue_ms), min(pd_write_ms), max(pd_write_ms)),
-  'rule: queue > 2x write'
-FROM atom_pp_stage HAVING avg(pd_queue_ms) > 2 * avg(pd_write_ms)
+  printf('rule: queue > %gx write', atom_th('pd_send.queue_over_write'))
+FROM atom_pp_stage HAVING avg(pd_queue_ms) > atom_th('pd_send.queue_over_write') * avg(pd_write_ms)
 UNION ALL
 SELECT 14, 'finding', 'pd-send threads wait for a CPU',
   printf('run queue %.0f ms/s per process with %d threads', avg(runq_ms_per_s), max(threads_max)),
-  'rule: > 100 ms/s'
-FROM atom_proc_cpu WHERE node GLOB 'P-*' AND (role GLOB '*pd-send' OR role GLOB 'pd-send*') HAVING avg(runq_ms_per_s) > 100
+  printf('rule: > %g ms/s', atom_th('pdsend_runq_ms'))
+FROM atom_proc_cpu WHERE node GLOB 'P-*' AND (role GLOB '*pd-send' OR role GLOB 'pd-send*')
+HAVING avg(runq_ms_per_s) > atom_th('pdsend_runq_ms')
 -- span targets the hook could not arm (atom_span_targets), a row per role: its process with the most
 -- absent; a module never imported is a path the deployment did not run (expected)
 UNION ALL
@@ -521,7 +530,7 @@ FROM (SELECT * FROM atom_wait_summary WHERE utid IN (SELECT utid FROM _atom_head
 UNION ALL
 SELECT 22, 'finding', 'main thread GC',
   printf('%.1f%% of sampled time in GC', 100 * gc_share), 'tagged by gc.callbacks intervals, not by the frame py-spy would show'
-FROM atom_thread_states WHERE utid IN (SELECT utid FROM _atom_head_main) AND gc_share > 0.005
+FROM atom_thread_states WHERE utid IN (SELECT utid FROM _atom_head_main) AND gc_share > atom_th('head_main_gc')
 -- PP stage loops (spans): one row per loop process of a stage
 UNION ALL
 SELECT 1000 + row_number() OVER (ORDER BY stage, role = 'model_worker', rank), 'PP stage loops (spans, share of the window)',
@@ -598,10 +607,10 @@ SELECT 30, 'finding',
     stage, 100 * own_share, 100 * device_compute,
     iif(pacer IN ('host', 'device', 'neither'), '', printf(' but its GPU active %.0f%%', 100 * gpu_active)),
     next_stage, 100 * next_demand, most_host_stage, 100 * most_host_share),
-  CASE pacer WHEN 'host' THEN 'rule: the busiest stage resource is host own work >= 80% and >= its device compute: the CPU paces the pipeline'
-             WHEN 'device' THEN 'rule: the busiest stage resource is device compute >= 80%: the GPU, not the CPU, paces the pipeline'
-             WHEN 'neither' THEN 'rule: no stage resource >= 80% of the window: the feed (head, admission gates) limits the pipeline'
-             ELSE 'rule: device compute >= 80% but its GPU active (rocm-smi busy, else gpuclk running) < 0.7 x that: the forward waits inside (evictions, a sync), it does not compute; not a GPU-paced pipeline' END
+  CASE pacer WHEN 'host' THEN printf('rule: the busiest stage resource is host own work >= %g%% and >= its device compute: the CPU paces the pipeline', 100 * atom_th('host_paced_own'))
+             WHEN 'device' THEN printf('rule: the busiest stage resource is device compute >= %g%%: the GPU, not the CPU, paces the pipeline', 100 * atom_th('device_paced'))
+             WHEN 'neither' THEN printf('rule: no stage resource >= %g%% (host own work) or %g%% (device compute) of the window: the feed (head, admission gates) limits the pipeline', 100 * atom_th('host_paced_own'), 100 * atom_th('device_paced'))
+             ELSE printf('rule: device compute >= %g%% but its GPU active (rocm-smi busy, else gpuclk running) < %g x that: the forward waits inside (evictions, a sync), it does not compute; not a GPU-paced pipeline', 100 * atom_th('device_paced'), atom_th('busy_vs_device_compute')) END
 FROM atom_pp_pacing
 UNION ALL
 SELECT 30, 'finding', 'most host work per PP stage (host-only, cannot judge pacing)',
@@ -614,61 +623,68 @@ SELECT 31, 'finding', iif(sp.compute IS NULL, 'PP stage host-heavy (host-only, c
   printf('stage %d · %s: host %.0f%%, waits (idle + upstream + downstream) %.0f%%%s', sp.stage, substr(sp.process, instr(sp.process, ' · ') + 3),
     100 * (sp.host + sp.step_untracked), 100 * (sp.idle + sp.upstream_wait + sp.downstream_wait),
     iif(sp.compute IS NULL, '', printf(', device compute %.0f%%', 100 * sp.compute))),
-  iif(sp.compute IS NULL, 'rule: host >= 80% and waits < 10% of the window; no device compute in this trace',
-      'rule: host >= 80%, waits < 10% of the window and device compute below the host share: the CPU, not the GPU, paces it')
+  printf(iif(sp.compute IS NULL, 'rule: host >= %g%% and waits < %g%% of the window; no device compute in this trace',
+      'rule: host >= %g%%, waits < %g%% of the window and device compute below the host share: the CPU, not the GPU, paces it'),
+    100 * atom_th('stage_host_bound'), 100 * atom_th('stage_host_bound.waits'))
 FROM (SELECT x.*, d.compute FROM atom_pp_stage_split x LEFT JOIN atom_pp_stage d USING (stage)) sp
-WHERE sp.role = 'model_worker' AND sp.host + sp.step_untracked >= 0.8 AND sp.idle + sp.upstream_wait + sp.downstream_wait < 0.1
+WHERE sp.role = 'model_worker' AND sp.host + sp.step_untracked >= atom_th('stage_host_bound')
+  AND sp.idle + sp.upstream_wait + sp.downstream_wait < atom_th('stage_host_bound.waits')
   AND (sp.compute IS NULL OR sp.compute < sp.host + sp.step_untracked)
 UNION ALL
 SELECT 32, 'finding', 'head: dispatch (下发) share',
   printf('dispatch* spans %.0f%% of the head main thread (%s)', 100 * (sum(wall_share) - w.wait),
     group_concat(printf('%s %.0f%%', name, 100 * wall_share), ' · '))
     || iif(w.wait > 0, printf('; less %.0f%% waiting inside call_func for the runner''s reply', 100 * w.wait), ''),
-  'rule: depth-1 dispatch* spans > 15% of the window, without the reply wait (atom_span_class rule 22)'
+  printf('rule: depth-1 dispatch* spans > %g%% of the window, without the reply wait (atom_span_class rule 22)',
+    100 * atom_th('head_dispatch'))
 FROM atom_span_ledger l,
   (SELECT coalesce(sum(class_share), 0) AS wait FROM atom_loop_parts
    WHERE utid IN (SELECT utid FROM _atom_head_main) AND name = 'dispatch.rpc' AND class = 'compute_wait') w
 WHERE l.utid IN (SELECT utid FROM _atom_head_main) AND l.name GLOB 'dispatch*'
   AND l.name IN (SELECT DISTINCT name FROM atom_span WHERE depth = 1 AND utid IN (SELECT utid FROM _atom_head_main))
-HAVING sum(wall_share) - w.wait > 0.15
+HAVING sum(wall_share) - w.wait > atom_th('head_dispatch')
 UNION ALL
 SELECT 33, 'finding', 'stage EngineCore relay is busy',
   printf('stage %d · %s: host %.0f%% of the window', stage, substr(process, instr(process, ' · ') + 3), 100 * (host + step_untracked)),
-  'rule: a downstream EngineCore (it only relays) > 30% host'
-FROM atom_pp_stage_split WHERE role = 'pp_stage_engine' AND host + step_untracked > 0.3
+  printf('rule: a downstream EngineCore (it only relays) > %g%% host', 100 * atom_th('relay_host'))
+FROM atom_pp_stage_split WHERE role = 'pp_stage_engine' AND host + step_untracked > atom_th('relay_host')
 UNION ALL
 SELECT 34, 'finding', 'loop GC',
   printf('%s: GC %.1f%% of the window', substr(process, instr(process, ' · ') + 3), 100 * gc),
-  'rule: a loop thread > 3% in GC'
-FROM atom_loop_split WHERE gc > 0.03
+  printf('rule: a loop thread > %g%% in GC', 100 * atom_th('loop_gc_share'))
+FROM atom_loop_split WHERE gc > atom_th('loop_gc_share')
 UNION ALL
 SELECT 35, 'finding', 'loop outside spans',
   printf('%s: %.0f%% of the window outside top-level spans', substr(process, instr(process, ' · ') + 3), 100 * outside_spans),
-  'rule: > 20%: the catalog misses part of this loop, or the process started / stopped in the window'
-FROM atom_loop_split WHERE outside_spans > 0.2
+  printf('rule: > %g%%: the catalog misses part of this loop, or the process started / stopped in the window',
+    100 * atom_th('loop_outside_spans'))
+FROM atom_loop_split WHERE outside_spans > atom_th('loop_outside_spans')
 UNION ALL
 SELECT 36, 'finding', printf('possible down-clock / power cap on stage %d', stage),
   printf('stage %d (GPU %s): sclk %.0f MHz running = %.0f%% of the median stage''s %.0f MHz; power within 3%% of its %s W cap %s%% of the window%s',
     stage, gpus, sclk_active, 100 * sclk_vs_median, median_sclk_active, _atom_card_num(power_cap, '%.0f'),
     _atom_card_num(100 * cap_share, '%.0f'),
-    iif(busy_vs_median < 0.9, printf('; busy %.0f%% vs the median stage''s %.0f%%: idle gaps inside a second lower its sampled clock too', busy_mean, median_busy), '')),
-  'rule: running sclk < 95% of the median stage''s, or power within 3% of the cap > 20% of the window: the node''s clock, not the kernel path, can make this stage slower'
-FROM atom_stage_gpu_vs_median WHERE sclk_vs_median < 0.95 OR cap_share > 0.2
+    iif(busy_vs_median < atom_th('stage_busy_vs_median'), printf('; busy %.0f%% vs the median stage''s %.0f%%: idle gaps inside a second lower its sampled clock too', busy_mean, median_busy), '')),
+  printf('rule: running sclk < %g%% of the median stage''s, or power within 3%% of the cap > %g%% of the window: the node''s clock, not the kernel path, can make this stage slower',
+    100 * atom_th('per_token_vs_reference.sclk'), 100 * atom_th('per_token_vs_reference.cap_share'))
+FROM atom_stage_gpu_vs_median
+WHERE sclk_vs_median < atom_th('per_token_vs_reference.sclk') OR cap_share > atom_th('per_token_vs_reference.cap_share')
 UNION ALL
 SELECT 40, 'finding', 'pd-send send dominated by one step',
   printf('%s: %s %.0f%% of the send', substr(process, instr(process, ' · ') + 3), step, 100 * self_share),
-  'rule: one sub-step > 40% of the send''s wall (self time)'
-FROM atom_pd_xfer_steps WHERE rn = 1 AND self_share > 0.4 AND step != 'pd.xfer (untimed)'
+  printf('rule: one sub-step > %g%% of the send''s wall (self time)', 100 * atom_th('pdsend_step_share'))
+FROM atom_pd_xfer_steps WHERE rn = 1 AND self_share > atom_th('pdsend_step_share') AND step != 'pd.xfer (untimed)'
 UNION ALL
 SELECT 41, 'finding', 'pd-send sends queue longer than they run',
   printf('%s: queue %.1f ms vs send %.1f ms', substr(process, instr(process, ' · ') + 3), queue_mean_ms, xfer_mean_ms),
-  'rule: mean queue wait > 2x mean send (listener spans; finding 53 judges the tracepoints'' exact queue)'
-FROM atom_pd_send_summary WHERE queue_source = 'spans' AND queue_mean_ms > 2 * xfer_mean_ms
+  printf('rule: mean queue wait > %gx mean send (listener spans; finding 53 judges the tracepoints'' exact queue)',
+    atom_th('pd_send.queue_over_write'))
+FROM atom_pd_send_summary WHERE queue_source = 'spans' AND queue_mean_ms > atom_th('pd_send.queue_over_write') * xfer_mean_ms
 UNION ALL
 SELECT 42, 'finding', 'pd-send send time untimed',
   printf('%s: %.0f%% of the send outside every sub-step', substr(process, instr(process, ' · ') + 3), 100 * self_share),
-  'rule: > 10%: a step the catalog does not time'
-FROM atom_pd_xfer_steps WHERE step = 'pd.xfer (untimed)' AND self_share > 0.1
+  printf('rule: > %g%%: a step the catalog does not time', 100 * atom_th('pdsend_untimed'))
+FROM atom_pd_xfer_steps WHERE step = 'pd.xfer (untimed)' AND self_share > atom_th('pdsend_untimed')
 -- pd-send detail (atom.pdsend_detail): pd.build per stage and minute, its fits, where the send
 -- wall goes, stalls, samples inside pd.build and who holds the GIL while it waits
 UNION ALL
@@ -785,8 +801,8 @@ SELECT 43, 'finding', 'pd-send stall: sends stuck together',
     iif(s.queue_max_ms IS NULL, 'queue wait not measured (no queue on these sends: needs ROCm/ATOM#4348 tracepoints)',
       printf('queue max %.0f ms', s.queue_max_ms)), s.cause,
     iif(s.also IS NULL, '', '; also: ' || s.also)),
-  'rule: a stall event (atom_pd_send_stalls) that left >= 10 sends queued >= 100 ms or stuck every sender thread; cause = the first that holds: a GC pass >= 100 ms in the process of half the stuck sends; KFD evictions on the pd-send or decode nodes; >= 5 s idle before (cold path); big transfers (>= 2 staging slots) staged >= 30% and 2x the window with landing on; big transfers with no landing (staged path); big transfers; NIC tx < half the window; memory stalls on the pd-send or decode nodes'
-FROM (SELECT * FROM atom_pd_send_stalls WHERE queued_100ms >= 10 OR threads_stuck >= sender_threads
+  printf('rule: a stall event (atom_pd_send_stalls) that left >= %g sends queued >= 100 ms or stuck every sender thread; cause = the first that holds: a GC pass >= 100 ms in the process of half the stuck sends; KFD evictions on the pd-send or decode nodes; >= 5 s idle before (cold path); big transfers (>= 2 staging slots) staged >= 30%% and 2x the window with landing on; big transfers with no landing (staged path); big transfers; NIC tx < half the window; memory stalls on the pd-send or decode nodes', atom_th('pdsend_stall_queued'))
+FROM (SELECT * FROM atom_pd_send_stalls WHERE queued_100ms >= atom_th('pdsend_stall_queued') OR threads_stuck >= sender_threads
       ORDER BY dur_ms * sends DESC LIMIT 3) s
 UNION ALL
 SELECT 47, 'finding', 'pd-send stalls: big transfers outgrow the landing partition',
@@ -794,9 +810,9 @@ SELECT 47, 'finding', 'pd-send stalls: big transfers outgrow the landing partiti
     count(*), (SELECT count(*) FROM atom_pd_send_stalls), sum(dur_ms) / 1e3,
     (SELECT sum(dur_ms) FROM atom_pd_send_stalls) / 1e3, avg(slots_per_send), max(window_big_slots_per_send),
     100 * avg(staged_share), max(window_rdma_staged_ms), max(window_rdma_landed_ms), 100 * avg(staged_cost_share)),
-  'rule: >= 3 events with cause landing. A PP stage gets pool / PP-size landing slots of each decode rank; a credit wait that runs out (LANDING_CREDIT_WAIT_S) sends the rest of that transfer staged, so a burst on every stage at once lengthens itself. The decode credit round trip is not timed: a small partition and slow credit return are not told apart. Levers (engine, not measured): more landing slots per stage, or a credit retry per slot'
+  printf('rule: >= %g events with cause landing. A PP stage gets pool / PP-size landing slots of each decode rank; a credit wait that runs out (LANDING_CREDIT_WAIT_S) sends the rest of that transfer staged, so a burst on every stage at once lengthens itself. The decode credit round trip is not timed: a small partition and slow credit return are not told apart. Levers (engine, not measured): more landing slots per stage, or a credit retry per slot', atom_th('landing_stall_events'))
 FROM atom_pd_send_stalls WHERE cause_key = 'landing'
-HAVING count(*) >= 3
+HAVING count(*) >= atom_th('landing_stall_events')
 UNION ALL
 SELECT 44, 'finding', 'pd.build waits more than it runs',
   printf('%s: pd.build %.2f ms a send, on CPU at most %.0f%%%s: %s%.1f ms waiting%s', iif(c.grp = -1, 'all pd-send',
@@ -805,8 +821,9 @@ SELECT 44, 'finding', 'pd.build waits more than it runs',
     iif(c.build_wait_src = 'bound', 'at least ', ''), c.build_wait_ms,
     coalesce((SELECT printf('; a GIL wait: %.0f%% of it while another sender of this process runs Python (atom_pd_build_wait_holders)',
       100 * h.other_send_python) FROM atom_pd_build_wait_holders h WHERE h.grp = -1 AND h.waits > 0), '')),
-  'rule: span CPU clocks bound pd.build''s on-CPU share < 60% (atom_pd_build_cpu); making it cheaper saves at least its own CPU, and under load also part of the others'' wait'
-FROM atom_pd_build_cpu c WHERE c.grp = -1 AND c.build_cpu_max < 0.6
+  printf('rule: span CPU clocks bound pd.build''s on-CPU share < %g%% (atom_pd_build_cpu); making it cheaper saves at least its own CPU, and under load also part of the others'' wait',
+    100 * atom_th('pd_build_cpu'))
+FROM atom_pd_build_cpu c WHERE c.grp = -1 AND c.build_cpu_max < atom_th('pd_build_cpu')
 UNION ALL
 SELECT 45, 'finding', 'pd.build: per-element Python work',
   printf('%s: %.3f us %s over %.0f a send (R^2 %.2f) = %.0f%% of its %.2f ms', iif(grp = -1, 'all pd-send',
@@ -818,8 +835,9 @@ FROM (SELECT * FROM atom_pd_build_fit WHERE x IN ('items', 'pages', 'desc', 'dst
 UNION ALL
 SELECT 46, 'finding', 'pd-send senders wait for a CPU',
   printf('%s: run queue %.0f%% of the send wall', substr(process, instr(process, ' · ') + 3), 100 * runq_share),
-  'rule: the senders'' thread run-queue counters > 10% of their send wall (atom_pd_send_thread_split)'
-FROM atom_pd_send_thread_split WHERE utid IS NULL AND runq_src = 'thread counter' AND runq_share > 0.1
+  printf('rule: the senders'' thread run-queue counters > %g%% of their send wall (atom_pd_send_thread_split)',
+    100 * atom_th('pdsend_runq_share'))
+FROM atom_pd_send_thread_split WHERE utid IS NULL AND runq_src = 'thread counter' AND runq_share > atom_th('pdsend_runq_share')
 -- AgentX handoff (atom.agentx): the P/D hand-off loop over the window (ratios of
 -- window means) and the collapse detector (rules in atom_agentx_rule)
 UNION ALL
@@ -1015,25 +1033,28 @@ UNION ALL
 SELECT 51, 'finding', 'TTFT: one segment dominates (tracepoints)',
   printf('%s: %.0f%% of the mean P arrive -> D first token (mean %.1f of %.1f ms; p50 %.1f · p90 %.1f ms) over %d complete chains',
     s.segment, 100 * s.share_of_e2e, s.mean_ms, e.mean_ms, s.p50_ms, s.p90_ms, s.chains),
-  'rule: one segment''s mean >= 50% of the mean e2e over >= 20 complete chains (atom_req_chain), prefill (the expected '
-    || 'work) left out; e2e leaves out API ingress, router and D''s response path'
+  printf('rule: one segment''s mean >= %g%% of the mean e2e over >= %g complete chains (atom_req_chain), prefill (the expected '
+    || 'work) left out; e2e leaves out API ingress, router and D''s response path', 100 * atom_th('ttft_segment_share'),
+    atom_th('ttft_segment_share.chains'))
     || iif(s.segment = 'notify landing', '; notify landing also holds the P-D clock error (a p50 below 0 = skew, not time)', '')
 FROM atom_tp_chain_split s JOIN atom_tp_chain_split e ON e.segment = 'e2e'
-WHERE s.seg_ord <= 8 AND s.segment != 'prefill' AND s.share_of_e2e >= 0.5 AND s.chains >= 20
+WHERE s.seg_ord <= 8 AND s.segment != 'prefill' AND s.share_of_e2e >= atom_th('ttft_segment_share')
+  AND s.chains >= atom_th('ttft_segment_share.chains')
 UNION ALL
 SELECT 52, 'finding', 'decode missed warm prefixes (tracepoints)',
   printf('%s: %d of %d landed requests (%.0f%%) were warm on P (hit >= 0.5) but held >= 0.25 less here; hit < 0.5 on %.0f%%',
     node, missed, requests, 100 * missed_share, 100 * low_hit_share),
-  'rule: missed > 20% of a decode''s landed requests, >= 20 landed (atom_route_miss): routed where the prefix was not held, '
-    || 'or evicted before the turn came back'
-FROM atom_tp_route_node WHERE requests >= 20 AND missed_share > 0.2
+  printf('rule: missed > %g%% of a decode''s landed requests, >= %g landed (atom_route_miss): routed where the prefix was not held, '
+    || 'or evicted before the turn came back', 100 * atom_th('route_miss_share'), atom_th('route_miss_share.requests'))
+FROM atom_tp_route_node WHERE requests >= atom_th('route_miss_share.requests') AND missed_share > atom_th('route_miss_share')
 UNION ALL
 SELECT 53, 'finding', 'P->D sends queue longer than they write (tracepoints, exact)',
   printf('%s stage %s: queue p50 %.1f ms vs write p50 %.1f ms (p90 %.1f vs %.1f) over %d paired sends, %d failed', node,
     coalesce(stage, '?'), queue_p50_ms, write_p50_ms, queue_p90_ms, write_p90_ms, paired, failed),
-  'rule: exact queue p50 > 2x write p50 (of the ok sends), >= 20 paired sends (atom_pd_send_exact); finding 13 reads '
-    || 'the engine metrics'' means'
-FROM atom_tp_pd_send_stage WHERE paired >= 20 AND queue_p50_ms > 2 * write_p50_ms
+  printf('rule: exact queue p50 > %gx write p50 (of the ok sends), >= %g paired sends (atom_pd_send_exact); finding 13 reads '
+    || 'the engine metrics'' means', atom_th('pd_send.queue_over_write'), atom_th('pd_send.paired'))
+FROM atom_tp_pd_send_stage
+WHERE paired >= atom_th('pd_send.paired') AND queue_p50_ms > atom_th('pd_send.queue_over_write') * write_p50_ms
 -- capacity (atom.capacity): A, the binding stage's 30 s pass-time fit, the closed loop (ord 1800-1819)
 UNION ALL
 SELECT ord, section, item, value, note FROM atom_capacity_card
@@ -1165,36 +1186,42 @@ UNION ALL
 SELECT 54, 'finding', 'Store load threads wait for the forward stream',
   group_concat(printf('stage %d: %.2f of %d threads busy, %.0f%% of it fence + slot wait', stage, busy_threads, threads,
     100 * forward_stream_waits), ' · '),
-  'rule: fence + slot wait > 50% of the load threads'' busy time and > 70% of them busy (atom_storeload_busy): '
-    || 'loads queue behind the forward'
-FROM atom_storeload_busy WHERE stage IS NOT NULL AND forward_stream_waits > 0.5 AND busy_threads > 0.7 * threads
+  printf('rule: fence + slot wait > %g%% of the load threads'' busy time and > %g%% of them busy (atom_storeload_busy): '
+    || 'loads queue behind the forward', 100 * atom_th('storeload_stream_wait'), 100 * atom_th('storeload_stream_wait.busy'))
+FROM atom_storeload_busy WHERE stage IS NOT NULL AND forward_stream_waits > atom_th('storeload_stream_wait')
+  AND busy_threads > atom_th('storeload_stream_wait.busy') * threads
 HAVING count(*) > 0
 UNION ALL
 SELECT 55, 'finding', 'hold gauge phase-locked',
   printf('%.0f%% of the metrics pushes within 20 ms of a collect vs %.0f%% of random instants', 100 * push_within_20ms,
     100 * random_within_20ms),
-  'rule: > 3x random over >= 20 pushes: Little on requests_deferred_free runs high; read the leg request-seconds'
-FROM atom_hold_gauge_phase WHERE pushes >= 20 AND push_within_20ms > 3 * random_within_20ms
+  printf('rule: > %gx random over >= %g pushes: Little on requests_deferred_free runs high; read the leg request-seconds',
+    atom_th('hold_gauge_phase'), atom_th('hold_gauge_phase.pushes'))
+FROM atom_hold_gauge_phase
+WHERE pushes >= atom_th('hold_gauge_phase.pushes') AND push_within_20ms > atom_th('hold_gauge_phase') * random_within_20ms
 UNION ALL
 SELECT 56, 'finding', 'PP head holds the stage-0 GPU',
   printf('%.2f pts of stage-0 wall (anchored gaps); %s', head_share_anchored_pts,
     iif(bind_pts_lo IS NULL, 'its carry to a stage not measured',
         printf('~%.2f-%.2f pts of stage %d', bind_pts_lo, bind_pts_hi, bind_stage))),
-  'rule: anchored gaps >= 1.5 pts and the replay judged (quality ok): the stage-0 runner waits for the head''s next RPC '
-    || 'while the head is busy (atom_head_share)'
-FROM atom_head_share WHERE quality = 'ok' AND head_share_anchored_pts >= 1.5
+  printf('rule: anchored gaps >= %g pts and the replay judged (quality ok): the stage-0 runner waits for the head''s next RPC '
+    || 'while the head is busy (atom_head_share)', atom_th('head_share'))
+FROM atom_head_share WHERE quality = 'ok' AND head_share_anchored_pts >= atom_th('head_share')
 UNION ALL
 SELECT 57, 'finding', 'head GIL contention',
   printf('busy off-CPU %.1f%% of the main thread, another head thread on CPU %.0f%% of it (base %.0f%%)', 100 * o.of_main,
     100 * o.other_on_cpu, 100 * n.other_on_cpu),
-  'rule: busy off-CPU >= 10% of the main thread''s samples and another head thread on CPU >= 30 points above the base rate'
+  printf('rule: busy off-CPU >= %g%% of the main thread''s samples and another head thread on CPU >= %g points above the base rate',
+    100 * atom_th('head_gil_off_cpu'), 100 * atom_th('head_gil_off_cpu.excess'))
 FROM atom_head_gil o JOIN atom_head_gil n ON n.cls = 'busy, on-CPU'
-WHERE o.cls = 'busy, off-CPU' AND o.of_main >= 0.10 AND o.other_on_cpu - n.other_on_cpu >= 0.3
+WHERE o.cls = 'busy, off-CPU' AND o.of_main >= atom_th('head_gil_off_cpu')
+  AND o.other_on_cpu - n.other_on_cpu >= atom_th('head_gil_off_cpu.excess')
 UNION ALL
 SELECT 58, 'finding', 'head block bookkeeping',
   printf('%.1f ms/pass, %.0f%% of the head main thread''s wall (%s)', ms_per_pass, 100 * of_wall, scope),
-  'rule: block accounting (allocate, publish, free) >= 25% of the head main thread''s wall (atom_head_blocks)'
-FROM atom_head_blocks WHERE kind = '(all)' AND caller = '(all)' AND of_wall >= 0.25
+  printf('rule: block accounting (allocate, publish, free) >= %g%% of the head main thread''s wall (atom_head_blocks)',
+    100 * atom_th('head_blocks'))
+FROM atom_head_blocks WHERE kind = '(all)' AND caller = '(all)' AND of_wall >= atom_th('head_blocks')
   AND scope = iif(EXISTS (SELECT 1 FROM atom_head_blocks WHERE scope = 'full window'), 'full window', 'profiling window')
 -- not measured: the importer's atom.coverage entries that are absent or not applicable, one row per family and
 -- status (the scopes it holds for) with the vocabulary key (ord 5000+)

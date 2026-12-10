@@ -38,11 +38,21 @@ def _notes(w, listener: int, sender: int, j: int, t: int, dur: int, queue_ms: in
     note(sender, t + dur - MS // 10, "pd.done", 10, 1)
 
 
-def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
+# start-stamped counters (s since T0 -> value): each holds until the next stamp of its track
+COUNTERS = {
+    "N0 · PP stage 0 (engine metrics)": {"gpu forward ms/step": {1: 5.0, 4: 7.0, 7: 9.0},
+                                         "device: compute share": {1: 0.5, 4: 0.6, 7: 0.7},
+                                         "steps/s": {1: 50.0, 4: 50.0, 7: 50.0}},
+    "N0 · node (host-n0)": {"rdma0 tx GB/s": {0: 1.0, 5: 5.0, 6: 1.0, 10: 1.0}},
+    "N0 · Store masters (metrics)": {"master0 evicted GiB/s": {0: 0.0, 5: 2.0, 6: 0.0, 10: 0.0}},
+}
+
+
+def _trace(sp, path, split_reply: bool, tp: bool = False, counters: bool = False) -> str:
     """A PP head (a pass every 20 ms: a forward RPC waiting 7 ms for its reply, then a connector RPC
     that does not wait) and a stage-0 runner sending P->D from a worker thread; split_reply: the
     wait is its own dispatch.reply_wait span (an older catalog), else inline in dispatch.rpc; tp: the
-    sends' tracepoints too."""
+    sends' tracepoints too; counters: the COUNTERS tracks and the runner's forwards."""
     writer = sp.load("hostview.trace.writer")
     w = writer.TraceWriter(str(path))
     w.clock_identity(T0)
@@ -61,7 +71,7 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
             w.slice(hm, t + 2 * MS, 7 * MS, "dispatch.reply_wait")
         w.slice(hm, t + 9 * MS + MS // 5, 3 * MS // 10, "dispatch.rpc", {"cpu_ms": 0.3, "offcpu_ms": 0.0, "wait": 0})
     runner = w.process(1001, runner_name, ["node=N0", "role=model_worker", "title=ATOM::TP0", "pid=1001", "stage=0", "rank=0"], 40)
-    w.thread(runner, 1001, 1001, "MainThread")
+    rm = w.thread(runner, 1001, 1001, "MainThread")
     sender = w.thread(runner, 1001, 1002, "pd-send-worker_0")
     listener = w.thread(runner, 1001, 1003, "mooncake-listener")
     for j in range(SENDS):
@@ -81,6 +91,14 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
     w.instant(lane, T0, "sysprof.span targets",
               _targets(sp, "pp_head_engine", head_name, [("x.a", "atom.x", "X.a"), ("x.b", "atom.x", "X.b")], 6))
     w.instant(lane, T0, "sysprof.span targets", _targets(sp, "model_worker", runner_name, [], 12))
+    for i in range(PASSES if counters else 0):  # the stage-0 runner's forward of each pass, for the head replay
+        w.slice(rm, T0 + S // 10 + i * 20 * MS + 2 * MS, 6 * MS, "runner.forward")
+    for i, (name, tracks) in enumerate(COUNTERS.items() if counters else ()):
+        up = w.process(2000 + i, name, ["node=N0"], 50 + i)
+        for track, pts in tracks.items():
+            tr = w.counter_track(up, track, "")
+            for t, v in pts.items():
+                w.counter(tr, T0 + t * S, v)
     w.close()
     return str(path)
 
@@ -357,3 +375,31 @@ def test_the_hold_names_an_absent_finished_rate(sp, tp_bin, tmp_path):
         tp.close()
     assert row == {"status": "not measured",
                    "reason": "no requests finished/s track (atom:requests_finished_total absent from the scrape)"}
+
+
+def test_one_definition_spans_views_read_the_interval_after_a_stamp(sp, tp_bin, tmp_path):
+    """The head replay's engine G and head share per interval, and a stall's NIC and Store eviction rates, take each
+    counter value over [its stamp, the next stamp)."""
+    query = sp.load("hostview.query")
+    tp = query._tp(_trace(sp, tmp_path / "t.pftrace", False, counters=True))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        q = lambda sql: query._rows(tp, sql)  # noqa: E731
+        g = {r["l"]: r["g"] for r in q("SELECT l, g FROM _atom_hr_fwd")}
+        iv = q("SELECT ts, ts_next, dt, replay_idle FROM atom_head_share_iv")
+        gaps = q("SELECT ts, ts_end FROM atom_hr_gap")
+        (st,) = q("SELECT dur_ms, nic_tx_gb_per_s, nic_tx_window_gb_per_s, store_evicted_gib_s, "
+                  "window_store_evicted_gib_s FROM atom_pd_send_stalls")
+    finally:
+        tp.close()
+    inside = {lo: [x for lo2, x in ((((t - T0) // S), x) for t, x in g.items()) if lo2 in range(lo, lo + 3)]
+              for lo in (1, 4)}
+    assert inside[1] and set(inside[1]) == {5 * MS} and inside[4] and set(inside[4]) == {7 * MS}
+    assert [(r["ts"] - T0, r["ts_next"] - T0) for r in iv] == [(1 * S, 4 * S), (4 * S, 7 * S)]
+    for r in iv:  # the replayed idle inside [ts, ts_next)
+        idle = sum(max(0, min(x["ts_end"], r["ts_next"]) - max(x["ts"], r["ts"])) for x in gaps)
+        assert r["replay_idle"] == pytest.approx(idle / S / r["dt"])
+    # the stuck send at +5.1 s is inside the [5, 6) s NIC burst and Store eviction: 5 GB/s, 2 GiB/s over its +-5 s
+    assert (st["nic_tx_gb_per_s"], st["nic_tx_window_gb_per_s"]) == (pytest.approx(5.0), pytest.approx(1.4))
+    assert st["store_evicted_gib_s"] == pytest.approx(2.0 / (st["dur_ms"] / 1e3 + 10))
+    assert st["window_store_evicted_gib_s"] == pytest.approx(0.2)

@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""One definition: every counter value holds from its ts to the next, as Perfetto draws it (the importer's rates
+at their interval's start, the views read the interval after a stamp), and every cut-off is one row of
+``atom.thresholds: atom_threshold`` that the card's findings and the verdict both read."""
+
+import gzip
+import json
+from pathlib import Path
+
+import pytest
+
+import host_fixture as sf
+
+S = 1_000_000_000
+
+
+class _W:
+    """A TraceWriter stand-in that keeps each counter track's (ts, value) points."""
+
+    def __init__(self):
+        self.pts: dict[str, list] = {}
+
+    def counter_track(self, parent, name, unit=""):
+        self.pts[name] = []
+        return name
+
+    def counter(self, tr, ts, value):
+        self.pts[tr].append((ts, value))
+
+
+def _importer(w):
+    from hostview.export.importer import RunImporter
+
+    imp = object.__new__(RunImporter)  # the writers alone: no run directory
+    imp.w = w
+    return imp
+
+
+def test_one_definition_a_step_lands_at_the_same_ts():
+    """A counter whose rate steps from 1/s to 3/s at t = 10 s, scraped every 10 s, and the same rates held over
+    their intervals: both write the step at 10 s."""
+    from hostview.export.process import _held_counter
+
+    w = _W()
+    samples = [(0.0, {"x": 0.0}), (10.0, {"x": 10.0}), (20.0, {"x": 40.0})]
+    _importer(w)._emit_rate(1, "rate", "1/s", samples, lambda m: m["x"])
+    _held_counter(w, w.counter_track(1, "held"), [(0.0, 10.0, 1.0), (10.0, 20.0, 3.0)])
+    assert w.pts["rate"] == [(0, 1.0), (10 * S, 3.0)]
+    assert [p for p in w.pts["held"] if p[1] == 3.0] == [(10 * S, 3.0)]
+
+
+def _window_trace(path: Path, t_end: float, tracks: dict[str, list]) -> str:
+    """A trace with a 'profiling window' [0, t_end] s and one process's counter tracks of (ts ns, value) points."""
+    from hostview.trace.writer import TraceWriter
+
+    w = TraceWriter(str(path))
+    w.clock_identity(0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), 0, int(t_end * S), "profiling window", {})
+    up = w.process(2, "N-a · probe", ["node=N-a"], 1)
+    for name, pts in tracks.items():
+        tr = w.counter_track(up, name, "")
+        for ts, v in pts:
+            w.counter(tr, ts, v)
+    w.close()
+    return str(path)
+
+
+def test_one_definition_a_rate_holds_across_a_gap(tmp_path, tp_bin):
+    """A mean whose denominator does not move over [10, 20) s and a counter reset over [10, 20) s: neither writer
+    stamps that interval, so the rate stamped at 0 s holds over [0, 20) s."""
+    from hostview.query import _rows, _tp
+
+    w = _W()
+    imp = _importer(w)
+    t = [0.0, 10.0, 20.0, 30.0]
+    mean = [{"n": 0.0, "d": 0.0}, {"n": 50.0, "d": 10.0}, {"n": 50.0, "d": 10.0}, {"n": 150.0, "d": 20.0}]
+    imp._emit_ratio(1, "mean", "", list(zip(t, mean)), lambda m: m["n"], lambda m: m["d"])
+    imp._emit_rate(1, "rate", "1/s", list(zip(t, [{"x": 0.0}, {"x": 10.0}, {"x": 2.0}, {"x": 32.0}])), lambda m: m["x"])
+    assert w.pts == {"mean": [(0, 5.0), (20 * S, 10.0)], "rate": [(0, 1.0), (20 * S, 3.0)]}
+    tp = _tp(_window_trace(tmp_path / "gap.pftrace", 30.0, w.pts))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.base")
+        iv = {(r["track"], r["ts"]): (r["dur"], r["value"])
+              for r in _rows(tp, "SELECT track, ts, dur, value FROM atom_proc_counter_iv")}
+    finally:
+        tp.close()
+    assert iv == {("mean", 0): (20 * S, 5.0), ("mean", 20 * S): (10 * S, 10.0),
+                  ("rate", 0): (20 * S, 1.0), ("rate", 20 * S): (10 * S, 3.0)}
+
+
+@pytest.fixture(scope="module")
+def pr_trace(tmp_path_factory) -> str:
+    """The skill run with ROCm/ATOM#4369's families (the producer's 'Gates closed' summaries among them)."""
+    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+    from hostview.export.run import export_run
+
+    tmp = tmp_path_factory.mktemp("one-def-pr")
+    out = str(tmp / "pr.pftrace")
+    export_run(str(sf.build(tmp / "runs", pr=True)), out, point=sf.POINT, agg_jobs=1)
+    return out
+
+
+# track -> (the first source sample's time, the sample a rate ending there would be stamped at): each moved writer
+FIRST = {
+    "steps/s": sf.TA,  # _emit_rate on the producer's scrape (prefill: the first target of a round)
+    "gpu forward ms/step (tp_rank 0)": sf.TA + 0.05,  # _emit_ratio on decode0's
+    "prefill passes per interval (server.log)": sf.TA,  # per scrape interval
+    "prefill small-pass share (< 16,320 new tok)": sf.TA,
+    "rdma0 tx GB/s": sf.TA,  # the node sampler's NIC rows, 1 s
+    "cpu cores": sf.TA - 1.0,  # the sched rows' rate covers the tick before the row
+    "admission gate closed share gate=kv": sf.TA + 3,  # the 10 s 'Engine 000' summaries
+    "gate closed s per summary gate=kv": sf.TA + 3,
+    "prefix cache evicted blocks/s": sf.TA,  # decode1's 15 s '[Cache Pool]' lines
+    "stranded objects/min (lookup stats)": sf.W0 - 60,  # the producer's per-minute lookup stats
+}
+
+
+def test_one_definition_every_moved_writer_stamps_its_intervals_start(pr_trace, tp_bin):
+    from hostview.query import _rows, _tp
+
+    tp = _tp(pr_trace)
+    try:
+        first = {r["track"]: r["first"] / S for r in _rows(
+            tp, "SELECT t.name AS track, min(c.ts) AS first FROM counter c JOIN process_counter_track t "
+                "ON c.track_id = t.id GROUP BY t.name")}
+    finally:
+        tp.close()
+    off = {k: round(first[k] - t, 2) for k, t in FIRST.items() if k in first and abs(first[k] - t) > 1.0}
+    assert set(FIRST) <= set(first) and not off, off
+
+
+def _varying(orig):
+    """The fixture's scrape with series that move every round k: the producer's new tokens 1000 (k + 1) in
+    [k, k + 1), its waiting gauge k, every KV usage gauge k / 100 and each decode's running gauge k."""
+    def scrape(k, t):
+        out = orig(k, t)
+        out["prefill"].update({"atom:prefill_batch_tokens_sum": 500.0 * k * (k + 1), "atom:requests_waiting": k,
+                               "atom:kv_cache_usage_ratio": k / 100})
+        for d in ("decode0", "decode1"):
+            out[d].update({'atom:scheduler_requests{state="running"}': k, "atom:kv_cache_usage_ratio": k / 100})
+        return out
+    return scrape
+
+
+@pytest.fixture(scope="module")
+def varying(tmp_path_factory):
+    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+    from hostview.export.run import export_run
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(sf, "_scrape", _varying(sf._scrape))
+    try:
+        tmp = tmp_path_factory.mktemp("one-def-var")
+        out = str(tmp / "var.pftrace")
+        export_run(str(sf.build(tmp / "runs", pr=True)), out, point=sf.POINT, agg_jobs=1)
+    finally:
+        mp.undo()
+    return out
+
+
+def _k(ts: int) -> int:
+    """The scrape round of a stamp (rounds every 10 s from TA; a target's own offset is under 0.2 s)."""
+    return round((ts / S - sf.TA) / 10)
+
+
+def test_one_definition_views_read_the_interval_after_a_stamp(varying, tp_bin):
+    """The verdict, capacity, decode-bin and stage-fit views take a rate from [ts, ts_next) and a gauge at an
+    interval's end from its sample at ts_next."""
+    from hostview.query import _rows, _tp
+
+    tp = _tp(varying)
+    try:
+        for m in ("verdict", "capacity", "decode_bins", "stagefit"):
+            tp.query(f"INCLUDE PERFETTO MODULE atom.{m}")
+        feed = _rows(tp, "SELECT * FROM atom_v_feed_iv")
+        head = _rows(tp, "SELECT * FROM atom_cap_head_scrape")
+        dec = _rows(tp, "SELECT node, ts, ts_next, running FROM atom_v_decode_iv")
+        bins = _rows(tp, "SELECT node, ts, kv_usage FROM atom_decode_iv_n")
+        sf30 = _rows(tp, "SELECT ts, ts_end, tok FROM atom_sf_iv")
+    finally:
+        tp.close()
+    assert feed and head and dec and bins and sf30
+    for r in feed:
+        k = _k(r["ts"])
+        assert _k(r["ts_next"]) == k + 1
+        assert (r["tok_per_s"] * r["dt"], r["waiting_end"], r["kv_used"]) == (
+            pytest.approx(1000 * (k + 1)), k + 1, pytest.approx((2 * k + 1) / 200))
+    assert all(h["tok"] == pytest.approx(1000 * (_k(h["ts"]) + 1)) for h in head)
+    ends = {(d["node"], d["ts"]): _k(d["ts_next"]) for d in dec}
+    assert all(d["running"] == _k(d["ts_next"]) for d in dec)
+    assert all(b["kv_usage"] == pytest.approx(ends[(b["node"], b["ts"])] / 100) for b in bins)
+    for r in sf30:  # the new tokens of [ts, ts_end): the cumulative counter's difference at its two scrapes
+        a, b = _k(r["ts"]), _k(r["ts_end"])
+        assert r["tok"] == pytest.approx(500 * (b * (b + 1) - a * (a + 1)))
+
+
+# -- one threshold table ---------------------------------------------------------------------------
+def test_one_definition_every_target_and_cut_off_is_one_row(tmp_path, tp_bin):
+    """The table the verdict loads is the one the card reads, a name is one row, and every criterion target names
+    one."""
+    from hostview import criteria, query
+
+    tp = query._tp(_window_trace(tmp_path / "t.pftrace", 1.0, {}))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.thresholds")
+        rows = query._rows(tp, "SELECT name, value FROM atom_threshold")
+        th = query._rows(tp, "SELECT atom_th('pd_send.queue_over_write') AS x")[0]["x"]
+    finally:
+        tp.close()
+    names = [r["name"] for r in rows]
+    assert len(names) == len(set(names)) and {r["name"]: r["value"] for r in rows} == query.thresholds()
+    assert th == query.thresholds()["pd_send.queue_over_write"]
+    assert not [r.id for r in criteria.CRITERIA if r.target and r.target not in names]
+
+
+def _rewrite_scrape(run: Path, fn) -> None:
+    p = run / "telemetry" / "scrape.jsonl.gz"
+    with gzip.open(p, "rt") as f:
+        rows = [fn(json.loads(x)) for x in f]
+    p.write_bytes(gzip.compress("".join(json.dumps(r) + "\n" for r in rows).encode()))
+
+
+def _card(trace: str) -> dict:
+    from hostview import query
+
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        return {(r["ord"], r["item"]): r for r in query._rows(tp, "SELECT * FROM atom_card WHERE section = 'finding'")}
+    finally:
+        tp.close()
+
+
+@pytest.mark.parametrize("queue_x", [1.5, 0.8])
+def test_one_definition_card_and_verdict_flag_the_same_send(tmp_path, tp_bin, queue_x):
+    """The fixture's P->D sends queue 1.5x (then 0.8x) their write on every stage: the card's finding and the
+    verdict's S4 flag them together (the card cut at 2x before), or neither does."""
+    from hostview import verdict
+    from hostview.export.run import export_run
+
+    run = sf.build(tmp_path / "runs", pr=True)
+
+    def queue(r):
+        for k in list(r.get("m") or {}):
+            if k.startswith('atom:pd_send_phase_seconds_sum{phase="queue"'):
+                w = k.replace('phase="queue"', 'phase="write"')
+                r["m"][k] = round(queue_x * r["m"][w], 6)
+        return r
+
+    _rewrite_scrape(run, queue)
+    trace = str(tmp_path / "run.pftrace")
+    export_run(str(run), trace, point=sf.POINT, agg_jobs=1)
+    card = _card(trace)
+    s4 = next(c for c in verdict.build(trace).criteria if c.id == "S4")
+    flagged = (13, "P->D sends queue longer than they write") in card
+    assert flagged == ("queue > write on stage 0, 1" in s4.note) == (queue_x > 1)
+    assert s4.passed is (False if queue_x > 1 else None)  # pool util and transfer p99 not measured
+
+
+def _paced_trace(path: Path, busy_pct: float) -> str:
+    """Two PP stages over a 600 s window: engine metrics (stage 0 computes 0.85 of its wall, stage 1 0.5), each
+    stage GPU's busy % (stage 0's busy_pct, stage 1's 60) and sclk, and a runner loop per stage (own host work 0.3)."""
+    from hostview.trace.writer import TraceWriter
+
+    t0, win = 1_800_000_000 * S, 600
+    w = TraceWriter(str(path))
+    w.clock_identity(t0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), t0, win * S, "profiling window", {})
+    for st, f, busy in ((0, 0.85, busy_pct), (1, 0.5, 60.0)):
+        em = w.process(100 + st, f"P-h1 · PP stage {st} (engine metrics)", ["node=P-h1"], 10 + st)
+        gpu = w.process(200 + st, f"P-h1 · PP stage {st} GPU (0000:0{st}:00.0)", ["node=P-h1"], 20 + st)
+        for tr, name, v in ((w.counter_track(em, "device: compute share"), "f", f),
+                            (w.counter_track(em, "device: upstream wait share"), "r", 0.05),
+                            (w.counter_track(em, "steps/s"), "s", 10.0), (w.counter_track(gpu, "gpu busy %"), "b", busy),
+                            (w.counter_track(gpu, "gpu sclk MHz"), "c", 2000.0)):
+            for k in range(-1, win // 10 + 2):
+                w.counter(tr, t0 + k * 10 * S, v)
+        runner = w.process(300 + st, f"P-h1 · TP0 (stage {st})", ["node=P-h1", "role=model_worker", f"stage={st}",
+                                                                 "rank=0", f"pid={300 + st}"], 30 + st)
+        main = w.thread(runner, 300 + st, 300 + st, "MainThread")
+        for k in range(win * 10):  # a 30 ms forward every 100 ms
+            w.slice(main, t0 + k * S // 10, 30_000_000, "runner.forward")
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("busy_pct", [70.0, 80.0])
+def test_one_definition_card_and_verdict_flag_the_same_gpu_active_share(tmp_path, tp_bin, busy_pct):
+    """Stage 0's GPU active 70% against a device compute share of 0.85 (0.82x): the verdict's V2 and the card's
+    pacing both read its device time as not compute (the card cut at 0.7x before); at 80% (0.94x) neither does."""
+    from hostview import verdict
+
+    trace = _paced_trace(tmp_path / "paced.pftrace", busy_pct)
+    v = verdict.build(trace)
+    card = [r for (o, _), r in _card(trace).items() if o == 30]
+    flagged = busy_pct / 100 < verdict.BUSY_VS_F * 0.85
+    assert v.producer["device_not_compute"] == ([0] if flagged else [])
+    assert [r["item"] for r in card] == [
+        "PP stage device time is not compute (GPU idle inside the forward)" if flagged else "PP stage paced by its device (GPU)"]

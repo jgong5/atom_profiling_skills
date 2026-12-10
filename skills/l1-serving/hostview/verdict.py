@@ -45,44 +45,45 @@ import launchfacts
 from hostview import CONTRACT, decode_index, source_digest
 from hostview import coverage as cov
 from hostview import criteria as cr
-from hostview.query import _rows, _tp
+from hostview.query import _rows, _tp, thresholds
 
 VERDICT_VERSION = 6  # the page's rules: bump when a criterion or the role rule changes
 
-CEILING_FULL_S = 60.0  # full-feed seconds the run's own ceiling needs; else the stage fit, else none (M-CEIL)
+TH = thresholds()  # every cut-off below and in the criteria (sql/atom/thresholds.sql: atom_threshold)
+CEILING_FULL_S = TH["ceiling_full_feed_s"]  # full-feed seconds the run's own ceiling needs; else the stage fit, else none (M-CEIL)
 FULL_STEP_TOK = float(launchfacts.FALLBACK["max_num_batched_tokens"])  # ATOM's default token budget
 M_CEIL = "not measured: no producer ceiling (no full-feed intervals and no stage fit; give --ceiling or a stage reference)"
-AVOIDABLE_OK = 0.02  # P8: avoidable compute (draft window rebuild + big prefix losses) per computed token
-ACCOUNT_OK = 0.01  # S2: unexplained, and E-only / n.a. buckets, each at most this share of the limiting GPU's wall
-FIT_OK_R2 = 0.8  # the capacity ledger's pass-time fit predicts a stage's time from this R2 (its FIT_MIN_R2)
+AVOIDABLE_OK = TH["avoidable_compute"]  # P8: avoidable compute (draft window rebuild + big prefix losses) per computed token
+ACCOUNT_OK = TH["account_unexplained"]  # S2: unexplained, and E-only / n.a. buckets, each at most this share of the limiting GPU's wall
+FIT_OK_R2 = TH["fit_r2"]  # the capacity ledger's pass-time fit predicts a stage's time from this R2 (its FIT_MIN_R2)
 # P10-P12 (spans trace, atom.headreplay): what the PP head costs
-HEAD_SHARE_OK = 1.5  # P10: head share, points of the stage-0 GPU's wall
-HEAD_GIL_OFF = 0.10  # P11: the head main thread busy but off CPU, share of its samples ...
-HEAD_GIL_EXCESS = 0.3  # ... with another head thread on CPU this much above the base rate
-HEAD_BLOCKS_OK = 0.25  # P12: block accounting (allocate, publish, free) share of the head main thread's wall
-DEGRADED_HIT = 0.5  # a 'degraded' hand-off minute: decode holds under half the prefix ...
-DEGRADED_QUEUE_X = 3.0  # ... while the worst pd-send queue exceeds 3x the stage-0 write
-DEGRADED_OK = 0.10  # S3 fails when degraded minutes exceed this share of the window
-HELD_OK = 0.73  # D7: decode prefix held when retention suffices; a labelled default (HELD_OK_SOURCE), --held-ok
+HEAD_SHARE_OK = TH["head_share"]  # P10: head share, points of the stage-0 GPU's wall
+HEAD_GIL_OFF = TH["head_gil_off_cpu"]  # P11: the head main thread busy but off CPU, share of its samples ...
+HEAD_GIL_EXCESS = TH["head_gil_off_cpu.excess"]  # ... with another head thread on CPU this much above the base rate
+HEAD_BLOCKS_OK = TH["head_blocks"]  # P12: block accounting (allocate, publish, free) share of the head main thread's wall
+DEGRADED_HIT = TH["degraded_minutes.hit"]  # a 'degraded' hand-off minute: decode holds under this share of the prefix ...
+DEGRADED_QUEUE_X = TH["degraded_minutes.queue_x"]  # ... while the worst pd-send queue exceeds this x the stage-0 write
+DEGRADED_OK = TH["degraded_minutes"]  # S3 fails when degraded minutes exceed this share of the window
+HELD_OK = TH["held_ok"]  # D7: decode prefix held when retention suffices; a labelled default (HELD_OK_SOURCE), --held-ok
 HELD_OK_SOURCE = "calibrated on one workload, not derived"
-ERRORS_OK = 1e-4  # failed requests per request
-EVICTED_OK = 0.01  # V1: a GPU process's queues evicted by the KFD at most this share of the window
-KFD_SAMPLED_OK = 0.9  # V1: a node counts as recorded when its kfd sampler read GPU processes this share of the window
-BUSY_VS_F = 0.9  # V2: GPU busy % below this x the device compute share = the GPU idled inside the forward (healthy >= 1.03)
+ERRORS_OK = TH["errors_per_request"]  # failed requests per request
+EVICTED_OK = TH["kfd_evicted_share"]  # V1: a GPU process's queues evicted by the KFD at most this share of the window
+KFD_SAMPLED_OK = TH["kfd_evicted_share.sampled"]  # V1: a node counts as recorded when its kfd sampler read GPU processes this share of the window
+BUSY_VS_F = TH["busy_vs_device_compute"]  # V2: GPU busy % below this x the device compute share = the GPU idled inside the forward (healthy >= 1.03)
 # D4 with decode spans: the TP workers' wait for the next step, a share of the step (1:1 step time; overlapping
-# schedule / postprocess with the forward leaves only the step's hand-off, well under 1% of a decode step)
-DECODE_HOST_GAP_OK = 0.01
+# schedule / postprocess with the forward leaves only the step's hand-off, well under it)
+DECODE_HOST_GAP_OK = TH["decode_host_gap.spans"]
 # in a closed loop the limiting role is whoever is really full
-SEATS_FULL = 0.6  # a decode tier below this share of its seats, D6 passing, cannot bind
-SPARE_FULL = 0.10  # the producer is full within this share of its full rate (ceiling x full-feed F) ...
-QUEUE_FULL_X = 0.5  # ... or when its queue is over this share of the client TTFT
+SEATS_FULL = TH["seats_full"]  # a decode tier below this share of its seats, D6 passing, cannot bind
+SPARE_FULL = TH["producer_spare_full"]  # the producer is full within this share of its full rate (ceiling x full-feed F) ...
+QUEUE_FULL_X = TH["producer_queue_full"]  # ... or when its queue is over this share of the client TTFT
 # Hand-off role: (a) finished requests hold over this share of the KV pool while the kv gate is closed,
 # with kv_blocks the dominant gate for HANDOFF_GATE_TIME of the window; or (b) decode parked loads.
-HANDOFF_HELD = 0.25
-HANDOFF_GATE_TIME = 0.25
-DECODE_PARKED = 0.05  # (b): parked P->D loads over this share of a decode's resident seats
-STORE_USABLE_OK = 0.95  # V3: usable Store (planned x the smallest pool's fill ratio) / planned
-STRANDED_OK = 0.25  # V4: stranded objects in the peak minute / objects the Store writes in a minute
+HANDOFF_HELD = TH["handoff_held"]
+HANDOFF_GATE_TIME = TH["handoff_gate_time"]
+DECODE_PARKED = TH["decode_parked"]  # (b): parked P->D loads over this share of a decode's resident seats
+STORE_USABLE_OK = TH["store_usable_share"]  # V3: usable Store (planned x the smallest pool's fill ratio) / planned
+STRANDED_OK = TH["store_stranded_objects"]  # V4: stranded objects in the peak minute / objects the Store writes in a minute
 HELD_TRACK = "kv blocks held by finished requests (share)"  # the hand-off rule's inputs (engine metrics)
 KV_CLOSED_TRACK = "admission gate closed share gate=kv_blocks"
 PQ = "producer queue (incl. Store-load waits)"  # request_queue_time counts the Store-load park
@@ -287,7 +288,7 @@ def _stage_steps_without_f(tp) -> bool:
     """PP stage steps in the window with no device compute share and no busy interim (atom_v_stage_iv holds
     only intervals with F): the pp-stage family is there, its device parts are not."""
     steps = _rows(tp, "SELECT 1 AS x FROM _atom_v_raw r, atom_window w WHERE r.role GLOB 'PP stage * (engine metrics)' "
-                      "AND r.track = 'steps/s' AND r.ts_prev >= w.ts AND r.ts <= w.ts_end LIMIT 1")
+                      "AND r.track = 'steps/s' AND r.ts >= w.ts AND r.ts_next <= w.ts_end LIMIT 1")
     return bool(steps) and not _rows(tp, "SELECT 1 AS x FROM atom_v_stage_busy_iv LIMIT 1")
 
 
@@ -301,7 +302,7 @@ def _producer(tp, v: Verdict) -> None:
     st = _rows(tp, "SELECT * FROM atom_v_stage_iv")
     upper = False
     if not st:  # the pp-stage interim: the device timer's busy share per stage, F + R (an upper bound of F)
-        st = _rows(tp, "SELECT stage, ts, ts_prev, dt, busy_upper AS f, NULL AS r, steps_per_s FROM atom_v_stage_busy_iv")
+        st = _rows(tp, "SELECT stage, ts, ts_next, dt, busy_upper AS f, NULL AS r, steps_per_s FROM atom_v_stage_busy_iv")
         upper = bool(st)
     if not st and not _stage_steps_without_f(tp):
         v.why["producer"] = _producer_why(v)
@@ -1009,7 +1010,7 @@ def _tp_split_text(t: dict) -> str:
             "(API ingress, router and D's response path are outside the chain)")
 
 
-TP_MIN_PAIRED = 20  # paired sends a stage needs in the tracepoints before S4 or the hold reads it (finding 53's floor)
+TP_MIN_PAIRED = TH["pd_send.paired"]  # paired sends a stage needs in the tracepoints before S4 or the hold reads it (finding 53's floor)
 
 
 def _tp_hold(v: Verdict) -> None:
@@ -1098,7 +1099,7 @@ def _onset(r: dict) -> str:
 
 
 def _evicted_v1(v: Verdict, node: str | None = None, stage: int | None = None) -> bool:
-    """Whether V1 found a process of this decode node, or a runner of this producer stage, evicted > 1%."""
+    """Whether V1 found a process of this decode node, or a runner of this producer stage, evicted > EVICTED_OK."""
     node = _node_of(node) if node else node  # a server key's node: its processes' evictions are the node's
     return any(r["share"] > EVICTED_OK and (r["node"] == node or (stage is not None and r["node"].startswith("P")
                                                                   and r["process"].endswith(f"(stage {stage})")))
@@ -1124,7 +1125,7 @@ def _v2_flagged(v: Verdict) -> list[tuple[str, str, str]]:
 
 
 def _validity(v: Verdict) -> None:
-    """V1 (no GPU process evicted > 1% of the window, else the point is invalid; recorded when every node's kfd
+    """V1 (no GPU process evicted > EVICTED_OK of the window, else the point is invalid; recorded when every node's kfd
     sampler read the window) and V2 (GPU busy >= BUSY_VS_F x the device compute share on every producer stage and
     decode node), first in the criteria."""
     h, src = v.health, "atom_health_eviction (telemetry/kfd-<host>.csv)"
@@ -1143,7 +1144,7 @@ def _validity(v: Verdict) -> None:
         nodes = sorted({r["node"] for r in bad})
         over = ", ".join(f"{n} {sum(r['node'] == n for r in bad)} of {gp.get(n, 0)}" for n in nodes)
         parts = [f"worst {w['process']} (pid {w['pid']}) {w['share']:.1%}, {w['evicted_s']:,.0f} s, {_onset(w)}"] if w else []
-        parts += [f"GPU processes above 1%: {over}"] if bad else [f"{sum(gp.values())} GPU processes on {len(gp)} nodes"]
+        parts += [f"GPU processes above {EVICTED_OK:.0%}: {over}"] if bad else [f"{sum(gp.values())} GPU processes on {len(gp)} nodes"]
         ok = False if bad else (None if gaps else True)
         parts += [("not judged: " if ok is None else "") + f"not recorded on {', '.join(gaps)} (needs "
                   f"{KFD_SAMPLED_OK:.0%} sampled" + (f"; {nodes_off}" if nodes_off else "") + "); does not block"] if gaps else []
@@ -1153,7 +1154,7 @@ def _validity(v: Verdict) -> None:
         if bad:
             smp = f", {w['sampled_s']:,.0f} s of it sampled" if w["sampled_s"] < 0.99 * w["window_s"] else ""
             v.invalid = (f"{w['process']} (pid {w['pid']}) had its GPU queues evicted by the KFD driver {w['share']:.1%} of the window "
-                         f"({w['evicted_s']:,.0f} of {w['window_s']:,.0f} s{smp}), {_onset(w)}; GPU processes above 1%: {over}; "
+                         f"({w['evicted_s']:,.0f} of {w['window_s']:,.0f} s{smp}), {_onset(w)}; GPU processes above {EVICTED_OK:.0%}: {over}; "
                          "not a performance result")
     p, rows = v.producer, []
     for s in p.get("stages", []):
@@ -1348,7 +1349,7 @@ def _fill(v: Verdict, pj: dict, ceiling: float) -> None:
     # the backlog (the earlier rule) stays a signal: raising C on a producer that holds the queue only grows it
     full = [s for s, ok in ((f"spare <= {SPARE_FULL:g}", spare is not None and spare <= SPARE_FULL),
                             (f"queue > {QUEUE_FULL_X:g} x TTFT", qx is not None and qx > QUEUE_FULL_X),
-                            ("queue >= 50 most of the window", p["demand_time"] < 0.5)) if ok]
+                            ("queue >= 50 most of the window", p["demand_time"] < TH["producer_backlog"])) if ok]
     hd = {}
     for d in v.decode:
         if d["beta_ms_per_row"] and d["N"]:
@@ -1602,7 +1603,10 @@ def _account(v: Verdict) -> None:
                  "unknown": [r[0] for r in named if r[1] is None]}
 
 
-T4 = "pool util <= 0.7, queue <= write (same stage), transfer p99 <= 1 s"
+QW = TH["pd_send.queue_over_write"]  # S4: a P->D send's queue at most this x its write
+_QW = "" if QW == 1 else f"{QW:g}x "  # how the texts write it: 'queue <= write' at 1
+T4 = (f"pool util <= {TH['pd_send']:g}, queue <= {_QW}write (same stage), transfer p99 <= "
+      f"{TH['pd_send.transfer_p99_s']:g} s")
 PD_ENGINE = "engine metrics (atom:pd_send_phase_seconds, ms/send ratio of means)"
 
 
@@ -1614,22 +1618,23 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
     st = [r for r in hold.get("pdsend") or [] if r["queue_ms"] is not None and r["write_ms"] is not None]
     if st:  # queue against the same stage's write
         ws = max(st, key=lambda r: r["queue_ms"] - r["write_ms"])
-        over = [str(r["stage"]) for r in st if r["queue_ms"] > r["write_ms"]]
+        over = [str(r["stage"]) for r in st if r["queue_ms"] > QW * r["write_ms"]]
         return (not over, f"queue vs write per stage: worst stage {ws['stage']} {ws['queue_ms']:.1f} vs {ws['write_ms']:.1f} ms"
-                + (f", queue > write on stage {', '.join(over)}" if over else ", queue <= write on every stage"), PD_ENGINE)
+                + (f", queue > {_QW}write on stage {', '.join(over)}" if over else f", queue <= {_QW}write on every stage"),
+                PD_ENGINE)
     q, w = s.get("pd_queue_ms_max"), s.get("pd0_write_ms")
     if q is not None and w is not None:
-        return q <= w, f"queue max {q:.1f} ms vs stage-0 write {w:.1f} ms (no per-stage series)", PD_ENGINE
+        return q <= QW * w, f"queue max {q:.1f} ms vs stage-0 write {w:.1f} ms (no per-stage series)", PD_ENGINE
     why = [f"engine metrics {_engine_why(v, 'pd-send-phase')}"]
     rows = (v.tp or {}).get("pd_send") or []
     tps = [r for r in rows if (r.get("paired") or 0) >= TP_MIN_PAIRED and r["queue_mean_ms"] is not None
            and r["write_mean_ms"] is not None]
     if tps:
         ws = max(tps, key=lambda r: r["queue_mean_ms"] - r["write_mean_ms"])
-        over = [f"{r['node']} stage {_stage_label(r['stage'])}" for r in tps if r["queue_mean_ms"] > r["write_mean_ms"]]
+        over = [f"{r['node']} stage {_stage_label(r['stage'])}" for r in tps if r["queue_mean_ms"] > QW * r["write_mean_ms"]]
         return (not over, f"queue vs write per stage (mean per send; write of the ok sends): worst {ws['node']} stage "
                 f"{_stage_label(ws['stage'])} {ws['queue_mean_ms']:.1f} vs {ws['write_mean_ms']:.1f} ms"
-                + (f", queue > write on {', '.join(over)}" if over else ", queue <= write on every stage"),
+                + (f", queue > {_QW}write on {', '.join(over)}" if over else f", queue <= {_QW}write on every stage"),
                 f"tracepoints ({_tp_src(v.tp)}; ROCm/ATOM#4348, atom_tp_pd_send_stage, exact per send, stages with >= "
                 f"{TP_MIN_PAIRED} paired sends; the engine's series absent)")
     why.append("tracepoints: " + (
@@ -1641,9 +1646,9 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
           and r["xfer_mean_ms"] is not None]
     if sp:
         ws = max(sp, key=lambda r: r["queue_mean_ms"] - r["xfer_mean_ms"])
-        over = [f"stage {_stage_label(r['stage'])}" for r in sp if r["queue_mean_ms"] > r["xfer_mean_ms"]]
+        over = [f"stage {_stage_label(r['stage'])}" for r in sp if r["queue_mean_ms"] > QW * r["xfer_mean_ms"]]
         return (not over, f"queue vs send per stage (mean): worst stage {_stage_label(ws['stage'])} {ws['queue_mean_ms']:.1f} vs "
-                f"{ws['xfer_mean_ms']:.1f} ms" + (f", queue > send on {', '.join(over)}" if over else ", queue <= send on every stage"),
+                f"{ws['xfer_mean_ms']:.1f} ms" + (f", queue > {_QW}send on {', '.join(over)}" if over else f", queue <= {_QW}send on every stage"),
                 "spans (atom_pd_send_summary over the detail window: a send process's sends, queue = listener submit -> "
                 "worker, send = the whole pd.xfer; the engine's series and tracepoints absent)")
     why.append("spans: " + ("no spans trace given (--spans)" if spans_pd is None else
@@ -1671,8 +1676,8 @@ def _s4(v: Verdict, hold: dict, spans_pd: dict | None) -> Criterion:
     gb_txt = ("GB/req " + (f"not measured (no NIC rx series of a decode node: {nic or 'no NIC rows in the node sampler'})"
                            if gbr is None else f"{gbr:.3f}")
               + "; GB/req is shown, never compared with a model size (the verdict holds none)")
-    parts = {"pool util": None if util is None else util <= 0.7, "queue vs write": qw_ok,
-             "transfer p99": None if not p99 else max(p99.values()) <= 1.0}
+    parts = {"pool util": None if util is None else util <= TH["pd_send"], "queue vs write": qw_ok,
+             "transfer p99": None if not p99 else max(p99.values()) <= TH["pd_send.transfer_p99_s"]}
     unm = [k for k, x in parts.items() if x is None]
     ok = False if any(x is False for x in parts.values()) else (None if unm else True)
     why = {"pool util": _engine_why(v, "pd-send-phase"), "queue vs write": qsrc,
@@ -1695,6 +1700,11 @@ def _s4_again(v: Verdict, hold: dict, spans_pd: dict | None) -> None:
     v.criteria = [_s4(v, hold, spans_pd) if c.id == "S4" else c for c in v.criteria]
 
 
+T_S5 = f"<= {TH['gate_loss']:g} (gates' loss below the full-feed F, less S10 / S11)"
+T_S10 = f"Store-load seats: <= {TH['store_load_seat_loss']:g} below the full-feed F"
+T_S11 = f"hand-off's part of the kv gate <= {TH['handoff_kv_loss']:g} of the wall"
+
+
 def _gate_criteria(v: Verdict, C) -> None:
     """S5: the gates' loss below the full-feed F, less S10's and S11's parts; S10: Store-load seats (load_parked_cap);
     S11: the hand-off's part of the kv gate. Each a share of the binding stage's wall; together with P4 counted once."""
@@ -1703,27 +1713,26 @@ def _gate_criteria(v: Verdict, C) -> None:
     sc, seg = f"stage {b}", p["segments"]
     if not p["gates_measured"] or p.get("F_upper"):  # no gate seconds, or F an upper bound: losses not judged
         why = v.why["gates"] if not p["gates_measured"] else f"not judged: {p['F_source']} (the gates' losses are F differences)"
-        for i, t in (("S5", "<= 0.01 (gates' loss below the full-feed F, less S10 / S11)"),
-                     ("S10", "Store-load seats: <= 0.01 below the full-feed F"),
-                     ("S11", "hand-off's part of the kv gate <= 0.01 of the wall")):
+        for i, t in (("S5", T_S5), ("S10", T_S10), ("S11", T_S11)):
             C(Criterion(i, sc, None, t, None, "atom_v_feed_seg (gate seconds)", "n/a", why))
         return
     # fed time with no gate summary near it ('gate unmeasured'): no gate's loss, and a pass must hold with all of it
     unt = (seg.get(GATE_UNM) or {}).get("time", 0.0)
     unj = f"; gate seconds not measured on {unt:.1%} of the window (no gate summary near those intervals)" if unt else ""
 
-    def judge(x: float, extra: float) -> bool | None:
-        return False if x > 0.01 else (True if x + extra <= 0.01 else None)
+    def judge(x: float, extra: float, cut: float) -> bool | None:
+        return False if x > cut else (True if x + extra <= cut else None)
 
     if not fs:
         gates = sum(d["loss"] for k, d in seg.items() if k.startswith("gate ") and k != GATE_UNM)
         um = (seg.get(GATE_UNM) or {}).get("loss", 0.0)
-        ok = judge(gates, um)
-        C(Criterion("S5", sc, round(gates, 4), "<= 0.01 (non-pp_inflight gates)", ok,
+        ok = judge(gates, um, TH["gate_loss"])
+        C(Criterion("S5", sc, round(gates, 4), f"<= {TH['gate_loss']:g} (non-pp_inflight gates)", ok,
                     "atom_v_feed_seg seg_ledger gate *", "M", "no full-feed intervals: whole segment losses (P4 overlaps)"
                     + (f"{unj}: up to {um * 100:.2f} pts more" + ("; not judged" if ok is None else "") if unt else "")))
-        for i, name in (("S10", "Store-load seats"), ("S11", "hand-off hold")):
-            C(Criterion(i, sc, None, f"{name}: <= 0.01 below the full-feed F", None, "atom_v_feed_seg", "n/a",
+        for i, name, cut in (("S10", "Store-load seats", TH["store_load_seat_loss"]),
+                             ("S11", "hand-off hold", TH["handoff_kv_loss"])):
+            C(Criterion(i, sc, None, f"{name}: <= {cut:g} below the full-feed F", None, "atom_v_feed_seg", "n/a",
                         "not measured: no full-feed intervals to split the gates at"))
         return
     fl, below = fs["F_floor"], fs["below"]
@@ -1733,14 +1742,14 @@ def _gate_criteria(v: Verdict, C) -> None:
     um = below.get(GATE_UNM, 0.0)
     rest = sum(below.values()) - lpc - (ho or 0.0) - um
     pts = ", ".join(f"{k[5:]} {x * 100:.2f}" for k, x in sorted(below.items(), key=lambda kv: -kv[1]) if x > 0 and k != GATE_UNM)
-    ok5, ok10 = judge(rest, um), judge(lpc, um)
+    ok5, ok10 = judge(rest, um, TH["gate_loss"]), judge(lpc, um, TH["store_load_seat_loss"])
     umt = f"{unj}: up to {um * 100:.2f} pts below the full-feed F are no measured gate's" if unt else ""
-    C(Criterion("S5", sc, round(rest, 4), "<= 0.01 (gates' loss below the full-feed F, less S10 / S11)", ok5,
+    C(Criterion("S5", sc, round(rest, 4), T_S5, ok5,
                 "atom_v_feed_seg seg_ledger gate *, full-feed F", "M",
                 f"each gate's time x (full-feed F {fl:.3f} - its F), points: {pts or 'none'}; load_parked_cap is S10, "
                 "kv_blocks' hand-off part S11" + umt + ("; not judged" if ok5 is None else "")))
     ls = seg.get("gate load_parked_cap")
-    C(Criterion("S10", sc, round(lpc, 4), "Store-load seats: <= 0.01 below the full-feed F", ok10,
+    C(Criterion("S10", sc, round(lpc, 4), T_S10, ok10,
                 "atom_v_feed_seg (gate load_parked_cap), requests_parked_kv_load", "M",
                 (f"load_parked_cap dominant {ls['time']:.0%} of the window at F {ls['F']:.3f}; " if ls else
                  "load_parked_cap never the dominant gate; ")
@@ -1752,22 +1761,22 @@ def _gate_criteria(v: Verdict, C) -> None:
             + (f"{hk['held_kv_closed']:.1%} while the kv gate is closed" if hk.get("held_kv_closed") is not None else
                "the kv gate never closed")) if hk else ""
     if not kv:  # no kv segment: nothing of it to be the hand-off's, held-KV tracks or not
-        ok11 = judge(0.0, um)
-        C(Criterion("S11", sc, 0.0, "hand-off's part of the kv gate <= 0.01 of the wall", ok11,
+        ok11 = judge(0.0, um, TH["handoff_kv_loss"])
+        C(Criterion("S11", sc, 0.0, T_S11, ok11,
                     "atom_v_feed_seg (gate kv_blocks), kv blocks held by finished requests", "M",
                     "kv_blocks never the dominant gate" + (f" where measured{umt}" if unt else "") + (f"; {held}" if held else "")
                     + ("; not judged" if ok11 is None else "")))
         return
     if not hk:
-        C(Criterion("S11", sc, None, "hand-off's part of the kv gate <= 0.01 of the wall", None, "atom_v_feed_seg", "n/a",
+        C(Criterion("S11", sc, None, T_S11, None, "atom_v_feed_seg", "n/a",
                     f"no '{HELD_TRACK}' track: {_track_why(v, HELD_TRACK)}"))
         return
     o = hk.get("others_F")
     sh = "n/a" if share is None else f"{share:.2f}"
-    bound = ho is None and kvb <= 0.01  # not measured, but its cap passes: it cannot fail
+    bound = ho is None and kvb <= TH["handoff_kv_loss"]  # not measured, but its cap passes: it cannot fail
     capped = ho is not None and ho < ex * share
-    C(Criterion("S11", sc, None if ho is None else round(ho, 4), "hand-off's part of the kv gate <= 0.01 of the wall",
-                True if bound else (None if ho is None else ho <= 0.01),
+    C(Criterion("S11", sc, None if ho is None else round(ho, 4), T_S11,
+                True if bound else (None if ho is None else ho <= TH["handoff_kv_loss"]),
                 "atom_v_feed_seg (gate kv_blocks vs other gates / floor), kv blocks held by finished requests, kv_cache_usage_ratio", "E",
                 (f"{held}; kv_blocks dominant {kv['time']:.1%} of the window at F {kv['F']:.3f} vs the other gates' "
                 + ("n/a" if o is None else f"{o:.3f}") + f" and the floor's {fl:.3f}; the hand-off's marginal KV share {sh} "
@@ -1908,6 +1917,11 @@ def _levels_text(v: Verdict) -> str:
                       if not lv.get(k) and (led.get(k) or {}).get("why")))
 
 
+T_P6 = f"<= {TH['side_work']:g} per stage (busy - F - R)"
+T_P9 = f"GC <= {TH['gc_share']:g} of each process's wall"
+T_D4 = f"host part of the gap <= {TH['decode_host_gap']:g} of wall"
+
+
 def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
     C = v.criteria.append
     p = v.producer
@@ -1917,14 +1931,15 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         up = p.get("F_upper")  # F an upper bound: a value below a floor fails, one above it is not judged
         upf = f"; not judged: {p['F_source']}"
         src = "atom_v_stage_busy_iv (F upper bound)" if up else "atom_v_stage_iv"
-        C(Criterion("P1", f"stage {b}", round(fb, 4), ">= 0.95", (False if fb < 0.95 else None) if up else fb >= 0.95,
-                    src, "M", _levels_text(v) + ((upf if fb >= 0.95 else f"; {p['F_source']}: F is at most this") if up else "")))
-        C(Criterion("P2", f"{len(p['stages_used'])} stages", round(p["imbalance"], 4), "<= 0.03",
-                    None if up else p["imbalance"] <= 0.03, src, "M",
+        f1 = TH["stage_f"]
+        C(Criterion("P1", f"stage {b}", round(fb, 4), f">= {f1:g}", (False if fb < f1 else None) if up else fb >= f1,
+                    src, "M", _levels_text(v) + ((upf if fb >= f1 else f"; {p['F_source']}: F is at most this") if up else "")))
+        C(Criterion("P2", f"{len(p['stages_used'])} stages", round(p["imbalance"], 4), f"<= {TH['stage_imbalance']:g}",
+                    None if up else p["imbalance"] <= TH["stage_imbalance"], src, "M",
                     f"binding step x{p['step_ratio']:.3f} the balanced one" + (upf if up else "")))
         fx = p["partial_step_fixed"]
-        C(Criterion("P3", f"stage {b}", None if fx is None else round(fx, 4), "<= 0.01",
-                    None if fx is None else fx <= 0.01,
+        C(Criterion("P3", f"stage {b}", None if fx is None else round(fx, 4), f"<= {TH['partial_step_fixed']:g}",
+                    None if fx is None else fx <= TH["partial_step_fixed"],
                     p["partial_step_fixed_source"] or "capacity ledger pass-time fit (atom.capacity)",
                     p["partial_step_fixed_confidence"] if fx is not None else "n/a",
                     ("" if fx is not None else "not measured: no per-pass fixed cost (the run's own pass-time fit of "
@@ -1934,48 +1949,50 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         fs = p.get("floor_split")
         named = {k: d["loss"] for k, d in p["segments"].items() if k not in ("demand", "unjoined")}
         low = f"; {p['F_source']}: the loss is a lower bound" if up else ""  # 1 - F with F an upper bound
+        p4, p4e = TH["step_floor"], TH["step_floor.each"]
         if fs:  # the floor part of every fed interval; what the gates lose below it is S5 / S10 / S11's
-            C(Criterion("P4", f"stage {b}", round(fs["floor"], 4), "<= 0.02 (per-step floor on the fed time)",
-                        (False if fs["floor"] > 0.02 else None) if up else fs["floor"] <= 0.02,
+            C(Criterion("P4", f"stage {b}", round(fs["floor"], 4), f"<= {p4:g} (per-step floor on the fed time)",
+                        (False if fs["floor"] > p4 else None) if up else fs["floor"] <= p4,
                         "atom_v_feed_seg seg_ledger, full-feed F", "M",
                         f"fed time x (1 - max(full-feed F {fs['F_floor']:.3f}, its segment's F)): the per-step floor (host gaps, bubbles; its cause "
                         "is not split here); the ledger's segments (points): "
                         + ", ".join(f"{k} {x * 100:.2f}" for k, x in sorted(named.items(), key=lambda kv: -kv[1]))
                         + "; each gate's part below the floor is S5 / S10 / S11"
-                        + (low + "; not judged" if up and fs["floor"] <= 0.02 else low)))
+                        + (low + "; not judged" if up and fs["floor"] <= p4 else low)))
         else:
             tot = sum(named.values())
             worst = max(named.items(), key=lambda kv: kv[1]) if named else ("-", 0.0)
-            bad = not (tot <= 0.02 and worst[1] <= 0.01)
-            C(Criterion("P4", f"stage {b}", round(tot, 4), "<= 0.02 total, <= 0.01 each",
+            bad = not (tot <= p4 and worst[1] <= p4e)
+            C(Criterion("P4", f"stage {b}", round(tot, 4), f"<= {p4:g} total, <= {p4e:g} each",
                         (False if bad else None) if up else not bad, "atom_v_feed_seg seg_ledger", "M",
                         ", ".join(f"{k} {x * 100:.2f}" for k, x in sorted(named.items(), key=lambda kv: -kv[1]))
                         + " (points); no full-feed intervals: the floor and the gates are not split (S5 overlaps)"
                         + (low + "; not judged" if up and not bad else low)))
-        C(Criterion("P5", "all stages", None, "no stage host-paced; in-forward launch gaps <= 1%", None,
+        C(Criterion("P5", "all stages", None,
+                    f"no stage host-paced; in-forward launch gaps <= {TH['host_paced_own.launch_gaps']:.0%}", None,
                     "atom_pp_pacing (spans)", "n/a", f"{NO_SPANS}: engine metrics cannot tell host from device pacing"))
         side = [(s["stage"], s["side_work"], s["side_work_upper"]) for s in p["stages"] if s["side_work"] is not None]
         if up:  # busy - F - R with F + R read as one upper bound: the R-based criterion is skipped
-            C(Criterion("P6", "all stages", None, "<= 0.02 per stage (busy - F - R)", None,
+            C(Criterion("P6", "all stages", None, T_P6, None,
                         f"busy % per stage GPU: {p['busy_source']}", "n/a", f"not judged: {p['F_source']}"))
         elif not side:
-            C(Criterion("P6", "all stages", None, "<= 0.02 per stage (busy - F - R)", None,
+            C(Criterion("P6", "all stages", None, T_P6, None,
                         f"busy % per stage GPU: {p['busy_source']}", "n/a",
                         _absent(v, "gpus") or _absent(v, "node telemetry")
                         or "not measured: no gpu busy % track of a producer stage GPU"))
         else:
             ws, wv, upr = max(side, key=lambda x: x[1])
-            C(Criterion("P6", f"stage {ws}", round(wv, 4), "<= 0.02 per stage (busy - F - R)",
-                        True if wv <= 0.02 else (None if upr else False),
+            C(Criterion("P6", f"stage {ws}", round(wv, 4), T_P6,
+                        True if wv <= TH["side_work"] else (None if upr else False),
                         f"busy % per stage GPU: {p['busy_source']}", "M" if "(M)" in p["busy_source"] else "D",
                         "system-level upper bound; which kernels (copies, gathers) is kernel-level, out of scope"
                         + ("; not judged: R (upstream wait) not measured on this stage: busy - F, an upper bound" if upr and
-                           wv > 0.02 else "")))
+                           wv > TH["side_work"] else "")))
         clk, sf = v.producer_clock, v.stagefit
         notes, ok = [], []
         rb = (sf.get("binding") or {}) if sf and not sf.get("skipped") else {}
         if rb.get("ratio") is not None:  # one-sided: faster than the reference is no failure
-            ok.append(rb["ratio"] - 1 <= 0.03)
+            ok.append(rb["ratio"] <= TH["per_token_vs_reference"])
             notes.append(f"binding stages {rb.get('stages')} ms/step vs the reference fit at the run's composition "
                          f"{rb['ratio']:.3f} [IQR {rb['q25']:.3f}-{rb['q75']:.3f}, {rb['n']} x 30 s]; "
                          f"{sf['outside_ref_share']:.0%} of intervals outside the reference's composition range")
@@ -1986,7 +2003,8 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
             cp = [r for r in clk if r["cap_share"] is not None]
             lo = min(sk, key=lambda r: r["sclk_vs_median"]) if sk else None
             cap = max(cp, key=lambda r: r["cap_share"]) if cp else None
-            ok += [None if lo is None else lo["sclk_vs_median"] >= 0.95, None if cap is None else cap["cap_share"] <= 0.2]
+            ok += [None if lo is None else lo["sclk_vs_median"] >= TH["per_token_vs_reference.sclk"],
+                   None if cap is None else cap["cap_share"] <= TH["per_token_vs_reference.cap_share"]]
             notes.append((f"lowest running sclk stage {lo['stage']} {lo['sclk_active']:.0f} MHz ({lo['sclk_vs_median']:.1%} of "
                           "the median stage's)" if lo else "running sclk not measured (no stage ran >= 500 MHz)") + "; "
                          + (f"most at the power cap: stage {cap['stage']} {cap['cap_share']:.0%} of the time"
@@ -1994,8 +2012,9 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         else:
             notes.append("no gpuclk: node clock vs kernel path cannot be told apart")
         C(Criterion("P7", "binding stages", None if rb.get("ratio") is None else round(rb["ratio"], 3),
-                    "per-token time <= 1.03 x the reference fit (faster passes); running sclk >= 95% of the median stage's; "
-                    "at the cap <= 20%",
+                    f"per-token time <= {TH['per_token_vs_reference']:g} x the reference fit (faster passes); running sclk >= "
+                    f"{TH['per_token_vs_reference.sclk']:.0%} of the median stage's; at the cap <= "
+                    f"{TH['per_token_vs_reference.cap_share']:.0%}",
                     (False if any(x is False for x in ok) else
                      True if rb.get("ratio") is not None and all(x is True for x in ok) else None),
                     "atom.stagefit (stage fit, a stagefit reference JSON); atom_stage_gpu_vs_median", "M" if ok else "n/a",
@@ -2023,7 +2042,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         C(Criterion("P8", "computed", None, f"<= {AVOIDABLE_OK:.0%} avoidable compute", None,
                     "atom.sessions (request slices or records in the window)", "n/a", v.why.get("avoidable", "")))
     if p:
-        C(Criterion("P9", "processes", None, "GC <= 0.005 of each process's wall", None,
+        C(Criterion("P9", "processes", None, T_P9, None,
                     "atom_proc_gc_span (spans)", "n/a", f"{NO_SPANS}; engine GC pauses: {v.why['engine gc']}"))
         for i, t in (("P10", f"PP head holds the stage-0 GPU idle < {HEAD_SHARE_OK:g} pts of its wall"),
                      ("P11", f"head main thread busy off-CPU < {HEAD_GIL_OFF:g} of its samples"),
@@ -2033,32 +2052,32 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         n = d["node"]
         nobusy = (d.get("busy_why") or _absent(v, "gpus") or _absent(v, "node telemetry")
                   or "not measured: no gpu busy % track of the node")
-        C(Criterion("D1", n, None if d["busy_pct"] is None else round(d["busy_pct"], 2), "GPU active >= 99.5%",
-                    None if d["busy_pct"] is None else d["busy_pct"] >= 99.5, "atom_v_gpu_busy (rocm-smi busy %)", "M",
+        C(Criterion("D1", n, None if d["busy_pct"] is None else round(d["busy_pct"], 2), f"GPU active >= {TH['decode_gpu_active']:g}%",
+                    None if d["busy_pct"] is None else d["busy_pct"] >= TH["decode_gpu_active"], "atom_v_gpu_busy (rocm-smi busy %)", "M",
                     f"host-caused idle <= {100 - d['busy_pct']:.2f}%" if d["busy_pct"] is not None else nobusy))
-        C(Criterion("D2", n, None, "waits inside collectives <= 2% of forward", None, "kernel-level (out of scope)", "n/a"))
+        C(Criterion("D2", n, None, f"waits inside collectives <= {TH['collective_waits']:.0%} of forward", None, "kernel-level (out of scope)", "n/a"))
         ps = d["pad_share_E"]
         shape = (f"seats {d['seats']} ({d['seats_source']}); graph sizes {_sizes_text(d['graph_sizes'])} "
                  f"({d['graph_sizes_source']}); steps: {d['steps_source']}")
         pad_why = (d["fwd_why"] if d["fwd_ms"] is None else "not measured: no fwd-vs-N slope (fewer than 3 intervals at "
                    "N >= 64 with a forward)" if not d["beta_ms_per_row"] else "not measured: no decode batch rows")
-        C(Criterion("D3", n, None if ps is None else round(ps, 4), "<= 0.01 of wall (upper bound)",
-                    None if ps is None else ps <= 0.01, "atom_v_decode_iv, the launch's CUDA-graph sizes, run's fwd-vs-N slope", "E",
+        C(Criterion("D3", n, None if ps is None else round(ps, 4), f"<= {TH['padding_share']:g} of wall (upper bound)",
+                    None if ps is None else ps <= TH["padding_share"], "atom_v_decode_iv, the launch's CUDA-graph sizes, run's fwd-vs-N slope", "E",
                     (f"{d['pad_rows']:.1f} padded rows x {d['beta_ms_per_row'] or 0:.3f} ms" if ps is not None else
                      (f"{d['pad_rows']:.1f} padded rows; " if d["pad_rows"] is not None else "") + pad_why)
                     + f"; {shape}" + (f"; {d['pad_note']}" if d.get("pad_note") else "")))
         if d["gap_share"] is None:
-            C(Criterion("D4", n, None, "host part of the gap <= 0.005 of wall", None,
+            C(Criterion("D4", n, None, T_D4, None,
                         "atom_v_decode_iv (wall - target forward)", "n/a", d["fwd_why"]))
         else:
-            small = d["gap_share"] <= 0.005  # the whole gap under the target: its host part passes unsplit
-            C(Criterion("D4", n, round(d["gap_share"], 4), "host part of the gap <= 0.005 of wall",
+            small = d["gap_share"] <= TH["decode_host_gap"]  # the whole gap under the target: its host part passes unsplit
+            C(Criterion("D4", n, round(d["gap_share"], 4), T_D4,
                         True if small else None, "atom_v_decode_iv (wall - target forward)", "M",
                         f"gap {d['gap_ms']:.2f} ms = draft + sampling + host"
                         + ("" if small else "; not judged: its host part not measured (no decode spans: --spans)")))
         pk = d["parked_share"]
-        C(Criterion("D5", n, None if pk is None else round(pk, 4), "<= 0.02 of resident seats",
-                    None if pk is None else pk <= 0.02, "atom_v_decode_iv (waiting_kv / resident)", "M" if pk is not None else "n/a",
+        C(Criterion("D5", n, None if pk is None else round(pk, 4), f"<= {TH['parked_share']:g} of resident seats",
+                    None if pk is None else pk <= TH["parked_share"], "atom_v_decode_iv (waiting_kv / resident)", "M" if pk is not None else "n/a",
                     "" if pk is not None else d["parked_why"] or "not measured: no resident seats in the window"))
         C(_d6(v, n))
         ret, held = d.get("retention_s"), d.get("held")
@@ -2149,14 +2168,14 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         _gate_criteria(v, C)
         _hold(v, hold)
     t = v.ttft
-    t6 = "segments close to the client mean within 5%; producer queue <= prefill"
+    t6 = f"segments close to the client mean within {TH['ttft_closure']:.0%}; producer queue <= prefill"
     if t:
         sg = t["segments"]
         pq, pr = sg[PQ], sg[PR]
         un = t.get("unmeasured") or {}
         # an unsplit P->D transfer stays inside the decode queue: the closure is whole without it
         gap = [k for k in un if k != "P->D transfer"]
-        ok = (abs(t["closure"]) <= 0.05 and pq <= pr) if not gap else (False if pq > pr else None)
+        ok = (abs(t["closure"]) <= TH["ttft_closure"] and pq <= pr) if not gap else (False if pq > pr else None)
         C(Criterion("S6", "TTFT", round(t["closure"], 4), t6, ok,
                     "atom_proc_counter_mean (queue times, Little), request slices", "D",
                     f"client {t['client_mean_s']:.2f} s = " + " + ".join(f"{k} {x:.2f}" if x is not None else f"{k} {un[k]}"
@@ -2196,16 +2215,16 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                     _fill_short(v) + (f"; not judged: {' and '.join(gone)} not measured" if gone else "")))
     elif p and v.binding_role != "producer":
         spare = v.fill["producer_spare"]
-        C(Criterion("S9", "producer spare", None if spare is None else round(spare, 3), "<= 0.15 of its full rate",
-                    None if spare is None else spare <= 0.15,
+        C(Criterion("S9", "producer spare", None if spare is None else round(spare, 3), f"<= {TH['spare_share']:g} of its full rate",
+                    None if spare is None else spare <= TH["spare_share"],
                     "computed tok/s vs the full rate (the F = 1 ceiling's per-step floor is not spare)", "M" if spare is not None else "n/a",
                     f"{v.fill['producer_spare_ceiling']:.3f} against the F = 1 ceiling {ceiling:,.0f}" if spare is not None
                     else v.ceiling["source"]))
     elif v.decode:
         miss = [d["running_why"] for d in v.decode if d["running"] is None]
         spare = None if miss else 1 - sum(d["running"] for d in v.decode) / sum(d["seats"] for d in v.decode)
-        C(Criterion("S9", "decode spare seats", None if spare is None else round(spare, 3), "<= 0.15 of seats",
-                    None if spare is None else spare <= 0.15, "atom_v_decode_iv running / seats", "M" if spare is not None else "n/a",
+        C(Criterion("S9", "decode spare seats", None if spare is None else round(spare, 3), f"<= {TH['spare_share']:g} of seats",
+                    None if spare is None else spare <= TH["spare_share"], "atom_v_decode_iv running / seats", "M" if spare is not None else "n/a",
                     "; ".join(miss) + ("; " if miss else "")
                     + "seats: " + "; ".join(f"{d['node']} {d['seats']} ({d['seats_source']})" for d in v.decode)))
 
@@ -2310,7 +2329,8 @@ def _d6(v: Verdict, n: str) -> Criterion:
 
 def _pacing(own: dict[int, dict], F: dict, v: Verdict) -> dict:
     """P5's pacing call on P5's inputs (each stage's busiest loop and its F): the stage with the busiest resource and
-    which (host: own >= 0.8 and >= F; device: F >= 0.8, not compute when V2 flags it; else neither); {} unless every
+    which (host: own >= host_paced_own and >= F; device: F >= device_paced, not compute when V2 flags it; else neither);
+    {} unless every
     stage has both."""
     st = set(own) | set(F)
     if len(st) < 2 or any(s not in own or F.get(s) is None for s in st):
@@ -2318,8 +2338,9 @@ def _pacing(own: dict[int, dict], F: dict, v: Verdict) -> dict:
     s = max(sorted(st), key=lambda x: max(own[x]["own"], F[x]))
     o, f = own[s]["own"], F[s]
     v2 = any(x["stage"] == s and x["device_not_compute"] for x in v.producer.get("stages", []))
-    pacer = ("host" if o >= 0.8 and o >= f else "device time not compute (V2)" if f >= 0.8 and v2
-             else "device" if f >= 0.8 else "neither")
+    dp = TH["device_paced"]
+    pacer = ("host" if o >= TH["host_paced_own"] and o >= f else "device time not compute (V2)" if f >= dp and v2
+             else "device" if f >= dp else "neither")
     return {"stage": s, "pacer": pacer, "own": round(o, 4), "F": round(f, 4), "loop": own[s]["role"]}
 
 
@@ -2414,13 +2435,14 @@ def _spans(d: dict, v: Verdict) -> None:
             own[r["stage"]] = r
     if own:
         upper = not aligned and bool(v.producer.get("F_upper"))  # own < an upper bound of F does not clear a stage
-        paced = [s for s, r in own.items() if r["own"] >= 0.8 and F.get(s) is not None and r["own"] >= F[s]]
-        unread = [s for s, r in own.items() if r["own"] >= 0.8 and (F.get(s) is None or upper and r["own"] < F[s])]
+        hp = TH["host_paced_own"]
+        paced = [s for s, r in own.items() if r["own"] >= hp and F.get(s) is not None and r["own"] >= F[s]]
+        unread = [s for s, r in own.items() if r["own"] >= hp and (F.get(s) is None or upper and r["own"] < F[s])]
         top = max(own.values(), key=lambda r: r["own"])
         v.pace = {} if upper else _pacing(own, F, v)
         v.criteria.append(Criterion(
             "P5", f"stage {top['stage']}", round(top["own"], 4),
-            "no stage host-paced (its busiest loop's own host work >= 0.8 and >= its device compute)",
+            f"no stage host-paced (its busiest loop's own host work >= {hp:g} and >= its device compute)",
             False if paced else (None if unread else True),
             f"atom_pp_stage_split ({ws}; head, stage EngineCore and runner loops) vs {fsrc}", "M",
             "; ".join(f"stage {s} {r['role']} own {r['own']:.2f} vs F "
@@ -2435,20 +2457,20 @@ def _spans(d: dict, v: Verdict) -> None:
                                     f"atom_pp_stage_split ({ws})", "n/a", why))
     if gc:
         g = gc[0]
-        over = [r for r in gc if r["gc"] > 0.005]
+        over = [r for r in gc if r["gc"] > TH["gc_share"]]
         v.criteria.append(Criterion(
-            "P9", g["process"], round(g["gc"], 4), "GC <= 0.005 of each process's wall", g["gc"] <= 0.005,
+            "P9", g["process"], round(g["gc"], 4), T_P9, g["gc"] <= TH["gc_share"],
             f"atom_proc_gc_span ({ws}; gc.gen* slices of every thread)", "M",
             f"worst {g['process']}: gen0 {g['gen0_s']:.2f} s, gen1 {g['gen1_s']:.2f} s, gen2 {g['gen2_s']:.2f} s, "
-            f"{g['collections']} collections on {g['threads']} threads; over 0.5%: "
+            f"{g['collections']} collections on {g['threads']} threads; over {TH['gc_share']:.1%}: "
             + (", ".join(f"{r['process']} {r['gc']:.2%}" for r in over[:8]) or "none")
             + (f" (+{len(over) - 8} more)" if len(over) > 8 else "") + f"; {len(gc)} processes collected"))
     elif split:  # loop spans recorded, no collection in the window
-        v.criteria.append(Criterion("P9", "processes", 0.0, "GC <= 0.005 of each process's wall", True,
+        v.criteria.append(Criterion("P9", "processes", 0.0, T_P9, True,
                                     f"atom_proc_gc_span ({ws}; gc.gen* slices of every thread)", "M",
                                     f"no GC slice on a producer process; {len(split)} loop threads have spans"))
     else:
-        v.criteria.append(Criterion("P9", "processes", None, "GC <= 0.005 of each process's wall", None,
+        v.criteria.append(Criterion("P9", "processes", None, T_P9, None,
                                     f"atom_proc_gc_span ({ws})", "n/a", why.replace("not measured", "not measured (no GC slices)")))
     _hold_spans(d.get("hold") or {}, v, ws)
     sl = d.get("storeload") or {}
@@ -2617,7 +2639,7 @@ def _head_criteria(h: dict, v: Verdict, ws: str) -> None:
     v.head["status"] = h.get("status") or err
 
 
-N_FULL = 0.9  # spec D7 target: N >= this x seats (or the TPOT bound first)
+N_FULL = TH["held_ok.n_full"]  # spec D7 target: N >= this x seats (or the TPOT bound first)
 
 
 def _n_full(d: dict) -> float:

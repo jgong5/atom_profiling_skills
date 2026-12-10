@@ -32,20 +32,18 @@ rk AS (
     GROUP BY node, ts, substr(track, instr(track, '(tp_rank'))
   ) GROUP BY node, ts HAVING count(*) > 1  -- rank 0 alone (older imports) says nothing about skew
 ),
-x AS (
-  SELECT node, ts, max(iif(track = 'decode context tok/s (dp_rank 0)', value, NULL)) AS ctx_rate,
-    max(iif(track = 'kv_cache_usage_ratio', value, NULL)) AS kv_usage
-  FROM r WHERE track IN ('decode context tok/s (dp_rank 0)', 'kv_cache_usage_ratio') GROUP BY node, ts
-),
+x AS (SELECT node, ts, value AS ctx_rate FROM r WHERE track = 'decode context tok/s (dp_rank 0)'),
+kv AS (SELECT node, ts AS ts_next, value AS kv_usage FROM r WHERE track = 'kv_cache_usage_ratio'),
 i AS (
   SELECT d.node, d.ts, d.dt, d.steps_per_s * d.dt AS steps, d.rows_per_s * d.dt AS rows,
     d.batches_per_s * d.dt AS batches, iif(d.batches_per_s > 0, d.rows_per_s / d.batches_per_s, NULL) AS n,
     1000.0 / d.steps_per_s AS wall_ms,
     iif(d.fwds_per_s > 0, 1000.0 * d.fwd_share / d.fwds_per_s, NULL) AS fwd_ms,
-    rk.fwd_max_ms, iif(d.rows_per_s > 0, x.ctx_rate / d.rows_per_s, NULL) AS ctx_tok, x.kv_usage
+    rk.fwd_max_ms, iif(d.rows_per_s > 0, x.ctx_rate / d.rows_per_s, NULL) AS ctx_tok, kv.kv_usage
   FROM atom_v_decode_iv d
   LEFT JOIN rk USING (node, ts)
   LEFT JOIN x USING (node, ts)
+  LEFT JOIN kv USING (node, ts_next)
   WHERE d.steps_per_s > 0
 )
 SELECT i.*,

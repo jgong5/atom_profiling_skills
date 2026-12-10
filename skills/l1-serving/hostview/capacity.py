@@ -648,8 +648,8 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     hp = sum(h["passes"] for h in head_win.values())
     ht = sum(h["tok"] for h in head_win.values())
     w = _rows(tp, "SELECT ts, ts_end FROM atom_window")[0]
-    t_lo = min([h["ts_prev"] for h in head_all] + [w["ts"]]) / 1e9 - 1
-    t_hi = max([h["ts"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
+    t_lo = min([h["ts"] for h in head_all] + [w["ts"]]) / 1e9 - 1
+    t_hi = max([h["ts_next"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
     passes, psrc = log_passes(run, t_lo, t_hi, point)
     win_passes = [p for p in passes if w["ts"] / 1e9 <= p[0] < w["ts_end"] / 1e9]
     bsrc = "given"
@@ -677,7 +677,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
 
     # part 1: pass time
     fits: dict[str, dict] = {}
-    origin_ts = min(r["ts_prev"] for r in st_all) if st_all else None
+    origin_ts = min(r["ts"] for r in st_all) if st_all else None
     if passes and origin_ts is not None:
         i0 = float(bisect_right([p[0] for p in passes], origin_ts / 1e9))
         for kind, col in ((POS, 4), (CTX, 2)):

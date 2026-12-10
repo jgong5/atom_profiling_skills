@@ -477,15 +477,14 @@ class RunImporter:
         rq = w.counter_track(up, "run-queue wait ms/s", "ms")
         th = w.counter_track(up, "threads", "threads")
         last_t = None
-        for t, c, r, n in rows:
-            ts = _ns(t)
+        for t, c, r, n in rows:  # a row's CPU and run-queue rates cover the 1 s sampler tick before it
             if last_t is not None and t - last_t > 1.5:  # absent from the sampler = below its 1% / 1 ms floor
-                z = _ns(last_t + 1.0)
-                w.counter(cpu, z, 0.0)
-                w.counter(rq, z, 0.0)
+                w.counter(cpu, _ns(last_t), 0.0)
+                w.counter(rq, _ns(last_t), 0.0)
+            ts = _ns(last_t if last_t is not None and t - last_t <= 1.5 else t - 1.0)
             w.counter(cpu, ts, round(c, 3))
             w.counter(rq, ts, round(r, 2))
-            w.counter(th, ts, n)
+            w.counter(th, _ns(t), n)
             last_t = t
 
     # -- node counters --------------------------------------------------------------
@@ -585,8 +584,8 @@ class RunImporter:
                     d = tb - ta
                     if d <= 0:
                         continue
-                    w.counter(tx, _ns(tb), round((txb - txa) / d / 1e9, 4))
-                    w.counter(rx, _ns(tb), round((rxb - rxa) / d / 1e9, 4))
+                    w.counter(tx, _ns(ta), round((txb - txa) / d / 1e9, 4))
+                    w.counter(rx, _ns(ta), round((rxb - rxa) / d / 1e9, 4))
         p = self.src.telemetry(n.host, "mem")
         if p is not None:
             rows2: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -990,7 +989,8 @@ class RunImporter:
 
     @staticmethod
     def _rate_series(samples, pick):
-        """[(t, rate)] of a counter selected by pick(metric_dict) -> float | None."""
+        """[(t, rate)] of a counter selected by pick(metric_dict) -> float | None, each rate at its interval's start; a
+        reset interval has none, so the rate before it holds over it."""
         out = []
         prev = None
         for t, m in samples:
@@ -998,7 +998,7 @@ class RunImporter:
             if v is None:
                 continue
             if prev is not None and t > prev[0] and v >= prev[1]:
-                out.append((t, (v - prev[1]) / (t - prev[0])))
+                out.append((prev[0], (v - prev[1]) / (t - prev[0])))
             prev = (t, v)
         return out
 
@@ -1038,7 +1038,8 @@ class RunImporter:
         return len(pts)
 
     def _emit_ratio(self, parent: int, name: str, unit: str, samples, num, den, scale: float = 1.0) -> int:
-        """Δnum/Δden per scrape interval (mean of a histogram, per-step averages)."""
+        """Δnum/Δden per scrape interval (mean of a histogram, per-step averages) at the interval's start; an interval
+        whose Δden is 0 has none, so the mean before it holds over it."""
         tr = None
         prev = None
         k = 0
@@ -1048,9 +1049,9 @@ class RunImporter:
                 continue
             if prev is not None and b > prev[1]:
                 tr = tr or self.w.counter_track(parent, name, unit)
-                self.w.counter(tr, _ns(t), round((a - prev[0]) / (b - prev[1]) * scale, 4))
+                self.w.counter(tr, _ns(prev[2]), round((a - prev[0]) / (b - prev[1]) * scale, 4))
                 k += 1
-            prev = (a, b)
+            prev = (a, b, t)
         return k
 
     def _emit_gauge(self, parent: int, name: str, unit: str, samples, pick) -> int:
@@ -1336,7 +1337,7 @@ class RunImporter:
             if tb <= ta or sb < sa or lb < la:  # a restart resets the totals
                 continue
             per_min = (sb - sa) * 60.0 / max(tb - ta, 60.0)
-            ivs.append((tb, per_min))
+            ivs.append((ta, per_min))
             if w0 < tb <= w1 and (peak is None or per_min > peak):
                 peak, peak_t = per_min, tb
         inside = [r for r in rows if w0 <= r[0] <= w1]
@@ -1539,8 +1540,9 @@ class RunImporter:
         self._passes_from_log(up, s)
 
     def _gate_summaries_from_log(self, up: int) -> None:
-        """Each 10 s 'Engine 000' summary's closed seconds per gate, at its own stamp (0 where a gate
-        seen elsewhere is absent): the verdict joins the summary nearest each scrape, as the ledger."""
+        """Each 10 s 'Engine 000' summary's closed seconds per gate, at the line before it, where the period it covers
+        starts (0 where a gate seen elsewhere is absent; the first line has no start and is left out): the verdict
+        joins the summary nearest each scrape interval's start, as the ledger."""
         rows = []
         for t, line in self._log_lines("prefill", "Engine 000:"):
             _, _, tail = line.partition("Gates closed:")
@@ -1548,12 +1550,12 @@ class RunImporter:
         gates = sorted({g for _, d in rows for g in d})
         for g in gates:
             tr = self.w.counter_track(up, f"gate closed s per summary gate={g}", "s")
-            for t, d in rows:
+            for (t, _), (_, d) in itertools.pairwise(rows):
                 self.w.counter(tr, _ns(t), d.get(g, 0.0))
 
     def _passes_from_log(self, up: int, s) -> None:
-        """'Scheduled prefill batch' lines per scrape interval (log seconds int(a)+1 .. int(b)): passes and
-        the share under 16,320 new tokens (a pass that did not fill the 16,384 budget)."""
+        """'Scheduled prefill batch' lines per scrape interval (log seconds int(a)+1 .. int(b)), at its start a: passes
+        and the share under 16,320 new tokens (a pass that did not fill the 16,384 budget)."""
         by_sec: dict[int, list[int]] = defaultdict(list)
         for t, line in self._log_lines("prefill", "Scheduled prefill batch"):
             g = _PASS.search(line)
@@ -1566,9 +1568,9 @@ class RunImporter:
         s_tr = self.w.counter_track(up, f"prefill small-pass share (< {_SMALL_PASS:,} new tok)", "fraction of passes")
         for (ta, _), (tb, _) in itertools.pairwise(s):
             toks = [x for sec in range(int(ta) + 1, int(tb) + 1) for x in by_sec.get(sec, [])]
-            self.w.counter(n_tr, _ns(tb), len(toks))
+            self.w.counter(n_tr, _ns(ta), len(toks))
             if toks:
-                self.w.counter(s_tr, _ns(tb), round(sum(x < _SMALL_PASS for x in toks) / len(toks), 4))
+                self.w.counter(s_tr, _ns(ta), round(sum(x < _SMALL_PASS for x in toks) / len(toks), 4))
         self.sources["prefill passes"] = f"prefill log 'Scheduled prefill batch' ({sum(map(len, by_sec.values()))} passes)"
 
     def _log_lines(self, server: str, marker: str):
@@ -1600,7 +1602,7 @@ class RunImporter:
             for (ta, _), (tb, d) in itertools.pairwise(rows):
                 if tb > ta:
                     tr = tr or self.w.counter_track(up, f"admission gate closed share gate={g}", "fraction of wall")
-                    self.w.counter(tr, _ns(tb), round(d.get(g, 0.0) / (tb - ta), 4))
+                    self.w.counter(tr, _ns(ta), round(d.get(g, 0.0) / (tb - ta), 4))
         if gates:
             self.sources["admission gate seconds"] = f"prefill log 'Gates closed' ({len(rows)} summaries): {', '.join(gates)}"
 
@@ -1619,7 +1621,7 @@ class RunImporter:
         for (ta, _, ea), (tb, rb, eb) in itertools.pairwise(rows):
             if tb > ta and eb >= ea:
                 self.w.counter(ret, _ns(tb), rb)
-                self.w.counter(ev, _ns(tb), round((eb - ea) / (tb - ta), 2))
+                self.w.counter(ev, _ns(ta), round((eb - ea) / (tb - ta), 2))
         self.sources[f"decode prefix cache {key}"] = f"{server} log '[Cache Pool]': {len(rows)} lines"
 
 

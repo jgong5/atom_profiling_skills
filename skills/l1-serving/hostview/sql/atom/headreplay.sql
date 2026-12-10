@@ -162,17 +162,17 @@ FROM _atom_hr_cand WHERE utid = (SELECT utid FROM atom_hr_fence_thread) GROUP BY
 
 CREATE PERFETTO INDEX _atom_hr_anchor_k ON _atom_hr_anchor(k);
 
--- The engine's stage-0 GPU ms per step per interval (end-stamped: (ts_prev, ts]).
-CREATE PERFETTO TABLE _atom_hr_eng_g(ts_prev LONG, ts LONG, g_ms DOUBLE) AS
+-- The engine's stage-0 GPU ms per step per interval (start-stamped: [ts, ts_next)).
+CREATE PERFETTO TABLE _atom_hr_eng_g(ts LONG, ts_next LONG, g_ms DOUBLE) AS
 WITH c AS (
-  SELECT c.ts, LAG(c.ts) OVER (ORDER BY c.ts) AS ts_prev, c.value
+  SELECT c.ts, LEAD(c.ts) OVER (ORDER BY c.ts) AS ts_next, c.value
   FROM counter c
   JOIN process_counter_track t ON c.track_id = t.id
   JOIN process p USING (upid)
   WHERE p.name = (SELECT node FROM atom_hr_head) || ' · PP stage 0 (engine metrics)'
     AND t.name = 'gpu forward ms/step'
 )
-SELECT ts_prev, ts, value AS g_ms FROM c WHERE ts_prev IS NOT NULL AND value > 0;
+SELECT ts, ts_next, value AS g_ms FROM c WHERE ts_next IS NOT NULL AND value > 0;
 
 -- G from the anchors alone: consecutive exact anchors with the GPU busy between them.
 CREATE PERFETTO TABLE _atom_hr_pair_g(pairs LONG, g_ms DOUBLE) AS
@@ -197,7 +197,7 @@ SELECT CASE WHEN (SELECT count(*) FROM _atom_hr_eng_g) > 0 THEN 'engine'
 CREATE PERFETTO TABLE _atom_hr_fwd(k LONG, f0 LONG, f1 LONG, l LONG, s0 LONG, g LONG, x LONG, u LONG) AS
 WITH eg AS (
   SELECT f.k,
-    coalesce((SELECT e.g_ms FROM _atom_hr_eng_g e WHERE f.l > e.ts_prev AND f.l <= e.ts),
+    coalesce((SELECT e.g_ms FROM _atom_hr_eng_g e WHERE f.l >= e.ts AND f.l < e.ts_next),
              (SELECT e.g_ms FROM _atom_hr_eng_g e ORDER BY abs(e.ts - f.l) LIMIT 1)) AS g_ms
   FROM _atom_hr_fwd0 f
 )
@@ -413,23 +413,23 @@ GROUP BY stage ORDER BY f DESC LIMIT 1;
 
 -- Per engine interval in the replay: stage-0 idle i0 (1 - F0), replayed idle, head share h (a gap in
 -- the interval holding its end), the binding stage's upstream wait r and compute share f.
-CREATE PERFETTO TABLE atom_head_share_iv(ts LONG, ts_prev LONG, dt DOUBLE, steady LONG, i0 DOUBLE, replay_idle DOUBLE,
+CREATE PERFETTO TABLE atom_head_share_iv(ts LONG, ts_next LONG, dt DOUBLE, steady LONG, i0 DOUBLE, replay_idle DOUBLE,
   h DOUBLE, bind_stage LONG, r DOUBLE, f DOUBLE) AS
 WITH iv AS (
-  SELECT s0.ts, s0.ts_prev, s0.dt, 1 - s0.f AS i0, b.r, b.f
+  SELECT s0.ts, s0.ts_next, s0.dt, 1 - s0.f AS i0, b.r, b.f
   FROM atom_v_stage_iv s0 JOIN atom_v_stage_iv b ON b.ts = s0.ts AND b.stage = (SELECT stage FROM _atom_hr_bind)
   WHERE s0.stage = 0
-    AND s0.ts_prev >= (SELECT min(ts) FROM atom_hr_gap) AND s0.ts <= (SELECT max(ts_end) FROM atom_hr_gap)
+    AND s0.ts >= (SELECT min(ts) FROM atom_hr_gap) AND s0.ts_next <= (SELECT max(ts_end) FROM atom_hr_gap)
 ),
 gi AS (
-  SELECT iv.ts, sum(min(g.ts_end, iv.ts) - max(g.ts, iv.ts_prev)) AS idle
-  FROM iv JOIN atom_hr_gap g ON g.ts < iv.ts AND g.ts_end > iv.ts_prev GROUP BY iv.ts
+  SELECT iv.ts, sum(min(g.ts_end, iv.ts_next) - max(g.ts, iv.ts)) AS idle
+  FROM iv JOIN atom_hr_gap g ON g.ts < iv.ts_next AND g.ts_end > iv.ts GROUP BY iv.ts
 ),
 hi AS (
   SELECT iv.ts, sum(x.head_share) AS h
-  FROM iv JOIN atom_hr_gap_split x ON x.ts + x.dur > iv.ts_prev AND x.ts + x.dur <= iv.ts GROUP BY iv.ts
+  FROM iv JOIN atom_hr_gap_split x ON x.ts + x.dur > iv.ts AND x.ts + x.dur <= iv.ts_next GROUP BY iv.ts
 )
-SELECT iv.ts, iv.ts_prev, iv.dt, iv.ts_prev >= (SELECT ts FROM _atom_hr_t0) + 300000000000 AS steady,
+SELECT iv.ts, iv.ts_next, iv.dt, iv.ts >= (SELECT ts FROM _atom_hr_t0) + 300000000000 AS steady,
   iv.i0, coalesce(gi.idle, 0) / 1e9 / iv.dt AS replay_idle, coalesce(hi.h, 0) / 1e9 / iv.dt AS h,
   (SELECT stage FROM _atom_hr_bind) AS bind_stage, iv.r, iv.f
 FROM iv LEFT JOIN gi USING (ts) LEFT JOIN hi USING (ts)

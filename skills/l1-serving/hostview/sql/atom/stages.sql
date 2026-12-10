@@ -22,6 +22,7 @@ INCLUDE PERFETTO MODULE atom.classes;
 INCLUDE PERFETTO MODULE atom.cpuprof;
 INCLUDE PERFETTO MODULE atom.gpu;
 INCLUDE PERFETTO MODULE atom.pp;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Each loop process's loop thread: its MainThread (where every role's loop
 -- runs), else the thread with the most top-level span time.
@@ -164,18 +165,19 @@ FROM _atom_gpu WHERE stage IS NOT NULL GROUP BY stage;
 
 -- The stage with the busiest resource (host own work or device compute) and
 -- which resource it is, only when every stage has both (else no row: the host
--- alone cannot judge pacing). pacer: 'host' (own host work >= 80% of the
--- window and >= its device compute), 'device' (device compute >= 80%), but
--- 'device time not compute (GPU idle inside the forward)' when that stage's GPU
--- was active < 0.7 x its device compute (e.g. a KFD eviction storm: the forward
+-- alone cannot judge pacing). pacer: 'host' (own host work >= host_paced_own of
+-- the window and >= its device compute), 'device' (device compute >= device_paced),
+-- but 'device time not compute (GPU idle inside the forward)' when that stage's GPU
+-- was active < busy_vs_device_compute x its device compute (atom.thresholds; e.g. a KFD eviction storm: the forward
 -- waits, the GPU idles); else 'neither' (no stage resource is that busy: the feed,
 -- i.e. the head or the admission gates, limits the pipeline).
 CREATE PERFETTO TABLE _atom_pp_pace(stage LONG, pacer STRING, gpu_active DOUBLE) AS
 SELECT d.stage,
-  CASE WHEN d.own_share >= 0.8 AND d.own_share >= d.device_compute THEN 'host'
-       WHEN d.device_compute >= 0.8 AND g.gpu_active < 0.7 * d.device_compute
+  CASE WHEN d.own_share >= atom_th('host_paced_own') AND d.own_share >= d.device_compute THEN 'host'
+       WHEN d.device_compute >= atom_th('device_paced')
+         AND g.gpu_active < atom_th('busy_vs_device_compute') * d.device_compute
          THEN 'device time not compute (GPU idle inside the forward)'
-       WHEN d.device_compute >= 0.8 THEN 'device' ELSE 'neither' END AS pacer,
+       WHEN d.device_compute >= atom_th('device_paced') THEN 'device' ELSE 'neither' END AS pacer,
   g.gpu_active
 FROM _atom_pp_demand d LEFT JOIN _atom_pp_gpu_active g USING (stage)
 WHERE (SELECT count(*) FROM _atom_pp_demand) > 1

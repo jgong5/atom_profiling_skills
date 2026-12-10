@@ -505,22 +505,22 @@ mem AS (
   WHERE i.kind = 'memory' AND i.series IN ('compact_stall/s', 'allocstall/s') AND i.node IN (SELECT node FROM pd_nodes)
   GROUP BY ev.event
 ),
-sto0 AS (  -- a value is the rate of the interval that ends at its ts
-  SELECT c.ts, c.value, LAG(c.ts) OVER (PARTITION BY c.track_id ORDER BY c.ts) AS t_prev
+sto0 AS (  -- a value is the rate of the interval that starts at its ts
+  SELECT c.ts, c.value, LEAD(c.ts) OVER (PARTITION BY c.track_id ORDER BY c.ts) AS t_next
   FROM counter c
   WHERE c.track_id IN (
     SELECT t.id FROM process_counter_track t JOIN atom_process p USING (upid)
     WHERE p.label = 'Store masters (metrics)' AND t.name GLOB '*evicted GiB/s')
 ),
 sto AS (
-  SELECT ev.event, sum(s.value * (min(s.ts, ev.t1 + 5000000000) - max(s.t_prev, ev.t0 - 5000000000)))
+  SELECT ev.event, sum(s.value * (min(s.t_next, ev.t1 + 5000000000) - max(s.ts, ev.t0 - 5000000000)))
     / (ev.t1 - ev.t0 + 10000000000) AS r
-  FROM ev JOIN sto0 s ON s.t_prev < ev.t1 + 5000000000 AND s.ts > ev.t0 - 5000000000
+  FROM ev JOIN sto0 s ON s.ts < ev.t1 + 5000000000 AND s.t_next > ev.t0 - 5000000000
   GROUP BY ev.event
 ),
 sto_w AS (
-  SELECT sum(s.value * (min(s.ts, w.ts_end) - max(s.t_prev, w.ts))) / w.dur AS r
-  FROM sto0 s, atom_window w WHERE s.t_prev < w.ts_end AND s.ts > w.ts
+  SELECT sum(s.value * (min(s.t_next, w.ts_end) - max(s.ts, w.ts))) / w.dur AS r
+  FROM sto0 s, atom_window w WHERE s.ts < w.ts_end AND s.t_next > w.ts
 )
 SELECT ev.event, sz.big_share, sz.spp AS slots_per_send, base.spp AS window_slots_per_send,
   base.big_spp AS window_big_slots_per_send, sz.staged_share,
@@ -603,15 +603,15 @@ q AS (
   FROM ev JOIN atom_pd_send_one o ON o.ts >= ev.t0 AND o.ts <= ev.t1 + 5000000000
   GROUP BY ev.event
 ),
--- node NIC tx (kit convention: a value is the rate over the interval that ends at its ts)
+-- node NIC tx (a value is the rate over the interval that starts at its ts)
 nic0 AS (  -- the tracks first: an aggregated export has millions of other counter values
-  SELECT c.track_id, c.ts, c.value, LAG(c.ts) OVER (PARTITION BY c.track_id ORDER BY c.ts) AS t_prev
+  SELECT c.track_id, c.ts, c.value, LEAD(c.ts) OVER (PARTITION BY c.track_id ORDER BY c.ts) AS t_next
   FROM counter c
   WHERE c.track_id IN (
     SELECT t.id FROM process_counter_track t JOIN atom_process p USING (upid)
     WHERE t.name GLOB '* tx GB/s' AND p.label GLOB 'node (*' AND p.node IN (SELECT DISTINCT node FROM atom_pd_send_one))
 ),
-nic AS (SELECT track_id, t_prev AS a, ts AS b, value FROM nic0 WHERE t_prev IS NOT NULL AND ts > t_prev),
+nic AS (SELECT track_id, ts AS a, t_next AS b, value FROM nic0 WHERE t_next > ts),
 nic_ev AS (
   SELECT ev.event, sum(n.value * (min(n.b, ev.t1) - max(n.a, ev.t0))) / (ev.t1 - ev.t0) AS gbs
   FROM ev JOIN nic n ON n.a < ev.t1 AND n.b > ev.t0 GROUP BY ev.event

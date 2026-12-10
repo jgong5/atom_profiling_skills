@@ -2211,9 +2211,11 @@ next `ts`.
   feed views, with `atom_v_feed_iv`'s `waiting_end` and its two-ended
   KV means reading the samples at `ts` and the next `ts`;
   `capacity.sql`'s interval tables; `decode_bins.sql`;
-  `headreplay.sql: atom_head_share_iv`), `headreplay.sql:
-  _atom_hr_eng_g`, and `pdsend_detail.sql`'s Store eviction and NIC
-  intervals. Each reads `base.sql: atom_proc_counter_iv` or takes LEAD
+  `headreplay.sql: atom_head_share_iv`; `stagefit.sql`'s 30 s bounds,
+  which read `atom_v_stage_iv`'s interval ends, and its joins to
+  `atom_v_feed_iv` and the context track on the interval's start),
+  `headreplay.sql: _atom_hr_eng_g`, and `pdsend_detail.sql`'s Store
+  eviction and NIC intervals. Each reads `base.sql: atom_proc_counter_iv` or takes LEAD
   as it does.
 - Readers that stay and read the moved rates one interval earlier:
   `atom_proc_counter_iv`, `atom_proc_counter_mean` and every module
@@ -2233,7 +2235,7 @@ number before and after.
 
 Basis: reference: Perfetto's own reading of a counter, the UI's step
 from each value to the next and the standard library's
-`counters.intervals: counter_leading_intervals` (a value "should
+[`counters.intervals: counter_leading_intervals`](https://perfetto.dev/docs/analysis/stdlib-docs#counters-intervals) (a value "should
 continue to have that value until the next value change"), so the timeline the user opens (D72) draws each value over the
 time it describes; code: `base.sql: atom_proc_counter_iv` already holds
 each sample until the next; the change-only writers (`_held_counter`,
@@ -2243,7 +2245,7 @@ interval; the importer stamps a rate at the later scrape
 (`RunImporter._emit_ratio`), which `verdict.sql: _atom_v_raw` reads
 with LAG and every LEAD reader reads one scrape late; #83 Goal 5.
 Rejected: end stamps and LAG over every track, which moves more writers
-(the exporter's three and the importer's held and change-only ones),
+(the exporter's and the importer's held and change-only ones),
 makes every change-only writer write each value, and draws every
 counter one interval late in the timeline.
 
