@@ -3,9 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """ROCm/ATOM#4369's labels in the importer (pp_rank, pd-send per tp_rank / dp_rank, the stage list from both
-families) and the module readers that go through the run's RunSource instead of kit file names: storeload (its
-window and log, the dense Store format), the capacity ledger's pass log and in-flight env, the token budget and the
-decode config."""
+families) and the module readers that read the run directory's launch snapshots and logs instead of kit file names:
+storeload (its window and log, the dense Store format), the capacity ledger's pass log and in-flight env, the token
+budget and the decode config; capacity, stage fit, card and compare on the trace of a run with those families."""
 
 import pytest
 
@@ -119,28 +119,31 @@ def test_decode_config_from_a_launch_snapshot(tmp_path):
     assert decode_index.decode_config(str(run), "D7-a") is None
 
 
-def test_feed_rekey_keeps_capacity_and_stagefit_on_a_kit_run(kit_run, tmp_path):
+@pytest.fixture(scope="module")
+def pr_trace(tmp_path_factory) -> str:
+    """The trace of the skill run whose scrape carries ROCm/ATOM#4369's families (host_fixture.pr_families)."""
     pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
-    import os
+    from hostview.export.run import export_run
 
+    tmp = tmp_path_factory.mktemp("pr")
+    out = str(tmp / "pr.pftrace")
+    export_run(str(sf.build(tmp / "runs", pr=True)), out, point=sf.POINT, agg_jobs=1)
+    return out
+
+
+def test_feed_rekey_keeps_capacity_and_stagefit(pr_trace, tp_bin):
     from hostview import capacity, stagefit
     from hostview.query import _rows, _tp
-    from hostview.legacy.kit_run import import_kit_run
 
-    if not os.environ.get("ATOM_SYSPROF_TP_BIN"):
-        pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
-    run, point = kit_run
-    out = str(tmp_path / "kit.pftrace")
-    import_kit_run(str(run), point, out)
-    tp = _tp(out)
+    tp = _tp(pr_trace)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.verdict")
         st0 = {r["ts"] for r in _rows(tp, "SELECT ts FROM atom_v_stage_iv WHERE stage = 0")}
         feed = {r["ts"] for r in _rows(tp, "SELECT ts FROM atom_v_feed_iv")}
         assert st0 and feed == st0  # the scheduler's stamps are stage 0's on one scrape
-        led = capacity.ledger(tp)  # the same inputs as before the RunSource readers (the fixture is too short to fit)
-        assert led["inputs"]["passes_log"] == "p/server.log 'Scheduled prefill batch' (161 passes in the imported range)"
-        assert led["inputs"]["inflight"] == 4 and len(feed) == 18 and len(stagefit.intervals(tp)) == 6
+        led = capacity.ledger(tp)  # the fixture is too short to fit
+        assert led["inputs"]["passes_log"] == "the prefill log 'Scheduled prefill batch' (46 passes in the imported range)"
+        assert led["inputs"]["inflight"] == 4 and len(feed) == 17 and len(stagefit.intervals(tp)) == 5
     finally:
         tp.close()
 
@@ -159,29 +162,25 @@ def test_verdict_runs_on_steps_without_the_device_timer(sp, tp_bin, tmp_path):
         assert c.passed is None and dt in c.note
 
 
-def test_card_and_compare_on_a_kit_trace(kit_run, tmp_path, sp, tp_bin):
-    from hostview.legacy.kit_run import import_kit_run
-
-    run, point = kit_run
-    out = str(tmp_path / "kit.pftrace")
-    import_kit_run(str(run), point, out)
+def test_card_and_compare(pr_trace, sp, tp_bin):
     query, compare = sp.load("hostview.query"), sp.load("hostview.compare")
-    tp = query._tp(out)
+    tp = query._tp(pr_trace)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
         card = {(r["section"], r["item"]): r for r in query._rows(tp, "SELECT * FROM atom_card")}
     finally:
         tp.close()
-    kit_cause = sp.load("hostview.coverage").CAUSE_KIT  # an import-kit trace's coverage: the kit's keep-list
     nm = {k[1]: r for k, r in card.items() if k[0] == "not measured"}
-    assert set(nm) == {"device timer (prefill)", "prefill-admission (prefill)"}
-    assert all(kit_cause in r["note"] for r in nm.values())
+    families = ("pp-stage", "pd-send-phase", "deferred-free", "gc-pause", "forward-steps", "device timer")
+    assert not [k for k in nm if k.startswith(families)]  # the families the scrape carries are measured
+    assert nm["prefill-admission (prefill)"]["note"].startswith(
+        "not measured: needs atom:prefill_admission_gate_seconds_total (ROCm/ATOM#4369 (open))")  # the stops alone
     assert card[("P->D send", "stage 0")]["value"].startswith("queue ")
-    a = compare.load(out, "a", kit=True)
+    a = compare.load(pr_trace, "a")
     rows = {(r.section, r.metric, r.scope): r for r in compare.diff(a, a, 0.03)}
     eng = {k[1]: r for k, r in rows.items() if k[0] == "engine" and k[2] == "P"}
     tok = rows[("producer scheduler", "prefill computed tok/s", "P")].a
     assert tok > 0 and eng["producer computed tok/s"].a == pytest.approx(tok)  # the same track, not a point file
     assert eng["producer GPU us/token, busiest stage (engine computed tokens)"].a > 0 and not any(r.note for r in rows.values())
     cfg, _inst, notes = compare._config_diff(a, a)
-    assert (cfg, notes) == ([], [])  # two kit runs: their sweep env, the same
+    assert (cfg, notes) == ([], [])  # one run's launches against themselves

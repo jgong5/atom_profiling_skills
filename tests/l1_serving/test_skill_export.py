@@ -171,13 +171,8 @@ def test_run_lane_instants_stay_on_the_reference_clock(exported):
 
 
 def test_a_target_down_in_every_round_is_not_scraped(tmp_path):
-    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
-    from hostview.legacy.kit_run import import_kit_run
-
     run = sf.build(tmp_path / "runs", down={"decode1": set(range(34))})
-    out = str(tmp_path / "run.pftrace")
-    import_kit_run(str(run), sf.POINT, out)
-    cov = {(a["family"], a["scope"]): a["status"] for a in _instants(trace_canon.decoded(out), "atom.coverage")}
+    cov = {k: a["status"] for k, a in _coverage(_export(run, tmp_path)[1]).items()}
     assert cov[("scrape", "decode1")] == "not measured: no /metrics scrape of decode1 (target down 34 of 34 rounds)"
     assert ("gc-pause", "decode1") not in cov and ("device timer", "decode1") not in cov
 

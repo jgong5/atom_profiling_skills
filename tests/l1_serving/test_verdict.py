@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The verdict on synthetic runs (the SkillRun and kit fixtures, ATOM main's metrics only where the fixture says so):
+"""The verdict on synthetic runs (the skill-run fixture with ATOM main's metrics, or ROCm/ATOM#4369's where it says so):
 every criterion keeps its row, an absent input prints its exact status and is never a pass, no deleted constant
 stands in, and seats and graph sizes come from the launch facts."""
 
@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-import kitrun_fixture as kf
 import host_fixture as sf
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -127,62 +126,51 @@ def aggregated(tmp_path_factory):
     return v, verdict.render_md(v), trace
 
 
-@pytest.fixture(scope="module")
-def kit(tmp_path_factory):
-    """The synthetic kit run imported by import-kit (its coverage names the kit's cause): its trace and verdict."""
-    _need_tp()
+def _pr_variant(tmp: Path, scrape=None, plog=None):
+    """The skill run with ROCm/ATOM#4369's families, fn(record) applied to its scrape and fn(text) to the producer
+    log: (verdict, page, trace)."""
     from hostview import verdict
-    from hostview.legacy.kit_run import import_kit_run
 
-    tmp = tmp_path_factory.mktemp("verdict-kit")
-    run = kf.build(tmp / "runs")
-    trace = str(tmp / "kit.pftrace")
-    import_kit_run(str(run), kf.POINT, trace)
+    run = sf.build(tmp / "runs", pr=True)
+    if scrape:
+        _rewrite_scrape(run, scrape)
+    if plog:
+        p = run / "points" / sf.POINT / "logs" / "prefill.log"
+        p.write_text(plog(p.read_text()))
+    trace = _export(run, tmp / "run.pftrace")
     v = verdict.build(trace)
     return v, verdict.render_md(v), trace
 
 
-def _kit_variant(tmp: Path, scrape=None, plog=None):
-    """The kit run with fn(scrape line) applied to telemetry/scrape.jsonl and fn(text) to p/server.log; its verdict."""
-    from hostview import verdict
-    from hostview.legacy.kit_run import import_kit_run
-
-    run = kf.build(tmp / "runs")
-    if scrape:
-        p = run / "telemetry" / "scrape.jsonl"
-        p.write_text("".join(scrape(x) + "\n" for x in p.read_text().splitlines()))
-    if plog:
-        p = run / "p" / "server.log"
-        p.write_text(plog(p.read_text()))
-    import_kit_run(str(run), kf.POINT, str(tmp / "kit.pftrace"))
-    return verdict.build(str(tmp / "kit.pftrace"))
+@pytest.fixture(scope="module")
+def pr(tmp_path_factory):
+    """The skill run whose scrape carries ROCm/ATOM#4369's families (stage F without its upstream wait, the decodes'
+    own step counter, admission stops without gate seconds) and whose producer logs 'Gates closed' summaries."""
+    _need_tp()
+    return _pr_variant(tmp_path_factory.mktemp("verdict-pr"))
 
 
 @pytest.fixture(scope="module")
-def kit_no_timer(tmp_path_factory):
-    """The kit run whose producer stages report steps but no gpu_forward part (the device timer off)."""
+def pr_no_timer(tmp_path_factory):
+    """That run with the producer's stage steps but no device compute: no gpu_forward part, no device timer."""
     _need_tp()
 
-    def drop(line: str) -> str:
-        if not line.startswith("{") or "gpu_forward" not in line:
-            return line
-        try:
-            d = json.loads(line)
-        except ValueError:
-            return line
-        d["m"] = {k: x for k, x in d["m"].items() if 'part="gpu_forward"' not in k}
-        return json.dumps(d)
+    def drop(r):
+        if r.get("target") == "prefill" and "m" in r:
+            r["m"] = {k: x for k, x in r["m"].items()
+                      if 'part="gpu_forward"' not in k and not k.startswith("atom:gpu_forward_seconds")}
+        return r
 
-    return _kit_variant(tmp_path_factory.mktemp("verdict-kit-notimer"), scrape=drop)
+    return _pr_variant(tmp_path_factory.mktemp("verdict-pr-notimer"), scrape=drop)[0]
 
 
 @pytest.fixture(scope="module")
-def kit_no_gates(tmp_path_factory):
-    """The kit run whose producer log has no 'Gates closed' summary and whose scrape has no gate seconds."""
+def pr_no_gates(tmp_path_factory):
+    """That run whose producer log has no 'Gates closed' summary (its scrape has no gate seconds either)."""
     _need_tp()
-    return _kit_variant(tmp_path_factory.mktemp("verdict-kit-nogates"),
-                        plog=lambda t: "".join(x.partition(" Gates closed:")[0] + ("\n" if x.endswith("\n") else "")
-                                               for x in t.splitlines(keepends=True)))
+    return _pr_variant(tmp_path_factory.mktemp("verdict-pr-nogates"),
+                       plog=lambda t: "".join(x.partition(" Gates closed:")[0] + ("\n" if x.endswith("\n") else "")
+                                              for x in t.splitlines(keepends=True)))[0]
 
 
 def _by(v, cid: str, scope: str | None = None):
@@ -204,9 +192,9 @@ def _honest(v) -> None:
 
 
 # -- every row, never a silent pass ------------------------------------------------------------
-def test_every_criterion_keeps_its_row(skill, no_steps, aggregated, kit):
+def test_every_criterion_keeps_its_row(skill, no_steps, aggregated, pr):
     for v, decodes in ((skill[0], ["D0-a", "D1-b"]), (no_steps[0], ["decode"]), (aggregated[0], ["S0-a"]),
-                       (kit[0], ["D0-b2"])):
+                       (pr[0], ["D0-a", "D1-b"])):
         ids = {(c.id, c.scope) for c in v.criteria if c.role == "decode"}
         assert {c.id for c in v.criteria} >= set(P_IDS + S_IDS + V_IDS)
         assert any(c.id in ("S9", "C") for c in v.criteria)
@@ -221,8 +209,8 @@ def test_the_deleted_constants_are_gone():
         assert not hasattr(verdict, name), name
 
 
-def test_a_run_without_its_own_fit_has_no_ceiling(kit):
-    v, md, _ = kit
+def test_a_run_without_its_own_fit_has_no_ceiling(pr):
+    v, md, _ = pr
     assert v.producer and v.ceiling["tok_s"] is None
     assert v.ceiling["source"] == ("not measured: no producer ceiling (no full-feed intervals and no stage fit; give "
                                    "--ceiling or a stage reference)")
@@ -231,10 +219,10 @@ def test_a_run_without_its_own_fit_has_no_ceiling(kit):
     assert not [x for x in v.losses if x.measure == "tok/s"]
 
 
-def test_a_given_ceiling_is_used(kit):
+def test_a_given_ceiling_is_used(pr):
     from hostview import verdict
 
-    v = verdict.build(kit[2], ceiling=4000.0)
+    v = verdict.build(pr[2], ceiling=4000.0)
     assert v.ceiling["tok_s"] == 4000.0 and v.ceiling["source"] == "--ceiling"
     assert v.fill["producer_spare"] == pytest.approx(1 - v.producer["computed_tok_s"] / 4000.0)
 
@@ -314,37 +302,29 @@ def test_seats_and_graph_sizes_from_the_launch_then_atom_root_then_the_fallback(
     assert "seats 96 (launch argv --max-num-seqs)" in _by(v, "D3", "D0-a").note
 
 
-def test_kit_seats_come_from_its_env_and_its_causes_are_the_kits(kit):
-    v, md, _ = kit
-    (d,) = v.decode
-    assert (d["seats"], d["graph_sizes"]) == (64, [1, 2, 4, 8])
-    assert d["seats_source"] == "launch argv (d0/env.txt) --max-num-seqs" and d["steps_source"] == "atom:forward_steps_total"
-    kit_cause = "absent from the scrape: the engine build lacks it or the kit's keep-list drops it"
-    assert v.schema == "kit" and kit_cause in v.coverage[("prefill-admission", "prefill")]  # the kit's coverage
+def test_the_engines_own_step_counter_and_the_logged_gates(pr):
+    v, md, _ = pr
+    assert [d["steps_source"] for d in v.decode] == ["atom:forward_steps_total"] * 2
     assert _by(v, "P9").note.endswith("engine GC pauses: in the trace (atom.gc, the card); P9 reads the spans' gc slices")
-    assert v.producer["gates_measured"] and v.producer["kv_gate_time"] is not None
-    # the kv gate's closed share is not in the kit's scrape: the hand-off rule names why, no 'older kit' claim
-    assert "an older kit" not in v.binding_why and kit_cause in v.binding_why
+    assert v.producer["gates_measured"] and v.producer["kv_gate_time"] is not None  # the log's summaries
     assert "re-import" not in v.unjudged
 
 
-def test_stage_steps_without_device_compute_are_m_dt(kit_no_timer):
-    v = kit_no_timer
-    dt = v.coverage[("device timer", "prefill")]  # a kit cannot tell the timer off from its keep-list dropping it
-    assert dt.startswith("not measured: device timer off on prefill or atom:gpu_forward_seconds dropped (")
+def test_stage_steps_without_device_compute_are_m_dt(pr_no_timer):
+    v = pr_no_timer
+    dt = v.coverage[("device timer", "prefill")]
+    assert dt == "not measured: device timer off on prefill (set ATOM_ENABLE_METRICS_DEVICE_TIMER=1)"
     assert not v.producer and v.why["producer"] == dt
     for i in ("P1", "P2", "P3", "P4", "P6"):
         assert _by(v, i).passed is None and _by(v, i).note == dt
     _honest(v)
 
 
-def test_gates_not_measured_are_none_not_zero(kit_no_gates):
-    v = kit_no_gates
+def test_gates_not_measured_are_none_not_zero(pr_no_gates):
+    v = pr_no_gates
     p = v.producer
     assert p and not p["gates_measured"] and p["kv_gate_time"] is None and p["store_load_gate_time"] is None
-    gates = ("not measured: needs atom:prefill_admission_gate_seconds_total "  # the kit scrape keeps the stops
-             "(ROCm/ATOM#4369 (open)); absent from the scrape: the engine build lacks it or the kit's "
-             "keep-list drops it; no 'Gates closed' summary in the producer log")
+    gates = f"not measured: needs atom:prefill_admission_gate_seconds_total {PR}"  # the scrape keeps the stops
     assert v.why["gates"] == gates
     for i in ("S5", "S10", "S11"):
         assert _by(v, i).passed is None and _by(v, i).note == gates
@@ -460,23 +440,23 @@ def test_s4_queue_vs_write_sources_in_order():
     assert "(source: spans (atom_pd_send_summary" in c.note
 
 
-def test_held_ok_is_labelled_and_overridable(kit):
+def test_held_ok_is_labelled_and_overridable(pr):
     from hostview import verdict
 
-    d7 = _by(kit[0], "D7")
-    assert d7.target.endswith("held >= 0.73 (calibrated on one workload, not derived)")
-    v = verdict.build(kit[2], held_ok=0.95)
-    d7 = _by(v, "D7")
+    d7 = _by(pr[0], "D7", "D1-b")
+    assert d7.target.endswith("held >= 0.73 (calibrated on one workload, not derived)") and d7.passed is True
+    v = verdict.build(pr[2], held_ok=0.95)
+    d7 = _by(v, "D7", "D1-b")
     assert d7.target.endswith("held >= 0.95 (given (--held-ok))") and d7.passed is False  # held 0.9 < 0.95
     assert v.thresholds["held_ok"] == {"value": 0.95, "source": "given (--held-ok)"}
 
 
-def test_the_page_and_json_render(skill, kit, tmp_path):
+def test_the_page_and_json_render(skill, pr, tmp_path):
     from types import SimpleNamespace
 
     from hostview import verdict
 
-    for trace in (skill[2], kit[2]):
+    for trace in (skill[2], pr[2]):
         out = tmp_path / Path(trace).stem
         args = SimpleNamespace(trace=trace, out_dir=str(out), ceiling=None, spans=None, register=None, stage_ref=None,
                                decode_ref=None, held_ok=None)
@@ -848,8 +828,8 @@ def test_unmeasured_gate_time_is_no_gates_loss_and_no_pass():
     assert {x.id: x for x in out}["S5"].passed is True  # all of it counted, still under the bar
 
 
-def test_side_work_without_upstream_wait_is_an_upper_bound(kit):
-    v = kit[0]  # the kit's stages carry F but no upstream-wait part
+def test_side_work_without_upstream_wait_is_an_upper_bound(pr):
+    v = pr[0]  # the stages carry F but no upstream-wait part
     assert all(s["R"] is None and s["I"] is None for s in v.producer["stages"])
     p6 = _by(v, "P6")
     assert p6.value > 0.02 and p6.passed is None  # busy - F alone: an upper bound, never a failure
