@@ -30,7 +30,7 @@ CREATE PERFETTO TABLE _atom_pd_span(
   clipped LONG, depth LONG
 ) AS
 SELECT id, upid, utid, ts, dur, name, root_id, parent, cpu_ms, clipped, depth FROM atom_span
-WHERE (role = 'pd_send' OR root = 'pd.xfer') AND (name IN ('pd.xfer', 'pd.build', 'pd.rdma', 'cuda.stream_sync')
+WHERE (role = 'kv_sender' OR root = 'pd.xfer') AND (name IN ('pd.xfer', 'pd.build', 'pd.rdma', 'cuda.stream_sync')
   OR cpu_ms IS NOT NULL OR (name GLOB 'gc.gen*' AND parent = 'pd.build'));
 
 -- Per pd.build call: the process's sends in flight (pd.xfer on any thread) and

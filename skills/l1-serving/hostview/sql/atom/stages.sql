@@ -32,7 +32,7 @@ SELECT upid, process, node, role, stage, rank, utid, thread, top_s FROM (
   SELECT s.upid, s.process, s.node, s.role, s.stage, p.rank, s.utid, s.thread, sum(s.dur) / 1e9 AS top_s,
     row_number() OVER (PARTITION BY s.upid ORDER BY s.thread = 'MainThread' DESC, sum(s.dur) DESC) AS rn
   FROM atom_span s JOIN atom_process p USING (upid)
-  WHERE s.depth = 0 AND s.role IN ('pp_head', 'pp_stage', 'runner', 'engine_core')
+  WHERE s.depth = 0 AND s.role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker', 'engine')
   GROUP BY s.utid
 ) WHERE rn = 1;
 
@@ -140,7 +140,7 @@ GROUP BY g.upid ORDER BY gc DESC;
 
 -- PP stages: the loops of the head, the downstream EngineCores and the stage runners.
 CREATE PERFETTO VIEW atom_pp_stage_split AS
-SELECT * FROM atom_loop_split WHERE role IN ('pp_head', 'pp_stage', 'runner') AND stage IS NOT NULL;
+SELECT * FROM atom_loop_split WHERE role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker') AND stage IS NOT NULL;
 
 -- The pacing judgement's input: per stage, host own work (spans) and device
 -- compute (engine metrics), each a share of the window; demand = the larger.
@@ -148,7 +148,7 @@ CREATE PERFETTO TABLE _atom_pp_demand(stage LONG, own_share DOUBLE, device_compu
 WITH st AS (SELECT stage FROM atom_pp_stage_split UNION SELECT stage FROM atom_pp_stage WHERE compute IS NOT NULL),
 own AS (
   SELECT stage, host + other_wait + gc + step_untracked AS own_share FROM (
-    SELECT *, row_number() OVER (PARTITION BY stage ORDER BY role = 'runner' DESC, rank, role) AS rn
+    SELECT *, row_number() OVER (PARTITION BY stage ORDER BY role = 'model_worker' DESC, rank, role) AS rn
     FROM atom_pp_stage_split) WHERE rn = 1
 )
 SELECT st.stage, own.own_share, d.compute AS device_compute,
@@ -196,7 +196,7 @@ CREATE PERFETTO TABLE atom_pp_stage_rank(
   device_compute DOUBLE, device_ms_per_step DOUBLE, most_host LONG, paces LONG
 ) AS
 WITH pick AS (
-  SELECT *, row_number() OVER (PARTITION BY stage ORDER BY role = 'runner' DESC, rank, role) AS rn
+  SELECT *, row_number() OVER (PARTITION BY stage ORDER BY role = 'model_worker' DESC, rank, role) AS rn
   FROM atom_pp_stage_split
 ),
 s AS (
@@ -237,7 +237,7 @@ CREATE PERFETTO TABLE atom_pp_stage_hot(
 WITH f AS (
   SELECT h.stage, h.role, h.process, h.thread, h.utid, h.function, sum(h.self_s) AS self_s
   FROM atom_hot_functions h JOIN atom_loop_thread lt USING (utid)
-  WHERE h.role IN ('pp_head', 'pp_stage', 'runner') AND h.stage IS NOT NULL AND h.self_s > 0
+  WHERE h.role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker') AND h.stage IS NOT NULL AND h.self_s > 0
     AND h.function NOT IN ('<off-CPU>', '<GC>', '<stack not readable>')
   GROUP BY h.utid, h.function
 )
@@ -254,5 +254,5 @@ CREATE PERFETTO TABLE atom_pp_stage_waits(
 SELECT w.stage, w.role, w.process, w.thread, w.waiting_in, w.share_of_thread, w.top_span,
   row_number() OVER (PARTITION BY w.utid ORDER BY w.share_of_thread DESC) AS rn
 FROM atom_wait_summary w JOIN atom_loop_thread lt USING (utid)
-WHERE w.role IN ('pp_head', 'pp_stage', 'runner') AND w.stage IS NOT NULL
+WHERE w.role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker') AND w.stage IS NOT NULL
 ORDER BY w.stage, w.role, rn;

@@ -25,8 +25,7 @@ wait pairs each pd.xfer with the pd.listen.submit of the same ``nonce`` when
 both carry it; without, in FIFO order.
 
 Thread ids: the main thread takes the process's trace pid; other threads
-``node_pid(node, tid)``, or ``node_pid(CONTAINER_NS + node, tid)`` when the
-process itself moved there (its container pid is a kit host pid's number).
+``node_pid(node, tid)``.
 """
 
 from __future__ import annotations
@@ -55,7 +54,6 @@ from hostview.trace.stack_samples import GC_FRAME, OFFCPU_FRAME, StackSampleStre
 from hostview.trace.writer import TraceWriter, node_pid
 
 S = 1_000_000_000
-CONTAINER_NS = 256  # node index offset of a moved process's pid and tids
 SYNTH_TID0 = 4_100_000  # threads the registry missed, per node (below the kit's virtual pids)
 UNREADABLE = ("<stack not readable>", "")
 _SHORT = ("/site-packages/", "/dist-packages/", "/workspace/ATOM/")
@@ -342,7 +340,7 @@ class ExportReads:
         key = (rec.spans, rec.threads_csv)
         if self.pool is not None and (rec.spans or rec.threads_csv) and key not in self._detail_fut:
             self._detail_fut[key] = self.pool.submit(_detail_job, rec.spans, rec.threads_csv, self.ranges,
-                                                     rec.role == "pd_send")
+                                                     rec.role == "kv_sender")
 
     def _details(self, rec: ProcRec) -> tuple | None:
         key = (rec.spans, rec.threads_csv)
@@ -540,11 +538,8 @@ def write_process(
         except (OSError, ValueError) as e:
             problems.append(Problem(tag, rec.threads_csv, f"thread CPU unreadable ({e}); none exported"))
 
-    same_ns = trace_pid == node_pid(node.idx, rec.pid)
-    ns = node.idx if same_ns else CONTAINER_NS + node.idx
-
     def tmap(tid: int) -> int:
-        return trace_pid if tid == rec.pid else node_pid(ns, tid)
+        return trace_pid if tid == rec.pid else node_pid(node.idx, tid)
 
     ttrack: dict[int, int] = {}  # container tid -> track uuid
 
@@ -571,7 +566,7 @@ def write_process(
             amap = sl.arg_map()  # {slice index: {name: int64}}: the few slices with args
         if amap:
             notes.append(f"{tag}: args on {len(amap)} slices ({spans['stats'].get('args', 0)} values)")
-        if rec.role == "pd_send":
+        if rec.role == "kv_sender":
             queue, note = spans.get("queue") or pd_queue_ns(spans, amap)
             if note:
                 notes.append(f"{tag}: {note}")
@@ -655,7 +650,7 @@ def write_process(
                      + (f", summed on '{proc_runq}'" if summed else " (no process sum)"))
 
     if rec.mojo and os.path.exists(rec.mojo):
-        notes.extend(_write_samples(rec, tag, trace_pid, threads, gc_iv, (t0, t1), node, ns, tmap, thread_track, sink,
+        notes.extend(_write_samples(rec, tag, trace_pid, threads, gc_iv, (t0, t1), node, tmap, thread_track, sink,
                                     problems, reads))
     notes.append(f"{tag}: {len(ttrack)} thread tracks")
     return notes
@@ -690,7 +685,7 @@ def _summed(parts: list[tuple[float, float, float]]) -> list[tuple[float, float]
     return out
 
 
-def _write_samples(rec, tag, trace_pid, threads, gc_iv, t_range, node, ns, tmap, thread_track, sink, problems,
+def _write_samples(rec, tag, trace_pid, threads, gc_iv, t_range, node, tmap, thread_track, sink, problems,
                    reads=None) -> list[str]:
     """The MOJO's samples in t_range, streamed (mojo.scan_range): never the whole file in memory."""
     idx = rec.mojo + ".idx"
@@ -726,8 +721,8 @@ def _write_samples(rec, tag, trace_pid, threads, gc_iv, t_range, node, ns, tmap,
         if tid is None:  # a thread the registry missed: keep it under its Python name
             tid = synthetic.get(tname)
             if tid is None:
-                k = node.synth.get(ns, SYNTH_TID0)
-                node.synth[ns] = k + 1
+                k = node.synth.get(node.idx, SYNTH_TID0)
+                node.synth[node.idx] = k + 1
                 tid = synthetic[tname] = k
                 threads[tid] = f"{tname} (tid unknown)"
         fr = [(fn, short_path(path)) for fn, path, _line in frames] or [UNREADABLE]

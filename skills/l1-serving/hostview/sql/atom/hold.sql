@@ -97,7 +97,7 @@ ORDER BY window, process, definition;
 -- (b) spans of the hand-off, per producer node: the processes that run the sends (any role), those that
 -- hear the releases.
 CREATE PERFETTO TABLE _atom_hd_sendproc(upid LONG, node STRING, stage LONG, role STRING) AS
-SELECT upid, node, stage, max(role) AS role FROM atom_span WHERE role = 'pd_send' OR name = 'pd.xfer' GROUP BY upid;
+SELECT upid, node, stage, max(role) AS role FROM atom_span WHERE role = 'kv_sender' OR name = 'pd.xfer' GROUP BY upid;
 
 CREATE PERFETTO TABLE _atom_hd_relproc(upid LONG, node STRING, stage LONG) AS
 SELECT upid, node, stage FROM atom_span
@@ -109,7 +109,7 @@ SELECT p.node, count(x.id) AS sends, count(x.queue_ms) AS queued,
   CASE WHEN sum(x.queue_source = 'spans') > 0 AND sum(x.queue_source = 'tracepoints') > 0 THEN 'spans + tracepoints'
     WHEN sum(x.queue_source = 'spans') > 0 THEN 'spans' WHEN sum(x.queue_source = 'tracepoints') > 0 THEN 'tracepoints' END
     AS source,
-  min(p.role != 'pd_send') AS runner_only
+  min(p.role != 'kv_sender') AS runner_only
 FROM _atom_hd_sendproc p LEFT JOIN atom_pd_xfer x USING (upid) GROUP BY p.node;
 
 -- key: the request's transfer key (submit / release args; NULL in traces before it).
@@ -122,10 +122,10 @@ WHERE s.name IN ('pd.listen.submit', 'pd.listen.release', 'pd.report', 'pd.repor
 UNION ALL
 SELECT s.node, 'poll_done', s.ts, s.ts + s.dur, NULL, NULL
 FROM atom_span s JOIN (SELECT DISTINCT node, stage FROM _atom_hd_relproc) r ON r.node = s.node AND r.stage = s.stage
-WHERE s.role = 'runner' AND s.name = 'pd.poll_done'
+WHERE s.role = 'model_worker' AND s.name = 'pd.poll_done'
 UNION ALL
 SELECT s.node, iif(s.name = 'poll.apply', 'apply', 'kv_read'), s.ts, s.ts + s.dur, NULL, NULL
-FROM atom_span s WHERE s.role = 'pp_head' AND s.thread = 'MainThread' AND s.name IN ('poll.apply', 'poll.recv_kv_status')
+FROM atom_span s WHERE s.role = 'pp_head_engine' AND s.thread = 'MainThread' AND s.name IN ('poll.apply', 'poll.recv_kv_status')
   AND s.node IN (SELECT node FROM _atom_hd_relproc);
 
 -- Each pickup (a runner poll, a head kv_status read): the head's next apply after it ends.
@@ -278,7 +278,7 @@ WITH l AS (
 )
 SELECT p.node, s.stage, count(*) AS samples, sum(coalesce(l.push, 0)) AS push_samples
 FROM atom_sample s JOIN atom_process p USING (upid) LEFT JOIN l ON l.leaf = s.callsite_id
-WHERE s.role = 'pd_send' GROUP BY p.node, s.stage ORDER BY p.node, s.stage;
+WHERE s.role = 'kv_sender' GROUP BY p.node, s.stage ORDER BY p.node, s.stage;
 
 -- The reports' path to the head: 'push' with pd.report.push spans, 'pipe' with the runner's
 -- polls only; the note adds the pushes seen in the send processes' stacks (evidence).
@@ -408,7 +408,7 @@ SELECT 'hand-off steps (spans)',
   iif((SELECT count(*) FROM _atom_hd_relproc) > 0 AND (SELECT count(*) FROM _atom_hd_ev WHERE kind = 'apply') > 0, 'measured', 'not measured'),
   CASE WHEN (SELECT count(*) FROM _atom_hd_relproc) = 0 THEN
       CASE WHEN (SELECT count(*) FROM _atom_hd_sendproc) = 0 THEN 'no pd-send spans in the window'
-        WHEN NOT EXISTS (SELECT 1 FROM _atom_hd_sendproc WHERE role = 'pd_send')
+        WHEN NOT EXISTS (SELECT 1 FROM _atom_hd_sendproc WHERE role = 'kv_sender')
           THEN 'sends run in the runner (ATOM_PD_SEND_PROCESS=0): no listener or report spans there'
         ELSE 'no pd.listen.release span: no send process heard a release in the window' END
     WHEN (SELECT count(*) FROM _atom_hd_ev WHERE kind = 'apply') = 0 THEN 'no poll.apply on the PP head of that node (no head spans)'
@@ -434,8 +434,8 @@ CREATE PERFETTO TABLE atom_hold_gauge_phase(
   pushes LONG, push_since_collect_ms DOUBLE, random_since_collect_ms DOUBLE, push_within_20ms DOUBLE,
   random_within_20ms DOUBLE
 ) AS
-WITH c AS (SELECT ts + dur AS te FROM atom_span WHERE role = 'pp_head' AND thread = 'MainThread' AND name = 'collect.postprocess'),
-m AS (SELECT ts FROM atom_span WHERE role = 'pp_head' AND thread = 'MainThread' AND name = 'loop.metrics'),
+WITH c AS (SELECT ts + dur AS te FROM atom_span WHERE role = 'pp_head_engine' AND thread = 'MainThread' AND name = 'collect.postprocess'),
+m AS (SELECT ts FROM atom_span WHERE role = 'pp_head_engine' AND thread = 'MainThread' AND name = 'loop.metrics'),
 lag AS (SELECT (m.ts - (SELECT max(te) FROM c WHERE te <= m.ts)) / 1e6 AS d FROM m),
 g AS (SELECT (te - lag(te) OVER (ORDER BY te)) / 1e6 AS gap FROM c)
 SELECT (SELECT count(d) FROM lag) AS pushes, (SELECT avg(d) FROM lag) AS push_since_collect_ms,

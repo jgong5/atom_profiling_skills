@@ -211,21 +211,21 @@ STEP = 200 * MS  # a loop step every 200 ms over the profiling window
 # role -> one step's spans: (thread slot, label, from ms, to ms, records thread CPU, args of step k); slot 1 is the
 # MainThread, a pd-send child's listener 2 and its worker 3
 LOOPS = {
-    "pp_head": [(1, "head.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
+    "pp_head_engine": [(1, "head.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
                 (1, "batch.build", 2, 8, True, lambda k: {"tokens": 4000 + 100 * (k % 5), "reqs": 2}),
                 (1, "dispatch.rpc", 11, 60, True, lambda k: {"wait": 1}),
                 (1, "dispatch.rpc_enqueue", 12, 14, False, None), (1, "poll", 61, 70, False, None),
                 (1, "poll.recv_kv_status", 62, 66, False, None), (1, "collect", 71, 90, False, None),
                 (1, "collect.recv", 72, 80, False, None)],
-    "pp_stage": [(1, "stage.recv", 0, 30, True, None), (1, "stage.rpc", 31, 80, False, None),
+    "pp_stage_engine": [(1, "stage.recv", 0, 30, True, None), (1, "stage.rpc", 31, 80, False, None),
                  (1, "stage.rpc.enqueue", 32, 34, False, None), (1, "stage.kv_status", 81, 90, False, None)],
-    "runner": [(1, "rpc.recv", 0, 20, True, None), (1, "rpc.dequeue", 10, 19, False, None),
+    "model_worker": [(1, "rpc.recv", 0, 20, True, None), (1, "rpc.dequeue", 10, 19, False, None),
                (1, "runner.forward", 21, 95, True, None), (1, "runner.prepare", 22, 30, True, None),
                (1, "runner.run_model", 31, 90, False, None), (1, "runner.recv", 32, 50, False, None),
                (1, "runner.send", 70, 80, False, None)],
-    "engine_core": [(1, "ec.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
+    "engine": [(1, "ec.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
                     (1, "dispatch.rpc", 11, 60, True, lambda k: {"wait": 1}), (1, "collect", 61, 90, False, None)],
-    "pd_send": [(2, "pd.listen.submit", 0, 1, False, lambda k: {"nonce": k, "transfer": k}),
+    "kv_sender": [(2, "pd.listen.submit", 0, 1, False, lambda k: {"nonce": k, "transfer": k}),
                 (3, "pd.xfer", 5, 40, True, lambda k: {"nonce": k, "transfer": k, "dst_blocks": 8 + k % 4}),
                 (3, "pd.ready_wait", 6, 10, False, None), (3, "pd.staged", 11, 35, False, None),
                 (3, "pd.slot", 12, 30, False, None),
@@ -239,11 +239,11 @@ def _notes(tp, role: str, j: int) -> list[tuple]:
     """Profiling request j's tracepoint notes on a process of `role`: (ms after its start, slot, kind, a, b)."""
     seq, xfer = j + 1, tp.key("10.0.0.1", 9000, j + 1)
     return {
-        "pp_head": [(0, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (10, 1, tp.REQ_ADMIT, seq, 1000),
+        "pp_head_engine": [(0, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (10, 1, tp.REQ_ADMIT, seq, 1000),
                     (20, 1, tp.PP_BATCH, seq, 1), (200, 1, tp.D_FIRST, seq, 7), (210, 1, tp.PD_HANDOFF, seq, xfer)],
-        "pp_stage": [(25, 1, tp.PP_STAGE_RECV, seq, 1), (100, 1, tp.PP_STAGE_DONE, seq, 0)],
-        "pd_send": [(300, 2, tp.PD_SUBMIT, xfer, 16), (310, 3, tp.PD_EXEC, xfer, 16), (350, 3, tp.PD_DONE, xfer, 1)],
-        "engine_core": [(250, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (260, 1, tp.REQ_ADMIT, seq, 1000),
+        "pp_stage_engine": [(25, 1, tp.PP_STAGE_RECV, seq, 1), (100, 1, tp.PP_STAGE_DONE, seq, 0)],
+        "kv_sender": [(300, 2, tp.PD_SUBMIT, xfer, 16), (310, 3, tp.PD_EXEC, xfer, 16), (350, 3, tp.PD_DONE, xfer, 1)],
+        "engine": [(250, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (260, 1, tp.REQ_ADMIT, seq, 1000),
                         (270, 1, tp.D_RECV, xfer, seq), (400, 1, tp.D_LANDED, seq, 512 << 32 | 1024),
                         (450, 1, tp.D_FIRST, seq, 8)],
     }.get(role, [])
@@ -283,7 +283,7 @@ def _drain(path: Path, host: str, proc: tuple) -> None:
     blob = json.dumps(meta).encode()
     head[HDR.size:HDR.size + len(blob)] = blob
     threads = {1: (pid, "MainThread"), **({2: (pid + 100, "listener"), 3: (pid + 101, "worker")}
-                                          if role == "pd_send" else {})}
+                                          if role == "kv_sender" else {})}
     for slot, (tid, name) in threads.items():
         THR.pack_into(head, THR_OFF + slot * THR.size, tid, slot, name.encode())
 
@@ -369,7 +369,7 @@ def fed(tmp_path_factory):
         for proc in procs:
             if proc[7] in LOOPS:
                 _drain(run / "nodes" / node / "spans" / f"spans-{proc[6]}.bin", hf.HOST_A, proc)
-            if proc[7] in ("pp_head", "pp_stage", "runner", "engine_core"):
+            if proc[7] in ("pp_head_engine", "pp_stage_engine", "model_worker", "engine"):
                 _mojo(run / "nodes" / node / "samples" / f"{proc[6]}.mojo", proc[6])
     trace = tmp / "run.pftrace"
     _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp)

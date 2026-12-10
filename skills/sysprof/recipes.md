@@ -18,7 +18,7 @@ env value whose name holds TOKEN, KEY, SECRET or PASSWORD redacted.
 |---|---|
 | `[run]` | `dir` (`atomprof_runs/sysprof-{utc}`), `mode` (`attach`: observe, attach or launch), `analyze` (`after`: after the teardown; `bg`: during the next point, only on a driver host that serves no ATOM server; `off`), `spans_root` (attach: where `profile env` pointed the hook, absolute), `shared_fs` (`true`; `false` installs the runtime on each place and packs the results back), `python` (`python3`), `analysis_memory` (`8G`) |
 | `[gate]` | `confirm` (`ask`; `given` needs `authority`, the task text that authorised the GPU use), `max_hours` (4), `acquire`, `check`, `release` (optional site commands, argv lists; `check` runs before each point, non-zero stops the sweep; the release gets the result note), `on_held_vram` (`hold`: launch mode, VRAM still held after the teardown holds the release; `release`) |
-| `[record]` | `roles` (`""`: every catalog role; else `ATOM_SYSPROF_ROLES`), `austin` (`""`: no stacks; else the austin binary's path inside the server namespace), `rates` (`pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50`, Hz), `scrape` (`true`), `scrape_interval_s` (10), `mooncake` (`false`: a Mooncake master `/metrics` target is a third-party endpoint, scraped only when true), `node_telemetry` (`host`; `container`: same data from inside, KFD process attribution lost; `off`), `gpuclk` (`true`), `tail_s` (30), `cut` (`auto`: the middle 120 s of the window in detail; `full`; `A:B`), `title_prefix` (`ATOM`, ATOM's `ATOM_PROCESS_NAME_PREFIX`), `watch` (`""`: extra node-sampler regex) |
+| `[record]` | `roles` (`""`: every catalog role; else `ATOM_SYSPROF_ROLES`), `austin` (`""`: no stacks; else the austin binary's path inside the server namespace), `rates` (each hooked role's `rate` in `runtime/atom_sysprof_catalog.py: ROLES`, Hz), `scrape` (`true`), `scrape_interval_s` (10), `mooncake` (`false`: a Mooncake master `/metrics` target is a third-party endpoint, scraped only when true), `node_telemetry` (`host`; `container`: same data from inside, KFD process attribution lost; `off`), `gpuclk` (`true`), `tail_s` (30), `cut` (`auto`: the middle 120 s of the window in detail; `full`; `A:B`), `title_prefix` (`ATOM`, ATOM's `ATOM_PROCESS_NAME_PREFIX`), `watch` (`""`: extra node-sampler regex) |
 | `[teardown]` | `weight_cache` (`report`, the only value: ATOM's weight-cache daemons are listed, never shut down), `grace_s` (10) |
 | `[load]` | `node` (the router's node, else the first server's), `url` (the router's, else the only server's), `aiperf` (`["aiperf"]`), `args` (the workload flags), `warmup` (the warm-up flags), `env`, `duration_s` (1200), `slack_s` (1800), `watchdog_s` (1200), `abort_grace_s` (120), `poll_s` (5) |
 | `[sweep]` | `concurrency` (the points, `C<n>`), `tpot_p90_limit_ms` (0 = off), `min_gain` (0.03), `flat_points` (2), `max_error_rate` (0.10), `on_errors` (`stop`; `continue`) |
@@ -149,7 +149,7 @@ servers the user starts (attach mode):
 ```
 export PYTHONPATH=<skill-dir>/runtime${PYTHONPATH:+:$PYTHONPATH}
 export ATOM_SYSPROF_SPANS=1 ATOM_SYSPROF_SPANS_DIR=<dir>/<node>   # stable across runs, not per run
-# optional: export ATOM_SYSPROF_ROLES=pp_head,pp_stage,runner,pd_send,engine_core
+# optional: export ATOM_SYSPROF_ROLES=pp_head_engine,pp_stage_engine,model_worker,kv_sender,engine
 # recommended: export ATOM_ENABLE_METRICS_DEVICE_TIMER=1 OFFLOAD_PROFILE=1
 # AIPerf run by the user (observe mode): export AIPERF_SERVER_METRICS_COLLECTION_INTERVAL=10
 # in a container: -v <dir>:<dir> -v <run-root>:<run-root> --cap-add SYS_PTRACE
@@ -520,7 +520,7 @@ server's namespace, for the measured window:
 ```
 python3 -I <skill-dir>/runtime/atom_sysprof_collector.py --out <run>/sysprof/<node> \
     --spans-dir <spans dir> [--austin <austin> --tap <skill-dir>/runtime/austin_tap.py] \
-    [--rates pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50] --stop-file <path>
+    [--rates model_worker=50,...] --stop-file <path>
 ```
 
 and on each host `python3 -I <skill-dir>/runtime/atom_sysprof_node.py --out

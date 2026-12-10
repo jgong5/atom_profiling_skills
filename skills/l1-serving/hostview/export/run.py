@@ -17,12 +17,10 @@ samples, thread and process CPU, tracepoint notes) is written shifted by its
 node's host offset (``TraceWriter.shift_ns``). A drift above 1 ms between a
 host's start and end offsets is a note and an ``atom.clock`` warning.
 
-A sysprof process is ``node_pid(node, container pid)``: the pid the importer
-gives a process its registry (the same procs.jsonl) maps to the container, so
-the importer's per-process counters and the sysprof threads share one process,
-named and labelled here. An imported process that only shares the number (a host
-pid, ``pid_ns=host``, of another comm and title) keeps its own process; the
-sysprof one then moves to the node's container namespace (``CONTAINER_NS + node``).
+A sysprof process is ``node_pid(node, container pid)``, described once
+(``naming.describe``): by the importer's process table when it joins the
+collector's record to a host pid, so the importer's per-process counters and the
+sysprof threads share one process, else here.
 
 Each process is exported on its own: a file it cannot read, or a failure
 while writing it, is a problem ("sysprof.export problem" instants on the run's
@@ -59,7 +57,6 @@ from hostview.export import naming
 from hostview.export.aggregate import POOL_TID0, aggregate_spans, write_aggregates
 from hostview.export.nodedir import NodeDir, ProcRec, node_dirs
 from hostview.export.process import (
-    CONTAINER_NS,
     ExportReads,
     JobPool,
     NodeCtx,
@@ -85,14 +82,10 @@ def _ns(t: float) -> int:
 
 
 class MergedWriter(TraceWriter):
-    """A TraceWriter whose claimed pids get one process descriptor: the sysprof
-    name, labels and order, plus the labels of whoever asked for it first."""
+    """A TraceWriter with one thread track per (pid, tid)."""
 
     def __init__(self, path: str):
         super().__init__(path)
-        self.claims: dict[int, tuple[str, list[str], int | None]] = {}
-        self.claimed_uuid: dict[int, int] = {}
-        self.foreign: set[int] = set()  # claimed pids an imported process with a host pid took
         self.threads: dict[tuple[int, int], int] = {}
 
     def thread(self, parent: int, pid: int, tid: int, name: str) -> int:
@@ -102,35 +95,6 @@ class MergedWriter(TraceWriter):
         if u is None:
             u = self.threads[(pid, tid)] = super().thread(parent, pid, tid, name)
         return u
-
-    def claim(self, pid: int, name: str, labels: list[str], rank: int | None) -> None:
-        self.claims[pid] = (name, labels, rank)
-
-    def process(self, pid, name, labels=(), rank=None):
-        claim = self.claims.get(pid)
-        if claim is not None and "pid_ns=host" in labels and not _same_process(claim[1], labels):
-            self.foreign.add(pid)
-            claim = None
-        if claim is None:
-            return super().process(pid, name, labels, rank)
-        u = self.claimed_uuid.get(pid)
-        if u is None:
-            cname, clabels, crank = claim
-            keys = {lb.split("=", 1)[0] for lb in clabels}
-            extra = [lb for lb in labels if lb.split("=", 1)[0] not in keys]
-            if name != cname:
-                extra.append(f"kit_name={name.split(' · ', 1)[-1]}")
-            u = self.claimed_uuid[pid] = super().process(pid, cname, [*clabels, *extra], crank)
-        return u
-
-
-def _same_process(ours: list[str], kits: list[str]) -> bool:
-    """An imported process with a host pid of our number is ours when its comm or title is
-    our title's (one pid namespace: a bench, or a container sharing the host's)."""
-    title = next((lb[6:] for lb in ours if lb.startswith("title=")), "")
-    kv = dict(lb.split("=", 1) for lb in kits if "=" in lb)
-    comm = kv.get("comm", "")
-    return bool(title) and ((bool(comm) and title.startswith(comm)) or kv.get("title") == title)
 
 
 class _RunPart(RunImporter):
@@ -318,17 +282,16 @@ def _write_aggregates(w: MergedWriter, ctx: NodeCtx, rec: ProcRec, tpid: int, u:
         return [f"{tag}: aggregates: none (no readable header or clock anchors, or no life in the range)"]
     for err in agg.errors:
         problems.append(Problem(tag, rec.spans, f"aggregates: spans cut or damaged ({err})"))
-    ns = ctx.idx if tpid == node_pid(ctx.idx, rec.pid) else CONTAINER_NS + ctx.idx
     pools: dict[int, int] = {}
 
     def group_track(g) -> int:
         if g.tid is not None:
-            return w.thread(u, tpid, tpid if g.tid == rec.pid else node_pid(ns, g.tid), g.name)
+            return w.thread(u, tpid, tpid if g.tid == rec.pid else node_pid(ctx.idx, g.tid), g.name)
         key = id(g)
         if key not in pools:
-            k = pool_next.get(ns, POOL_TID0)
-            pool_next[ns] = k + 1
-            pools[key] = w.thread(u, tpid, node_pid(ns, k), f"pool[{len(g.members)}] {g.name}")
+            k = pool_next.get(ctx.idx, POOL_TID0)
+            pool_next[ctx.idx] = k + 1
+            pools[key] = w.thread(u, tpid, node_pid(ctx.idx, k), f"pool[{len(g.members)}] {g.name}")
         return pools[key]
 
     t = time.perf_counter()
@@ -437,33 +400,31 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
         else:
             placed.append((nd, NodeCtx(next_idx, f"N{next_idx}-{short}" if run_nodes else short)))
             next_idx += 1
-    if next_idx >= CONTAINER_NS:
-        raise SystemExit(f"export-run: {next_idx} nodes, at most {CONTAINER_NS - 1}")
+    if next_idx >= 510:  # node_pid(510, ...) and node_pid(511, ...) are the client's and the run's
+        raise SystemExit(f"export-run: {next_idx} nodes, at most 509")
 
-    # claims: every sysprof process's pid, name and labels, before the importer names processes
-    plan: list[tuple[NodeDir, NodeCtx, list[tuple[ProcRec, int]]]] = []
+    # every node dir's processes, named before the importer's process table joins them to host pids
+    plan: list[tuple[NodeDir, NodeCtx, list[ProcRec]]] = []
     problems: list[Problem] = []
     for nd, ctx in placed:
         procs = _one_session(nd.procs(), full_range, ctx.tag, notes)
         _fill_roles(procs, ctx.tag, problems)
-        naming.fill_stage_rank(procs)
-        entries = []
-        for rec in sorted(procs.values(), key=lambda r: (naming.order(r), r.pid, r.key)):
-            tpid = node_pid(ctx.idx, rec.pid)
-            lbs = naming.labels(rec, ctx.tag)
+        naming.fill_stage_rank({r.pid: r for r in procs.values()}, {r.pid: r.ppid for r in procs.values()})
+        entries = sorted(procs.values(), key=lambda r: (naming.order(r), r.pid, r.key))
+        for rec in entries:
             if rec.mojo:
                 cost = sampler_cost(rec.mojo)
                 every = rec.austin_interval_us * 1000 if rec.austin_interval_us else austin_interval_ns(rec.mojo + ".idx")
-                lbs.append(f"sampler=austin every {every / 1e6:g} ms")
+                rec.labels.append(f"sampler=austin every {every / 1e6:g} ms")
                 if "austin_cpu_s" in cost:
-                    lbs.append(f"sampler_cpu_s={cost['austin_cpu_s'] + cost.get('tap_cpu_s', 0):.2f}")
-            w.claim(tpid, f"{ctx.tag} · {naming.label(rec)}", lbs, ctx.idx * 1000 + naming.order(rec))
-            entries.append((rec, tpid))
+                    rec.labels.append(f"sampler_cpu_s={cost['austin_cpu_s'] + cost.get('tap_cpu_s', 0):.2f}")
         notes.append(f"{ctx.tag} ({nd.host}): {len(entries)} sysprof processes")
         plan.append((nd, ctx, entries))
+    if imp is not None:
+        imp.recs = {ctx.idx: {r.key: r for r in entries} for _nd, ctx, entries in plan}
 
     # one worker pool: each process's reads, sample scan and aggregates
-    recs = [rec for _nd, _ctx, entries in plan for rec, _t in entries]
+    recs = [rec for _nd, _ctx, entries in plan for rec in entries]
     n_tasks = sum(bool(r.mojo and os.path.exists(r.mojo)) + bool(agg_on and r.spans) + bool(r.spans or r.threads_csv)
                   for r in recs)
     pool = _worker_pool(_agg_jobs() if agg_jobs is None else agg_jobs, n_tasks)
@@ -481,12 +442,11 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
         t_first = min(r[0] for r in ranges)
         if agg_on:
             t_first = min(t_first, full_range[0])
-        w.claim(RUN_PID, "run", ["role=run"], 0)
         w.clock_identity(min(t_first, _ns(imp.t0)) if imp is not None else t_first)
         if imp is not None:
             imp.write()
             notes.extend(imp.notes)
-        run_u = w.process(RUN_PID, "run", ["role=run"], 0)
+        run_u = imp.run_up if imp is not None else w.process(RUN_PID, "run", ["role=run"], 0)
         lane = w.track(run_u, "sysprof" if imp is not None else "run phases")
         if imp is None:
             w.instant(lane, _ns(win[0]), "atom.contract", {"contract": CONTRACT, "source": "sysprof export-run", "run": run})
@@ -524,16 +484,14 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
             # the importer's sched CSV counts every process of a node it has: a sysprof process
             # it did not map is there under its host pid, so its own CPU gets another name
             kit_counts_node = imp is not None and bool(imp.procs.get(ctx.idx))
-            for rec, tpid in entries:
+            for rec in entries:
                 tag = f"{ctx.tag} pid {rec.pid}"
                 try:
-                    name, lbs, rank = w.claims[tpid]
-                    kit_named = tpid in w.claimed_uuid
-                    if tpid in w.foreign:  # an imported process holds this number as a host pid
-                        tpid = node_pid(CONTAINER_NS + ctx.idx, rec.pid)
-                        notes.append(f"{tag}: an imported process's host pid has the same number; moved to {tpid}")
-                        w.claim(tpid, name, lbs, rank)
-                    u = w.process(tpid, name, lbs, rank)
+                    tpid, name = node_pid(ctx.idx, rec.pid), f"{ctx.tag} · {naming.label(rec)}"
+                    u = imp.rec_up.get((ctx.idx, rec.key)) if imp is not None else None
+                    kit_named = u is not None  # the importer's table described it, with its host CPU
+                    if u is None:
+                        u = naming.describe(w, rec, ctx.tag, ctx.idx, tpid)
                     # the threads' summed run-queue wait on the process, unless an imported sched CSV already gives it
                     runq_name = None if kit_named else ("run-queue wait ms/s (sysprof; the kit counts it too)"
                                                         if kit_counts_node else "run-queue wait ms/s")

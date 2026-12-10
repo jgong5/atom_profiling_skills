@@ -20,6 +20,8 @@ import re
 import tomllib
 from pathlib import Path
 
+from atom_sysprof_catalog import default_rates
+
 SCHEMA = "atom.sysprof.spec/1"
 ROLES = {"prefill": "prefill", "decode": "decode", "standalone": "standalone", "aggregated": "standalone"}
 NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")
@@ -28,7 +30,7 @@ RESERVED_HOSTS = ("scrape",)  # the scraper's record label in <run>/agent/
 DEFAULTS: dict[str, dict] = {
     "run": {"analyze": "after", "spans_root": "", "shared_fs": True, "python": "python3"},
     "gate": {"confirm": "ask", "authority": ""},
-    "record": {"roles": "", "austin": "", "rates": "pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50",
+    "record": {"roles": "", "austin": "", "rates": default_rates(),
                "scrape": True, "scrape_interval_s": 10.0, "mooncake": False, "node_telemetry": "host",
                "gpuclk": True, "tail_s": 30.0, "cut": "auto", "title_prefix": "ATOM", "watch": ""},
     "load": {"node": "", "url": "", "aiperf": ["aiperf"], "duration_s": 1200.0, "poll_s": 5.0},

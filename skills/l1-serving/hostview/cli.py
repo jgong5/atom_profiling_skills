@@ -35,6 +35,7 @@ import sys
 import time
 from pathlib import Path
 
+from atom_sysprof_catalog import ROLES
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
 from hostview.overlay import overlay_problems
@@ -276,7 +277,7 @@ def cmd_env(a) -> int:
     if a.roles:
         print(f"export ATOM_SYSPROF_ROLES={shlex.quote(a.roles)}")
     else:
-        print("# optional: export ATOM_SYSPROF_ROLES=pp_head,pp_stage,runner,pd_send,engine_core")
+        print(f"# optional: export ATOM_SYSPROF_ROLES={','.join(r for r, row in ROLES.items() if row['triggers'])}")
     print("# recommended: export ATOM_ENABLE_METRICS_DEVICE_TIMER=1 OFFLOAD_PROFILE=1")
     print("# AIPerf run by the user: export AIPERF_SERVER_METRICS_COLLECTION_INTERVAL=10")
     print(f"# in a container: -v {root}:{root} -v <run-root>:<run-root> --cap-add SYS_PTRACE")

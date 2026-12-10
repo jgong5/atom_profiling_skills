@@ -31,7 +31,7 @@ SELECT dur / 1e9 FROM atom_window;
 CREATE PERFETTO TABLE atom_storeload_threads(upid LONG, process STRING, stage LONG, threads LONG) AS
 SELECT t.upid, p.process, p.stage, count(*) AS threads
 FROM thread t JOIN atom_process p USING (upid)
-WHERE p.role = 'runner' AND t.name GLOB 'offload-load*'
+WHERE p.role = 'model_worker' AND t.name GLOB 'offload-load*'
 GROUP BY t.upid;
 
 -- (c) host fences: cuda.event_sync spans on the load threads.
@@ -42,7 +42,7 @@ CREATE PERFETTO TABLE atom_storeload_fence(
 WITH f AS (
   SELECT s.upid, s.dur, row_number() OVER (PARTITION BY s.upid ORDER BY s.dur) AS rn,
     count(*) OVER (PARTITION BY s.upid) AS n
-  FROM atom_span s WHERE s.role = 'runner' AND s.thread GLOB 'offload-load*' AND s.name = 'cuda.event_sync'
+  FROM atom_span s WHERE s.role = 'model_worker' AND s.thread GLOB 'offload-load*' AND s.name = 'cuda.event_sync'
 )
 SELECT f.upid, t.process, t.stage, t.threads, f.n, f.n / _atom_sl_window_s() AS per_s,
   avg(f.dur) / 1e6 AS mean_ms,
@@ -58,7 +58,7 @@ CREATE PERFETTO TABLE _atom_sl_sample(
   id LONG, ts LONG, utid LONG, upid LONG, stage LONG, callsite_id LONG, weight LONG, offcpu LONG
 ) AS
 SELECT id, ts, utid, upid, stage, callsite_id, weight, leaf = '<off-CPU>' AS offcpu
-FROM atom_sample WHERE role = 'runner' AND thread GLOB 'offload-load*';
+FROM atom_sample WHERE role = 'model_worker' AND thread GLOB 'offload-load*';
 
 CREATE PERFETTO TABLE _atom_sl_leaf_class(leaf LONG, class STRING, ord LONG) AS
 WITH f AS (
@@ -152,7 +152,7 @@ GROUP BY i.upid ORDER BY i.stage;
 -- (d) the head's side of a load (its MainThread spans).
 CREATE PERFETTO TABLE _atom_sl_head(name STRING, ts LONG, te LONG) AS
 SELECT name, ts, ts + dur AS te FROM atom_span
-WHERE role = 'pp_head' AND thread = 'MainThread'
+WHERE role = 'pp_head_engine' AND thread = 'MainThread'
   AND name IN ('admit.allocate', 'batch.connector_meta', 'dispatch.load_fanout');
 
 CREATE PERFETTO TABLE _atom_sl_lag(part STRING, stage LONG, ms DOUBLE) AS
@@ -163,7 +163,7 @@ starts AS (
   SELECT stage, ts, 'publish -> start' || CASE
       WHEN EXISTS (SELECT 1 FROM ahead WHERE thread GLOB ahead.pattern) THEN ' (sent ahead)'
       WHEN EXISTS (SELECT 1 FROM ahead) THEN ' (at the batch)' ELSE '' END AS part
-  FROM atom_span WHERE role = 'runner' AND name = 'kv.start_load' AND stage IS NOT NULL
+  FROM atom_span WHERE role = 'model_worker' AND name = 'kv.start_load' AND stage IS NOT NULL
 )
 SELECT 'admission -> stamp' AS part, NULL AS stage,
   ((SELECT min(m.te) FROM meta m WHERE m.te >= a.te) - a.te) / 1e6 AS ms
@@ -220,13 +220,13 @@ UNION ALL
 SELECT 'fences (spans)',
   iif((SELECT count(*) FROM atom_storeload_fence) > 0, 'measured', 'not measured'),
   CASE WHEN (SELECT count(*) FROM atom_storeload_threads) = 0 THEN 'no Store load thread (offload-load*) in a runner process'
-    WHEN (SELECT count(*) FROM atom_span WHERE role = 'runner') = 0 THEN 'no runner spans in the window'
+    WHEN (SELECT count(*) FROM atom_span WHERE role = 'model_worker') = 0 THEN 'no model_worker spans in the window'
     WHEN (SELECT count(*) FROM atom_storeload_fence) = 0 THEN 'no cuda.event_sync on the load threads (none staged, or a tree without host fences)'
   END
 UNION ALL
 SELECT 'head dispatch (spans)',
   iif((SELECT count(*) FROM _atom_sl_head WHERE name = 'dispatch.load_fanout') > 0, 'measured', 'not measured'),
-  CASE WHEN (SELECT count(*) FROM atom_span WHERE role = 'pp_head') = 0 THEN 'no PP head spans in the window'
+  CASE WHEN (SELECT count(*) FROM atom_span WHERE role = 'pp_head_engine') = 0 THEN 'no PP head spans in the window'
     WHEN (SELECT count(*) FROM _atom_sl_head WHERE name = 'dispatch.load_fanout') = 0
       THEN 'no dispatch.load_fanout on the head: no Store loads published, or no such span on this build (ATOM main '
         || 'sends loads with the batch metadata; a site adds its fan-out through ATOM_SYSPROF_SPANS_EXTRA)'
@@ -244,7 +244,7 @@ SELECT 'loads sent ahead (overlay)',
   iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'ahead thread'), NULL,
       'no overlay on this engine build: no atom_overlay_pattern (storeload, ahead thread) names the thread that sends '
       || 'loads ahead (ATOM main sends them with the batch metadata), so publish -> start is not split')
-WHERE EXISTS (SELECT 1 FROM atom_span WHERE role = 'runner' AND name = 'kv.start_load' AND stage IS NOT NULL);
+WHERE EXISTS (SELECT 1 FROM atom_span WHERE role = 'model_worker' AND name = 'kv.start_load' AND stage IS NOT NULL);
 
 -- The headline numbers in one table (card / verdict rows): item, value, unit, note.
 CREATE PERFETTO TABLE atom_storeload_summary(ord LONG, item STRING, value DOUBLE, unit STRING, note STRING) AS

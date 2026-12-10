@@ -49,7 +49,7 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
     w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
     head_name, runner_name = "N0 · EngineCore_PP0 (head)", "N0 · TP0 (stage 0)"
-    head = w.process(1000, head_name, ["node=N0", "role=pp_head", "title=ATOM::EngineCore_PP0", "pid=1000", "stage=0"], 10)
+    head = w.process(1000, head_name, ["node=N0", "role=pp_head_engine", "title=ATOM::EngineCore_PP0", "pid=1000", "stage=0"], 10)
     hm = w.thread(head, 1000, 1000, "MainThread")
     for i in range(PASSES):
         t = T0 + S // 10 + i * 20 * MS
@@ -60,7 +60,7 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
         if split_reply:
             w.slice(hm, t + 2 * MS, 7 * MS, "dispatch.reply_wait")
         w.slice(hm, t + 9 * MS + MS // 5, 3 * MS // 10, "dispatch.rpc", {"cpu_ms": 0.3, "offcpu_ms": 0.0, "wait": 0})
-    runner = w.process(1001, runner_name, ["node=N0", "role=runner", "title=ATOM::TP0", "pid=1001", "stage=0", "rank=0"], 40)
+    runner = w.process(1001, runner_name, ["node=N0", "role=model_worker", "title=ATOM::TP0", "pid=1001", "stage=0", "rank=0"], 40)
     w.thread(runner, 1001, 1001, "MainThread")
     sender = w.thread(runner, 1001, 1002, "pd-send-worker_0")
     listener = w.thread(runner, 1001, 1003, "mooncake-listener")
@@ -79,8 +79,8 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
     if tp:
         _notes(w, listener, sender, SENDS, stuck, 80 * MS, STUCK_QUEUE_MS)
     w.instant(lane, T0, "sysprof.span targets",
-              _targets(sp, "pp_head", head_name, [("x.a", "atom.x", "X.a"), ("x.b", "atom.x", "X.b")], 6))
-    w.instant(lane, T0, "sysprof.span targets", _targets(sp, "runner", runner_name, [], 12))
+              _targets(sp, "pp_head_engine", head_name, [("x.a", "atom.x", "X.a"), ("x.b", "atom.x", "X.b")], 6))
+    w.instant(lane, T0, "sysprof.span targets", _targets(sp, "model_worker", runner_name, [], 12))
     w.close()
     return str(path)
 
@@ -100,7 +100,7 @@ def test_reply_wait_inside_call_func(views):
     split, q = views
     assert q("SELECT class FROM _atom_name_class WHERE name = 'dispatch.rpc'")[0]["class"] == (
         "host" if split else "compute_wait")
-    head = q("SELECT compute_wait, host FROM atom_loop_split WHERE role = 'pp_head'")[0]
+    head = q("SELECT compute_wait, host FROM atom_loop_split WHERE role = 'pp_head_engine'")[0]
     assert head["compute_wait"] == pytest.approx(PASSES * 7 * MS / (10 * S), rel=1e-6)  # the wait span, or rule 22
     reply = q("SELECT count(*) AS n, sum(dur) AS d FROM _atom_hr_hreply")[0]
     assert (reply["n"], reply["d"]) == (PASSES, PASSES * 7 * MS)  # the waiting RPCs only (arg wait)
@@ -114,7 +114,7 @@ def test_reply_wait_inside_call_func(views):
 def test_pdsend_reads_a_runners_sends(views):
     _split, q = views
     s = q("SELECT role, sends, workers, queue_mean_ms FROM atom_pd_send_summary")
-    assert s == [{"role": "runner", "sends": SENDS + 1, "workers": 1, "queue_mean_ms": None}]
+    assert s == [{"role": "model_worker", "sends": SENDS + 1, "workers": 1, "queue_mean_ms": None}]
     steps = {r["step"] for r in q("SELECT step FROM atom_pd_xfer_steps")}
     assert {"pd.staged", "pd.slot", "pd.build", "pd.rdma", "pd.xfer (untimed)"} <= steps
     assert q("SELECT sends, pd_send_processes FROM atom_pd_detail_inputs")[0] == {"sends": SENDS + 1, "pd_send_processes": 1}
@@ -194,7 +194,7 @@ def test_a_runners_sends_take_queue_and_write_from_the_tracepoints(tp_views):
 def test_card_span_target_rows(views):
     _split, q = views
     rows = {r["item"]: r for r in q("SELECT item, value, note FROM atom_card WHERE section = 'span targets (hook)'")}
-    head, runner = rows["pp_head (1 process)"], rows["runner (1 process)"]
+    head, runner = rows["pp_head_engine (1 process)"], rows["model_worker (1 process)"]
     assert head["value"] == "8 of 48 missing: 2 absent from this ATOM build, 6 in modules never imported"
     assert head["note"].startswith("not expected: the catalog does not match this ATOM build")
     assert head["note"].endswith("x.a (atom.x:X.a), x.b (atom.x:X.b)")
@@ -209,7 +209,7 @@ def _loads_trace(sp, path) -> str:
     w.clock_identity(T0)
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
     w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
-    runner = w.process(1001, "N0 · TP0 (stage 1)", ["node=N0", "role=runner", "title=ATOM::TP0", "pid=1001", "stage=1", "rank=0"], 40)
+    runner = w.process(1001, "N0 · TP0 (stage 1)", ["node=N0", "role=model_worker", "title=ATOM::TP0", "pid=1001", "stage=1", "rank=0"], 40)
     th = w.thread(runner, 1001, 1003, "load-ahead")
     for j in range(5):
         w.slice(th, T0 + S + j * 100 * MS, MS, "kv.start_load")

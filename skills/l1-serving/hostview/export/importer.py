@@ -21,7 +21,8 @@ Every stream is shifted onto the reference clock by its host's clock offset. Sou
   ``.jsonl.gz`` (one gzip member per stopped scraper) and ``.jsonl`` (a scraper killed after a resume) are both
   read, a record in both once; targets map to nodes through ``telemetry/targets.json``, and a target it does not
   list is said, not guessed.
-- ``nodes/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
+- ``nodes/<node>/procs.jsonl`` (the collector, read by export-run): the processes it recorded, their roles and
+  namespace pids, joined to the node sampler's host pids on their start time.
 - ``logs/<server>.log``: the producer's 'Scheduled prefill batch' passes, 'Gates closed' summaries,
   ``[OFFLOAD-LOAD-PROF]`` (``storeload.py``: one ``store load summary`` instant) and ``[OFFLOAD-LOOKUP-STATS]``
   (``atom.store_lookups``) lines; each decode's '[Cache Pool]' prefix-cache retention.
@@ -41,13 +42,9 @@ instants (``coverage``: what was measured and the status of what was not), and o
 tracks split per node and the NICs on a host-level process. KFD rows with ``#tick`` coverage lines (the node sampler
 writes a row on change) count a delta across a gap the ticks cover; older CSVs keep the 5 s rule.
 
-Processes are named as the sysprof contract names them ("EngineCore_PP0
-(head)", "EngineCore_PP3", "TP0 (stage 3)", "pd-send pp3", "EngineCore",
-"TP5"). A run without a registry gets a PP stage from spawn order (the engine
-core manager starts the PP ranks in order); each process's labels say which
-(``stage_source=``). A process the registry maps to its container pid uses
-that pid in ``node_pid`` (``pid_ns=container``), the pid a sysprof collector
-inside the container records; otherwise the host pid (``pid_ns=host``).
+Processes come from one table per node keyed by host pid (``_table``), named once (``naming``). A process the
+collector recorded uses its container pid in ``node_pid`` (``pid_ns=container``), the pid its sysprof data is
+written under; otherwise the host pid (``pid_ns=host``).
 """
 
 from __future__ import annotations
@@ -61,24 +58,23 @@ import json
 import re
 import shlex
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
 import launchfacts
 from hostview import CONTRACT, clocks
 from hostview import coverage as cov
+from atom_sysprof_catalog import match_title
 from hostview.aiperf import LOG, AiperfDir, Record
+from hostview.export import naming
+from hostview.export.nodedir import ProcRec
 from hostview.export.tracks import ENGINE_TRACKS
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, Node, SkillRun
 from hostview.trace.writer import TraceWriter, node_pid
 
 S = 1_000_000_000
 _LABEL = re.compile(r'(\w+)="([^"]*)"')
-_PP_FLAG = re.compile(r"(?:^|\s)(?:-pp|--pipeline-parallel-size)[ =](\d+)")
-_TITLE_PP = re.compile(r"ATOM::EngineCore_PP(\d+)")
-_TITLE_TP = re.compile(r"ATOM::(?:DP\d+)?TP(\d+)")
-_TITLE_SEND = re.compile(r"ATOM::pd-send-pp(\d+)")
 _CACHE_POOL = re.compile(r"\[Cache Pool\s*\] used \d+ \(\d+%\), free \d+ \(\d+%\), retained-cache (\d+), "
                          r"evicted this interval \d+ \(total (\d+)\)")
 _GATE_SECS = re.compile(r"(\w+) ([\d.]+)s")
@@ -94,15 +90,6 @@ _STAGE_GPU_MIB = 256  # a stage process's GPU: where it holds >= this much VRAM 
 # gpuclk-<host>.csv column -> (track name, unit); the node's tracks are "gpu<i> <name> (<pci>)"
 _GPUCLK = (("sclk_mhz", "sclk MHz", "MHz"), ("power_w", "power W", "W"), ("power_cap_w", "power cap W", "W"),
            ("temp_junction_c", "junction C", "C"))
-# sysprof collector role -> (registry role, the record field that is its key)
-_CONTRACT_ROLE = {
-    "pp_head": ("head", "stage"),
-    "pp_stage": ("engine", "stage"),
-    "engine_core": ("head", None),
-    "runner": ("tp", "rank"),
-    "pd_send": ("pdsend", "stage"),
-    "api": ("api", None),
-}
 
 
 def _ns(t: float) -> int:
@@ -151,26 +138,15 @@ class Proc:
     cmdline: str
     start_ticks: int = 0
     cgroup: str = ""
-    role: str = ""  # the process-name label, e.g. "EngineCore_PP3"
-    kind: str = ""  # contract role: pp_head, pp_stage, runner, pd_send, engine_core, api, ...
-    stage: int | None = None
-    rank: int | None = None
-    title: str = ""
-    stage_source: str = ""  # registry (sysprof), spawn order, parent
-    engine_label: str = ""  # the `process` label of the engine's own metrics (GC)
-    ns_pid: int | None = None  # pid in the server container, when a registry maps it
-    labels: list[str] = field(default_factory=list)
 
 
 @dataclass
 class RegEntry:
-    """One process of a role registry (container pid namespace)."""
+    """One collector record with its start time (container pid namespace)."""
 
     ns_pid: int
     start_ticks: int
-    role: str  # head, engine, tp, pdsend, api, router, store_master, store_owner, client, atom
-    key: str
-    source: str
+    rec: ProcRec
 
 
 class RunImporter:
@@ -195,8 +171,12 @@ class RunImporter:
         self.sources: dict[str, str] = {}
         self.cov: dict[str, str] = self.src.coverage(point)  # the atom.coverage instants
         self.tg = self.src.targets()  # scrape targets; _scrape adds the names it reads
-        self.procs: dict[int, dict[int, Proc]] = {}  # node idx -> host pid -> named process
+        self.recs: dict[int, dict[str, ProcRec]] = {}  # node idx -> the collector's records (export-run sets them)
+        self.procs: dict[int, dict[int, ProcRec]] = {}  # node idx -> host pid -> named process (_table)
+        self.parents: dict[int, dict[int, int]] = {}  # node idx -> host pid -> its parent's
         self.proc_uuid: dict[tuple[int, int], int] = {}  # (node idx, host pid) -> process track
+        self.rec_up: dict[tuple[int, str], int] = {}  # (node idx, record key) -> its process track
+        self.run_up = 0  # the run's process
         self.host_up: dict[str, int] = {}  # a host with several nodes -> its host-level process
         self.gpu_sets: dict[int, tuple[set[str] | None, str]] = {}  # node idx -> _node_gpus, read once
         self.sched_up: int | None = None  # the producer's scheduler process (engine metrics)
@@ -243,7 +223,7 @@ class RunImporter:
     # -- run metadata -----------------------------------------------------------
     def _run_track(self) -> int:
         w = self.w
-        run_proc = w.process(node_pid(511, 1), "run", ["role=run"], rank=0)
+        run_proc = self.run_up = w.process(node_pid(511, 1), "run", ["role=run"], rank=0)
         lane = w.track(run_proc, "run phases")
         contract = {"contract": CONTRACT, "source": "sysprof export-run", "run": str(self.run), "point": self.point,
                     "run_schema": self.src.schema, "point_schema": POINT_SCHEMA}
@@ -308,37 +288,18 @@ class RunImporter:
             self.w.instant(lane, _ns(self.t0), "atom.clock", args)
             self.cov[f"clock {host}"] = "present" if "warning" not in args else f"present ({args['warning']})"
 
-    # -- role registry ------------------------------------------------------------
+    # -- the process table ------------------------------------------------------------
     def _registry(self, n: Node) -> list[RegEntry]:
-        """Role registry entries for node ``n``: its collector's procs.jsonl."""
-        out: list[RegEntry] = []
+        """The collector's records of node ``n`` with their start ticks."""
         nd = next((d for m, d in self.src.collector_dirs() if m.idx == n.idx), None)
-        pj = nd / "procs.jsonl" if nd is not None and (nd / "procs.jsonl").exists() else None
-        if pj is not None:
-            clk = self._clk_tck(pj.parent)
-            for line in pj.read_text().splitlines():
-                try:
-                    r = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # a torn last line (the collector killed mid-write)
-                ticks = r.get("start_ticks")  # /proc stat field 22, exact
-                if ticks is None and r.get("start_boot_s") is not None:  # older collectors
-                    ticks = round(float(r["start_boot_s"]) * clk)
-                if not ticks:
-                    continue  # cannot be tied to the host pid the node sampler records
-                role, key = _CONTRACT_ROLE.get(r.get("role") or "", ("atom", None))
-                key = "" if key is None else str(r.get(key, ""))
-                t = r.get("title") or ""
-                if role == "atom" or key == "" and role != "head":
-                    if m := _TITLE_PP.search(t):
-                        role, key = ("head" if m.group(1) == "0" else "engine"), m.group(1)
-                    elif m := _TITLE_SEND.search(t):
-                        role, key = "pdsend", m.group(1)
-                    elif m := _TITLE_TP.search(t):
-                        role, key = "tp", m.group(1)
-                    elif t.startswith("ATOM::EngineCore"):
-                        role, key = "head", ""
-                out.append(RegEntry(int(r["pid"]), int(ticks), role, key, "sysprof"))
+        clk = self._clk_tck(nd) if nd is not None else _USER_HZ
+        out: list[RegEntry] = []
+        for r in self.recs.get(n.idx, {}).values():
+            ticks = r.extra.get("start_ticks")  # /proc stat field 22, exact
+            if ticks is None and r.start_boot_s is not None:  # older collectors
+                ticks = round(float(r.start_boot_s) * clk)
+            if ticks:  # else it cannot be tied to the host pid the node sampler records
+                out.append(RegEntry(r.pid, int(ticks), r))
         return out
 
     @staticmethod
@@ -412,99 +373,34 @@ class RunImporter:
                     out[pid] = Proc(pid, int(r["ppid"]), r["comm"], r["cmdline"], int(r.get("start_ticks") or 0), r.get("cgroup") or "")
         return out
 
-    def _role_names(self, n: Node, every: dict[int, Proc], comms: dict[int, str]) -> None:
-        """Name the server container's processes: role registry first, else comm,
-        cmdline, parent chain and spawn order. Other containers on the node (a
-        colleague's router or server) stay unnamed."""
-        for pid, pr in every.items():
-            pr.comm = comms.get(pid, pr.comm)
+    def _table(self, n: Node, every: dict[int, Proc]) -> tuple[dict[int, ProcRec], set[int]]:
+        """Node n's process table, host pid -> its record, and the host pids a collector record holds. A process the
+        collector recorded keeps that record (joined on its start time); another is named by the catalog's title
+        patterns on its command line. Only the API servers' containers and the host's own processes are named:
+        other containers on the node (a colleague's router or server) stay unnamed."""
         entries = self._registry(n)
         reg = self._map_ns(entries, every) if entries else {}
         if entries and 2 * len(reg) < len(entries):
             reg = {}  # a few start ticks match by chance
         if reg:
-            self.sources[f"registry {n.tag}"] = f"{entries[0].source}: {len(reg)}/{len(entries)} processes mapped to host pids"
-        for hp, e in reg.items():
-            every[hp].ns_pid = e.ns_pid
-        api = [p for p in every.values() if "openai_server" in p.cmdline]
-        if len(api) > 1 and any(p.pid in reg for p in api):
-            api = [p for p in api if p.pid in reg]
-        ours = {p.cgroup for p in api if p.cgroup}
+            self.sources[f"registry {n.tag}"] = f"sysprof: {len(reg)}/{len(entries)} processes mapped to host pids"
+        rows = {hp: e.rec for hp, e in reg.items()}
+        for hp, p in every.items():
+            if hp not in rows and (m := match_title(p.cmdline)):
+                rows[hp] = ProcRec(hp, ppid=p.ppid, role=m["role"], title=p.cmdline, host=n.host)
+        api = [hp for hp, r in rows.items() if r.role == "api"]
+        if len(api) > 1 and any(hp in reg for hp in api):
+            api = [hp for hp in api if hp in reg]
+        ours = {every[hp].cgroup for hp in api if every[hp].cgroup}
         if len(api) > 1:
             self.notes.append(f"{n.tag}: {len(api)} API servers in {len(ours)} cgroups; their processes may mix")
         # a host's processes outside containers (router, Store) are named once: on its first node
         later = bool(self._shared(n)) and self._shared(n)[0] is not n
-        procs = {q: p for q, p in every.items() if not ours or p.cgroup in ours or not p.cgroup and not later}
-        for p in api:
-            p.role, p.kind = "API server", "api"
-        pp = max((int(m.group(1)) for p in api if (m := _PP_FLAG.search(p.cmdline))), default=1)
-        tps = [p for p in procs.values() if p.comm.startswith("ATOM::TP") or p.comm.startswith("ATOM::DP")]
-        ec_pids = {p.pid for p in procs.values() if p.comm.startswith("ATOM::EngineCor")}
-        ec_pids |= {p.ppid for p in tps if p.ppid in procs}
-        ecs = sorted((procs[q] for q in ec_pids), key=lambda p: (p.start_ticks, p.pid))
-        for i, p in enumerate(ecs):
-            e = reg.get(p.pid)
-            if e is not None and e.role in ("head", "engine") and e.key != "":
-                p.stage, p.stage_source = int(e.key), e.source
-            elif pp > 1 and len(ecs) == pp:
-                p.stage, p.stage_source = i, "spawn order"
-            if p.stage is not None and pp > 1:
-                p.role = f"EngineCore_PP{p.stage}" + (" (head)" if p.stage == 0 else "")
-                p.kind = "pp_head" if p.stage == 0 else "pp_stage"
-                p.engine_label = f"EngineCore_PP{p.stage}"
-                p.labels += [f"stage={p.stage}", f"stage_source={p.stage_source}"]
-            elif len(ecs) == 1:
-                p.role, p.kind, p.engine_label = "EngineCore", "engine_core", "EngineCore"
-            else:
-                p.role, p.kind = f"EngineCore #{i}", "engine_core"
-                p.labels.append("stage=unknown (no registry; #i is spawn order)")
-            p.title = f"ATOM::{p.engine_label or 'EngineCore'}"
-            if p.ppid in {a.pid for a in api}:
-                p.labels.append("parent=API server")
-        ec_by_pid = {p.pid: p for p in ecs}
-        for p in tps:
-            m = re.search(r"TP(\d+)", p.comm)
-            e = reg.get(p.pid)
-            p.rank = int(e.key) if e is not None and e.role == "tp" and e.key != "" else int(m.group(1)) if m else None
-            parent = ec_by_pid.get(p.ppid)
-            p.kind = "runner"
-            p.title = f"ATOM::{p.comm[6:]}"
-            if parent is not None and parent.stage is not None and pp > 1:
-                p.stage, p.stage_source = parent.stage, f"parent ({parent.stage_source})"
-                p.role = f"TP{p.rank} (stage {p.stage})"
-                p.labels += [f"stage={p.stage}", f"stage_source={p.stage_source}"]
-            elif parent is not None and parent.role.startswith("EngineCore #"):
-                p.role = f"TP{p.rank} ({parent.role})"
-            else:
-                p.role = p.comm[6:]
-            if parent is not None and parent.engine_label:
-                p.engine_label = f"{parent.engine_label}/{p.comm[6:]}"
-            p.labels.append(f"rank={p.rank}")
-        tp_by_pid = {p.pid: p for p in tps}
-        for p in procs.values():
-            if p.comm.startswith("ATOM::pd-send"):
-                e = reg.get(p.pid)
-                parent = tp_by_pid.get(p.ppid)
-                p.kind = "pd_send"
-                if e is not None and e.role == "pdsend" and e.key != "":
-                    p.stage, p.stage_source = int(e.key), e.source
-                elif parent is not None and parent.stage is not None:
-                    p.stage, p.stage_source = parent.stage, f"parent ({parent.stage_source})"
-                if p.stage is not None:
-                    p.role, p.title = f"pd-send pp{p.stage}", f"ATOM::pd-send-pp{p.stage}"
-                    p.labels += [f"stage={p.stage}", f"stage_source={p.stage_source}"]
-                else:
-                    p.role = f"pd-send ({parent.role if parent else '?'})"
-            elif p.comm == "atomesh":
-                p.role, p.kind = "router (atomesh)", "router"
-            elif p.comm == "mooncake_master":
-                m = re.search(r"--rpc_port=(\d+)", p.cmdline)
-                p.role, p.kind = f"Store master :{m.group(1) if m else p.pid}", "store_master"
-            elif p.comm == "mooncake_client":
-                m = re.search(r"--port=(\d+)", p.cmdline)
-                e = reg.get(p.pid)
-                nic = f" {e.key}" if e is not None and e.role == "store_owner" and e.key else ""
-                p.role, p.kind = f"Store client :{m.group(1) if m else p.pid}{nic}", "store_client"
+        rows = {hp: r for hp, r in rows.items() if hp in api or r.role != "api" and (
+            not ours or every[hp].cgroup in ours or not every[hp].cgroup and not later)}
+        self.parents[n.idx] = {hp: every[hp].ppid for hp in rows}
+        naming.fill_stage_rank(rows, self.parents[n.idx])
+        return rows, set(reg) & set(rows)
 
     def _processes(self, n: Node) -> None:
         """Per-process CPU, run-queue and threads from sched-<host>.csv."""
@@ -525,8 +421,10 @@ class RunImporter:
         procs = self._procinfo(n)
         for pid, c in comms.items():
             procs.setdefault(pid, Proc(pid, 0, c, c))
-        self._role_names(n, procs, comms)
-        self.procs[n.idx] = {q: pr for q, pr in procs.items() if pr.role}
+        for pid, pr in procs.items():
+            pr.comm = comms.get(pid, pr.comm)
+        rows, mapped = self._table(n, procs)
+        self.procs[n.idx] = rows
         # Aggregate everything that is not ATOM / Store / router into two lanes; a host shared by several nodes
         # has them once, on its last node, without the processes any of its nodes named.
         sib = self._shared(n)
@@ -535,7 +433,7 @@ class RunImporter:
         named = []
         for pid in series:
             pr = procs[pid]
-            if pr.role:
+            if pid in rows:
                 named.append(pid)
             elif pid in others or sib and sib[-1] is not n:
                 continue
@@ -543,24 +441,22 @@ class RunImporter:
                 groups["client (aiperf, all processes)"].append(pid)
             else:
                 groups["other processes (not ATOM)"].append(pid)
-        ns_used = {pr.ns_pid for pr in procs.values() if pr.ns_pid is not None}
-        rank = 10
-        for pid in sorted(named, key=lambda q: (procs[q].kind != "pp_head", procs[q].stage is None, procs[q].stage or 0, procs[q].role, q)):
-            pr = procs[pid]
-            if pr.ns_pid is not None:
-                shown, ns, upid = pr.ns_pid, "container", node_pid(n.idx, pr.ns_pid)
-            elif pid in ns_used:  # a host pid equal to a mapped container pid stays apart
-                shown, ns, upid = pid, "host (virtual pid: equals a container pid)", n.vpid()
+        ns_used = {r.pid for r in self.recs.get(n.idx, {}).values()}  # export-run writes these under node_pid
+        for pid in sorted(named, key=lambda q: (naming.order(rows[q]), q)):
+            r = rows[pid]
+            if pid in mapped:
+                ns, upid = "container", node_pid(n.idx, r.pid)
+            elif pid in ns_used:  # a host pid equal to a container pid stays apart
+                ns, upid = "host (virtual pid: equals a container pid)", n.vpid()
             else:
-                shown, ns, upid = pid, "host", node_pid(n.idx, pid)
-            labels = [f"node={n.tag}", f"host={n.host}", f"role={pr.kind or 'other'}", f"pid={shown}", f"host_pid={pid}"]
-            labels += [f"pid_ns={ns}", f"comm={pr.comm}"]
-            if pr.title:
-                labels.append(f"title={pr.title}")
-            up = self.w.process(upid, f"{n.tag} · {pr.role}", labels + pr.labels, rank=n.idx * 1000 + rank)
+                ns, upid = "host", node_pid(n.idx, pid)
+            up = naming.describe(self.w, r, n.tag, n.idx, upid,
+                                 [f"host_pid={pid}", f"pid_ns={ns}", f"comm={procs[pid].comm}"])
             self.proc_uuid[(n.idx, pid)] = up
-            rank += 1
+            if pid in mapped:
+                self.rec_up[(n.idx, r.key)] = up
             self._proc_counters(up, series[pid])
+        rank = 10 + len(named)
         for gname, pids in groups.items():
             up = self.w.process(n.vpid(), f"{n.tag} · {gname}", [f"node={n.tag}", f"processes={len(pids)}"], rank=n.idx * 1000 + 900 + rank)
             rank += 1
@@ -748,7 +644,8 @@ class RunImporter:
         (kfdvram's largest VRAM, >= _STAGE_GPU_MIB, in the imported range), KFD gpu_id -> PCI by
         gpumap; a stage without a runner GPU takes its pd-send's."""
         gm, kv = self.src.telemetry(n.host, "gpumap"), self.src.telemetry(n.host, "kfdvram")
-        procs = {q: pr for q, pr in self.procs.get(n.idx, {}).items() if pr.stage is not None and pr.kind in ("runner", "pd_send")}
+        procs = {q: pr for q, pr in self.procs.get(n.idx, {}).items()
+                 if pr.stage is not None and pr.role in ("model_worker", "kv_sender")}
         if not procs or gm is None or kv is None:
             return {}
         with gm.open() as f:
@@ -763,13 +660,13 @@ class RunImporter:
                 if mib > top.get(int(pid), (-1.0, ""))[0]:
                     top[int(pid)] = (mib, r["gpu_id"])
         out: dict[int, dict[str, str]] = defaultdict(dict)
-        for kind in ("runner", "pd_send"):
+        for role in ("model_worker", "kv_sender"):
             for q, pr in sorted(procs.items(), key=lambda x: (x[1].rank or 0, x[0])):
-                if pr.kind != kind or (kind == "pd_send" and out.get(pr.stage)):
+                if pr.role != role or (role == "kv_sender" and out.get(pr.stage)):
                     continue
                 mib, gid = top.get(q, (0.0, ""))
                 if mib >= _STAGE_GPU_MIB and gid in pci:
-                    out[pr.stage].setdefault(pci[gid], f"{pr.role} host pid {q}: {mib:.0f} MiB on KFD gpu_id {gid}")
+                    out[pr.stage].setdefault(pci[gid], f"{naming.label(pr)} host pid {q}: {mib:.0f} MiB on KFD gpu_id {gid}")
         return out
 
     def _emit_changes(self, parent: int, name: str, unit: str, pts) -> None:
@@ -1517,12 +1414,22 @@ class RunImporter:
             self.sources["gc pauses"] = f"{cov.CAUSE_SCRAPE} (coverage gc-pause)"
             return
         for n, s, src in found:
-            by_label = {pr.engine_label: pr for pr in self.procs.get(n.idx, {}).values() if pr.engine_label}
+            rows, par = self.procs.get(n.idx, {}), self.parents.get(n.idx, {})
+
+            def engine_label(q: int) -> str | None:
+                """The engine's own `process` label: the title below ATOM::, under its ATOM parent's."""
+                t, p = rows[q].title or "", par.get(q)
+                if not t.startswith("ATOM::"):
+                    return None
+                up = engine_label(p) if p in rows and p != q else None
+                return f"{up}/{t[6:]}" if up else t[6:]
+
+            by_label = {engine_label(q): q for q in rows}
             labels = self._label_values(s, "atom:gc_pause_seconds_sum", "process")
             unmatched = []
             for lab in labels:
-                pr = by_label.get(lab)
-                up = self.proc_uuid.get((n.idx, pr.pid)) if pr is not None else None
+                q = by_label.get(lab)
+                up = self.proc_uuid.get((n.idx, q)) if q is not None else None
                 if up is None:
                     unmatched.append(lab)
                     up = self.w.process(n.vpid(), f"{n.tag} · {lab} (GC metrics)", [f"node={n.tag}", f"process={lab}", f"source={src}"], rank=n.idx * 1000 + 9)
@@ -1924,7 +1831,7 @@ def _rh_runq(imp: RunImporter, n, lo: float, hi: float) -> dict[str, dict[int, f
     if p is None:
         return None
     sh = imp._sh(n.host)
-    kind = {pid: pr.kind for pid, pr in imp.procs.get(n.idx, {}).items() if pr.kind in ("router", "api")}
+    kind = {pid: pr.role for pid, pr in imp.procs.get(n.idx, {}).items() if pr.role in ("router", "api")}
     by: dict[str, dict[int, float]] = {g: defaultdict(float) for g in set(kind.values())}
     with p.open() as f:
         ix = {k: i for i, k in enumerate(f.readline().strip().split(","))}
@@ -1957,7 +1864,7 @@ def router_client_health(imp: RunImporter) -> None:
     start = start - ash if start is not None else None
     lo, hi = min(imp.t0, start or imp.t0), imp.t1
     s0, s1 = int(lo), int(hi)
-    node = next((n for n in imp.nodes if any(pr.kind == "router" for pr in imp.procs.get(n.idx, {}).values())), imp.nodes[0])
+    node = next((n for n in imp.nodes if any(pr.role == "router" for pr in imp.procs.get(n.idx, {}).values())), imp.nodes[0])
     span = "-".join(f"{dt.datetime.fromtimestamp(x, dt.UTC):%H:%M:%S}" for x in (lo, hi))
     up = w.process(node.vpid(), f"{node.tag} · router / client health", [f"node={node.tag}", f"range_utc={span}"],
                    rank=node.idx * 1000 + 4)

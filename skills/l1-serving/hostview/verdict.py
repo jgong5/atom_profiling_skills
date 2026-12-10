@@ -2337,7 +2337,7 @@ def _spans_query(tp, run_trace: bool = False) -> dict:
     d["split"] = _rows(tp, "SELECT process, role, stage, host + other_wait + gc + step_untracked AS own, steps, "
                            "step_max_ms FROM atom_pp_stage_split")
     d["gc"] = _rows(tp, "SELECT process, role, stage, gc, gen0_s, gen1_s, gen2_s, collections, threads FROM "
-                        "atom_proc_gc_span WHERE stage IS NOT NULL AND role IN ('pp_head', 'pp_stage', 'runner', 'pd_send')")
+                        "atom_proc_gc_span WHERE stage IS NOT NULL AND role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker', 'kv_sender')")
     d["win"] = _rows(tp, "SELECT dur / 1e9 AS s FROM atom_window")
     d["cnt"] = _rows(tp, "SELECT count(*) AS n, sum(iif(tt.id IS NOT NULL, 1, 0)) AS thread_n FROM slice s "
                          "LEFT JOIN thread_track tt ON s.track_id = tt.id")
@@ -2356,8 +2356,8 @@ def _spans_query(tp, run_trace: bool = False) -> dict:
     d["storeload"] = _try_rows(tp, "atom.storeload", {
         "status": "SELECT * FROM atom_storeload_status", "busy": "SELECT * FROM atom_storeload_busy"})
     d["decode"] = _try_rows(tp, "atom.stages", {
-        "split": "SELECT * FROM atom_loop_split WHERE role IN ('engine_core', 'runner') AND stage IS NULL",
-        "parts": "SELECT utid, name, class, class_share, host_share FROM atom_loop_parts WHERE role = 'engine_core' "
+        "split": "SELECT * FROM atom_loop_split WHERE role IN ('engine', 'model_worker') AND stage IS NULL",
+        "parts": "SELECT utid, name, class, class_share, host_share FROM atom_loop_parts WHERE role = 'engine' "
                  "AND stage IS NULL"})
     d["head"] = _try_rows(tp, "atom.headreplay", {
         "status": "SELECT * FROM atom_head_replay_status", "share": "SELECT * FROM atom_head_share",
@@ -2464,8 +2464,8 @@ def _decode_spans(d: dict, v: Verdict) -> None:
     rows, win = (d.get("decode") or {}).get("split") or [], d["win"][0]["s"] if d.get("win") else None
     ws = f"{win:.0f} s detail window" if win else "detail window"
     for x in v.decode:
-        ec = next((r for r in rows if r["node"] == x["node"] and r["role"] == "engine_core" and r["steps"]), None)
-        wk = [r for r in rows if r["node"] == x["node"] and r["role"] == "runner"]
+        ec = next((r for r in rows if r["node"] == x["node"] and r["role"] == "engine" and r["steps"]), None)
+        wk = [r for r in rows if r["node"] == x["node"] and r["role"] == "model_worker"]
         c = next((c for c in v.criteria if c.id == "D4" and c.scope == x["node"]), None)
         if not (ec and wk and win and c):
             continue

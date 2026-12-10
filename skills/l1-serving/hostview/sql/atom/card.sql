@@ -32,10 +32,10 @@ INCLUDE PERFETTO MODULE atom.storeload;
 INCLUDE PERFETTO MODULE atom.hold;
 INCLUDE PERFETTO MODULE atom.headreplay;
 
--- The PP head's main thread (role pp_head): the head sections below read it only.
+-- The PP head's main thread (role pp_head_engine): the head sections below read it only.
 CREATE PERFETTO TABLE _atom_head_main(utid LONG) AS
 SELECT t.utid FROM thread t JOIN atom_process p USING (upid)
-WHERE p.role = 'pp_head' AND t.name = 'MainThread';
+WHERE p.role = 'pp_head_engine' AND t.name = 'MainThread';
 
 -- A number in its format, or 'n/a' when it is NULL (printf alone renders NULL as 0).
 CREATE PERFETTO FUNCTION _atom_card_num(x DOUBLE, fmt STRING) RETURNS STRING AS
@@ -493,11 +493,11 @@ UNION ALL
 SELECT 900 + row_number() OVER (ORDER BY 1 - offcpu_share DESC, sampled_s DESC), 'head threads (samples)', thread,
   printf('running %.0f%% · GC %.1f%% · off-CPU %.0f%% · unreadable %.0f%%', 100 * running_share, 100 * gc_share, 100 * offcpu_share, 100 * unreadable_share),
   printf('%.0f s sampled', sampled_s)
-FROM (SELECT * FROM atom_thread_states WHERE role = 'pp_head' ORDER BY 1 - offcpu_share DESC, sampled_s DESC LIMIT 8)
+FROM (SELECT * FROM atom_thread_states WHERE role = 'pp_head_engine' ORDER BY 1 - offcpu_share DESC, sampled_s DESC LIMIT 8)
 UNION ALL
 SELECT 950 + row_number() OVER (ORDER BY cores_mean DESC, real_tid), 'head threads (CPU)', thread,
   printf('%.2f cores', cores_mean), printf('tid %d', real_tid)
-FROM (SELECT * FROM atom_thread_cpu_proc WHERE role = 'pp_head' AND cores_mean >= 0.01 ORDER BY cores_mean DESC, real_tid LIMIT 10)
+FROM (SELECT * FROM atom_thread_cpu_proc WHERE role = 'pp_head_engine' AND cores_mean >= 0.01 ORDER BY cores_mean DESC, real_tid LIMIT 10)
 -- head findings
 UNION ALL
 SELECT 20, 'finding', 'where the head main thread goes',
@@ -524,7 +524,7 @@ SELECT 22, 'finding', 'main thread GC',
 FROM atom_thread_states WHERE utid IN (SELECT utid FROM _atom_head_main) AND gc_share > 0.005
 -- PP stage loops (spans): one row per loop process of a stage
 UNION ALL
-SELECT 1000 + row_number() OVER (ORDER BY stage, role = 'runner', rank), 'PP stage loops (spans, share of the window)',
+SELECT 1000 + row_number() OVER (ORDER BY stage, role = 'model_worker', rank), 'PP stage loops (spans, share of the window)',
   printf('stage %d · %s', stage, substr(process, instr(process, ' · ') + 3)),
   printf('upstream wait %.0f%% · downstream wait %.0f%% · compute wait %.0f%% · other waits %.0f%% · host %.0f%% · idle %.0f%% · GC %.1f%% · outside spans %.0f%%',
     100 * upstream_wait, 100 * downstream_wait, 100 * compute_wait, 100 * other_wait, 100 * (host + step_untracked), 100 * idle, 100 * gc, 100 * outside_spans),
@@ -534,14 +534,14 @@ SELECT 1000 + row_number() OVER (ORDER BY stage, role = 'runner', rank), 'PP sta
 FROM atom_pp_stage_split sp
 -- decode loops (spans): a decode EngineCore and its runners
 UNION ALL
-SELECT 1050 + row_number() OVER (ORDER BY node, role = 'runner', rank), 'decode loops (spans, share of the window)',
+SELECT 1050 + row_number() OVER (ORDER BY node, role = 'model_worker', rank), 'decode loops (spans, share of the window)',
   printf('%s · %s', node, substr(process, instr(process, ' · ') + 3)),
   printf('upstream wait %.0f%% · compute wait %.0f%% · other waits %.0f%% · host %.0f%% · idle %.0f%% · GC %.1f%% · outside spans %.0f%%',
     100 * upstream_wait, 100 * compute_wait, 100 * other_wait, 100 * (host + step_untracked), 100 * idle, 100 * gc, 100 * outside_spans),
   iif(steps > 0, printf('%d steps, mean %.1f ms, max %.0f ms; ', steps, step_mean_ms, step_max_ms), '')
     || coalesce((SELECT 'top: ' || group_concat(printf('%s %.0f%%', name, 100 * (class_share + host_share)), ' · ')
                  FROM (SELECT * FROM atom_loop_parts lp WHERE lp.utid = ls.utid ORDER BY rn LIMIT 4)), '')
-FROM atom_loop_split ls WHERE role = 'engine_core' OR (role = 'runner' AND stage IS NULL)
+FROM atom_loop_split ls WHERE role = 'engine' OR (role = 'model_worker' AND stage IS NULL)
 -- PP stage ranking
 UNION ALL
 SELECT 1100 + stage, 'PP stages: own host work (not waiting)',
@@ -555,14 +555,14 @@ SELECT 1100 + stage, 'PP stages: own host work (not waiting)',
 FROM atom_pp_stage_rank
 -- PP stage hot functions and waits (samples of each loop thread)
 UNION ALL
-SELECT 1200 + row_number() OVER (ORDER BY stage, role = 'runner', process), 'PP stage loops: on-CPU hot functions (samples)',
+SELECT 1200 + row_number() OVER (ORDER BY stage, role = 'model_worker', process), 'PP stage loops: on-CPU hot functions (samples)',
   printf('stage %d · %s', stage, substr(process, instr(process, ' · ') + 3)),
   group_concat(printf('%s %.0f%%', function, 100 * share_of_running), ' · '),
   'self time, share of the loop thread''s on-CPU samples'
 FROM (SELECT * FROM atom_pp_stage_hot WHERE rn <= 4 ORDER BY stage, process, rn)
 GROUP BY stage, process
 UNION ALL
-SELECT 1300 + row_number() OVER (ORDER BY stage, role = 'runner', process), 'PP stage loops: where they wait (samples)',
+SELECT 1300 + row_number() OVER (ORDER BY stage, role = 'model_worker', process), 'PP stage loops: where they wait (samples)',
   printf('stage %d · %s', stage, substr(process, instr(process, ' · ') + 3)),
   group_concat(printf('%s %.0f%% (in %s)', waiting_in, 100 * share_of_thread, top_span), ' · '),
   'off-CPU samples of the loop thread'
@@ -571,7 +571,7 @@ GROUP BY stage, process
 -- pd-send: a send subprocess's or (ATOM main's default) a runner's sends
 UNION ALL
 SELECT 1400 + 10 * (SELECT count(*) FROM atom_pd_send_summary o WHERE o.stage < x.stage OR (o.stage = x.stage AND o.upid < x.upid)),
-  'pd-send (spans)', substr(process, instr(process, ' · ') + 3) || iif(role = 'runner', ' (sends in the runner)', ''),
+  'pd-send (spans)', substr(process, instr(process, ' · ') + 3) || iif(role = 'model_worker', ' (sends in the runner)', ''),
   printf('%.1f sends/s · send %.1f ms (p90 %.1f) · queue wait %s%s · %d workers, %.1f busy',
     sends_per_s, xfer_mean_ms, xfer_p90_ms,
     iif(queue_mean_ms IS NULL, queue_status, printf('%.1f ms (p90 %.1f)', queue_mean_ms, queue_p90_ms)
@@ -617,7 +617,7 @@ SELECT 31, 'finding', iif(sp.compute IS NULL, 'PP stage host-heavy (host-only, c
   iif(sp.compute IS NULL, 'rule: host >= 80% and waits < 10% of the window; no device compute in this trace',
       'rule: host >= 80%, waits < 10% of the window and device compute below the host share: the CPU, not the GPU, paces it')
 FROM (SELECT x.*, d.compute FROM atom_pp_stage_split x LEFT JOIN atom_pp_stage d USING (stage)) sp
-WHERE sp.role = 'runner' AND sp.host + sp.step_untracked >= 0.8 AND sp.idle + sp.upstream_wait + sp.downstream_wait < 0.1
+WHERE sp.role = 'model_worker' AND sp.host + sp.step_untracked >= 0.8 AND sp.idle + sp.upstream_wait + sp.downstream_wait < 0.1
   AND (sp.compute IS NULL OR sp.compute < sp.host + sp.step_untracked)
 UNION ALL
 SELECT 32, 'finding', 'head: dispatch (下发) share',
@@ -635,7 +635,7 @@ UNION ALL
 SELECT 33, 'finding', 'stage EngineCore relay is busy',
   printf('stage %d · %s: host %.0f%% of the window', stage, substr(process, instr(process, ' · ') + 3), 100 * (host + step_untracked)),
   'rule: a downstream EngineCore (it only relays) > 30% host'
-FROM atom_pp_stage_split WHERE role = 'pp_stage' AND host + step_untracked > 0.3
+FROM atom_pp_stage_split WHERE role = 'pp_stage_engine' AND host + step_untracked > 0.3
 UNION ALL
 SELECT 34, 'finding', 'loop GC',
   printf('%s: GC %.1f%% of the window', substr(process, instr(process, ' · ') + 3), 100 * gc),

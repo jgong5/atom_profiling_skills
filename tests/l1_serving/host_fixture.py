@@ -38,18 +38,18 @@ GPUS_D0 = (("0000:85:00.0", "3333"), ("0000:95:00.0", "4444"))
 PROCS_P = [
     (5000, 1, "python3", "python3 -m atom.entrypoints.openai_server --model /models/demo -tp 1 -pp 2", 1000,
      "/docker/p", 1, "api", None),
-    (5010, 5000, "ATOM::EngineCor", "ATOM::EngineCore_PP0", 1100, "/docker/p", 20, "pp_head", 0),
-    (5011, 5000, "ATOM::EngineCor", "ATOM::EngineCore_PP1", 1101, "/docker/p", 21, "pp_stage", 1),
-    (5020, 5010, "ATOM::TP0", "ATOM::TP0", 1200, "/docker/p", 30, "runner", 0),
-    (5021, 5011, "ATOM::TP0", "ATOM::TP0", 1201, "/docker/p", 31, "runner", 0),
-    (5030, 5020, "ATOM::pd-send-p", "ATOM::pd-send-pp0", 1300, "/docker/p", 40, "pd_send", 0),
+    (5010, 5000, "ATOM::EngineCor", "ATOM::EngineCore_PP0", 1100, "/docker/p", 20, "pp_head_engine", 0),
+    (5011, 5000, "ATOM::EngineCor", "ATOM::EngineCore_PP1", 1101, "/docker/p", 21, "pp_stage_engine", 1),
+    (5020, 5010, "ATOM::TP0", "ATOM::TP0", 1200, "/docker/p", 30, "model_worker", 0),
+    (5021, 5011, "ATOM::TP0", "ATOM::TP0", 1201, "/docker/p", 31, "model_worker", 0),
+    (5030, 5020, "ATOM::pd-send-p", "ATOM::pd-send-pp0", 1300, "/docker/p", 40, "kv_sender", 0),
 ]
 PROCS_D0 = [
     (6000, 1, "python3", "python3 -m atom.entrypoints.openai_server --model /models/demo -tp 2", 2000,
      "/docker/d0", 1, "api", None),
-    (6010, 6000, "ATOM::EngineCor", "ATOM::EngineCore", 2100, "/docker/d0", 5, "engine_core", None),
-    (6020, 6010, "ATOM::TP0", "ATOM::TP0", 2200, "/docker/d0", 6, "runner", 0),
-    (6021, 6010, "ATOM::TP1", "ATOM::TP1", 2201, "/docker/d0", 7, "runner", 1),
+    (6010, 6000, "ATOM::EngineCor", "ATOM::EngineCore", 2100, "/docker/d0", 5, "engine", None),
+    (6020, 6010, "ATOM::TP0", "ATOM::TP0", 2200, "/docker/d0", 6, "model_worker", 0),
+    (6021, 6010, "ATOM::TP1", "ATOM::TP1", 2201, "/docker/d0", 7, "model_worker", 1),
 ]
 PROCS_HOST = [  # outside the containers: the router, the client, another tenant
     (5040, 1, "atomesh", "atomesh --port 28000 --prometheus-port 29000", 900, "", None, "", None),
@@ -365,9 +365,9 @@ def _collector(nd: Path, procs: list[tuple], host_off: float = 0.0, proc_csv: bo
             continue
         r = {"pid": nsp, "ppid": 1, "role": role, "title": "" if role == "api" else _c.split()[0], "host": nd.name,
              "first_seen": TA, "start_ticks": ticks, "drain": f"spans/spans-{nsp}.bin"}
-        if role in ("pp_head", "pp_stage", "pd_send") and key is not None:
+        if role in ("pp_head_engine", "pp_stage_engine", "kv_sender") and key is not None:
             r["stage"] = key
-        elif role == "runner":
+        elif role == "model_worker":
             r["rank"] = key
         if proc_csv:
             r["proc_csv"] = f"proc/{nsp}.csv"
@@ -436,6 +436,6 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
     _write_scrape(tel, {"decode0": {3}} if down is None else down, pr)
     _collector(run / "nodes" / "P", PROCS_P)
     _collector(run / "nodes" / "D0", PROCS_D0)
-    _collector(run / "nodes" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine_core",
+    _collector(run / "nodes" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine",
                                          None)], OFF_B_MEAN, proc_csv=True)
     return run

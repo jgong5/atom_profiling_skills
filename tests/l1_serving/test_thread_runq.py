@@ -54,7 +54,7 @@ def trace(tmp_path):
     nd = tmp_path / "run" / "nodes" / "hostA"
     (nd / "threads").mkdir(parents=True)
     (nd / "proc").mkdir()
-    rec = {"pid": 4242, "ppid": 1, "role": "engine_core", "title": "ATOM::EngineCore", "host": "hostA",
+    rec = {"pid": 4242, "ppid": 1, "role": "engine", "title": "ATOM::EngineCore", "host": "hostA",
            "first_seen": 999.0, "key": "4242", "start_ticks": 12345, "threads_csv": "threads/4242.csv",
            "proc_csv": "proc/4242.csv"}
     (nd / "procs.jsonl").write_text(json.dumps(rec) + "\n")

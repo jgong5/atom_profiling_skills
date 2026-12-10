@@ -55,6 +55,7 @@ class ProcRec:
     threads_csv: str | None = None
     proc_csv: str | None = None
     extra: dict = field(default_factory=dict)
+    labels: list[str] = field(default_factory=list)  # more process labels (the sampler's)
 
     def __post_init__(self) -> None:
         self.key = self.key or str(self.pid)

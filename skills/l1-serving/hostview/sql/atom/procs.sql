@@ -2,12 +2,13 @@
 -- Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 -- Copyright (c) 2026 ATOM Project Contributors
 --
--- atom.procs: who each process is. Names are "<node> · <label>"; the exporter
--- writes process labels "key=value" (args chrome.process_label[i]): node, role
--- (pp_head, pp_stage, runner, pd_send, engine_core, api), title, pid (the
--- collector's pid: the server container's; the kit's host_pid label has the
--- host's when it mapped one), stage, rank. A kit process the importer could
--- not place has role 'other' or no role label (role '').
+-- atom.procs: who each process is, the one reader of the exporter's process
+-- labels. Names are "<node> · <label>"; the exporter writes process labels
+-- "key=value" (args chrome.process_label[i]): node, role (a row of the
+-- catalog's ROLES, runtime/atom_sysprof_catalog.py), title, pid (the
+-- collector's pid: the server container's; the host_pid label has the host's
+-- when the importer's table joined one), stage, rank. A process with no role
+-- label (a node's counters, a group lane) has role ''.
 
 INCLUDE PERFETTO MODULE atom.base;
 
@@ -30,7 +31,7 @@ SELECT p.upid, p.pid, p.name AS process,
   CASE WHEN instr(p.name, ' · ') > 0 THEN substr(p.name, 1, instr(p.name, ' · ') - 1) ELSE '' END AS node,
   CASE WHEN instr(p.name, ' · ') > 0 THEN substr(p.name, instr(p.name, ' · ') + 3) ELSE p.name END AS label,
   coalesce(kv.role, '') AS role,
-  coalesce(kv.stage, iif(kv.role = 'pp_head', 0, NULL)) AS stage,
+  kv.stage,
   kv.rank, coalesce(kv.real_pid, p.pid) AS real_pid, kv.title
 FROM process p LEFT JOIN kv USING (upid)
 WHERE p.name IS NOT NULL;

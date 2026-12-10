@@ -443,9 +443,9 @@ UNION ALL SELECT 'PP stage host (spans)', printf('paces the pipeline: %s (flag)'
   'atom_pp_pacing' FROM atom_pp_pacing, p
 -- the head main thread's spans (self share of the window, mean duration)
 UNION ALL SELECT 'head spans', name || ' self share', 'P · head main', atom_node_host(node), self_share, 'fraction', 'share', 0,
-  'atom_span_ledger' FROM atom_span_ledger WHERE role = 'pp_head' AND thread = 'MainThread' AND self_share >= 0.002
+  'atom_span_ledger' FROM atom_span_ledger WHERE role = 'pp_head_engine' AND thread = 'MainThread' AND self_share >= 0.002
 UNION ALL SELECT 'head spans', name || ' mean ms', 'P · head main', atom_node_host(node), mean_ms, 'ms', 'time', -1,
-  'atom_span_ledger' FROM atom_span_ledger WHERE role = 'pp_head' AND thread = 'MainThread' AND self_share >= 0.002
+  'atom_span_ledger' FROM atom_span_ledger WHERE role = 'pp_head_engine' AND thread = 'MainThread' AND self_share >= 0.002
 -- pd-send from spans
 UNION ALL SELECT 'pd-send (spans)', 'sends/s', atom_node_role(n.node) || ' · ' || n.label, atom_node_host(n.node), sends_per_s, '1/s', 'rate', 0,
   'atom_pd_send_summary' FROM atom_pd_send_summary JOIN atom_process n USING (upid)

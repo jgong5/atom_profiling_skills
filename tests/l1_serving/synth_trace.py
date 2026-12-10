@@ -111,7 +111,7 @@ def build(path, *, pp_stage: bool = False, pd_send: bool = False, gate: bool = F
         w.slice(tr, T0 + (5 + 19 * i) * S, 8 * S, "request", args)
     if gc_spans:
         hp = node_pid(0, 20_000)
-        head = w.process(hp, "P-h1 · EngineCore_PP0 (head)", ["node=P-h1", "role=pp_head", "stage=0"], rank=1)
+        head = w.process(hp, "P-h1 · EngineCore_PP0 (head)", ["node=P-h1", "role=pp_head_engine", "stage=0"], rank=1)
         th = w.thread(head, hp, hp, "MainThread")
         for k in range(100):
             w.slice(th, T0 + k * 5 * S, 3_000_000 if k % 10 else 30_000_000, "gc.gen2" if k % 10 == 0 else "gc.gen0")

@@ -4,7 +4,7 @@
 --
 -- atom.pdsend: the P/D sends from their spans, on any role: a send subprocess (role
 -- pd_send, "pd-send pp<k>", ATOM_PD_SEND_PROCESS=1, attach catalog PD_SEND) or a runner's
--- send workers (role runner, ATOM main's default, catalog PD_WRITE). A send is one
+-- send workers (role model_worker, ATOM main's default, catalog PD_WRITE). A send is one
 -- "pd.xfer" on a worker thread; its sub-steps are the spans under it (pd.ready_wait,
 -- pd.staged, pd.slot, pd.slot_wait, pd.credit_wait, cuda.stream_sync, pd.build, pd.rdma,
 -- pd.notify ...). Its queue wait (listener submit -> worker start, paired in FIFO order by
@@ -67,13 +67,13 @@ CREATE PERFETTO VIEW atom_pd_send_ledger(
 ) AS
 -- a percentile: the row at its rank in the (upid, name) part of one sort by (upid, name, dur)
 WITH pos AS MATERIALIZED (
-  SELECT row_number() OVER (ORDER BY upid, name, dur) AS pos, dur FROM atom_span WHERE role = 'pd_send' OR root = 'pd.xfer'
+  SELECT row_number() OVER (ORDER BY upid, name, dur) AS pos, dur FROM atom_span WHERE role = 'kv_sender' OR root = 'pd.xfer'
 ),
 g AS MATERIALIZED (
   SELECT upid, process, node, stage, name, min(depth) AS depth, count(*) AS calls, count(DISTINCT utid) AS threads,
     sum(dur) AS total, avg(dur) AS mean, max(dur) AS max_dur, avg(self_dur) AS self_mean,
     sum(offcpu_ms) * 1e6 / nullif(sum(iif(offcpu_ms IS NOT NULL, dur, NULL)), 0) AS offcpu_share
-  FROM atom_span WHERE role = 'pd_send' OR root = 'pd.xfer' GROUP BY upid, name
+  FROM atom_span WHERE role = 'kv_sender' OR root = 'pd.xfer' GROUP BY upid, name
 ),
 o AS (SELECT upid, name, sum(calls) OVER (ORDER BY upid, name ROWS UNBOUNDED PRECEDING) - calls AS p0 FROM g)
 SELECT g.upid, g.process, g.node, g.stage, g.name, g.depth, g.calls, g.threads,
@@ -154,7 +154,7 @@ SELECT upid, process, stage, sends, sends_per_s, xfer_mean_ms, xfer_p90_ms, queu
        WHEN by_spans > 0 THEN 'present (spans: listener submit -> send worker)'
        WHEN by_tp > 0 THEN 'present (ROCm/ATOM#4348 tracepoints: pd.submit -> pd.exec, atom_pd_send_exact)'
        ELSE atom_pd_send_unmeasured()
-         || iif(role = 'runner', ' (sends in the runner: no listener span)', ' (no send paired with its listener submit)')
+         || iif(role = 'model_worker', ' (sends in the runner: no listener span)', ' (no send paired with its listener submit)')
          || iif(EXISTS (SELECT 1 FROM atom_pp_stage p WHERE p.stage IS g.stage AND p.pd_queue_ms IS NOT NULL),
                 '; this stage''s ROCm/ATOM#4369 means: the card''s P->D send', '') END AS queue_status
 FROM g ORDER BY stage;

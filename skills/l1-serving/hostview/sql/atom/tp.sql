@@ -295,7 +295,7 @@ rr AS (
   JOIN thread_track tt ON s.track_id = tt.id
   JOIN thread t USING (utid)
   JOIN atom_process p ON p.upid = t.upid
-  WHERE s.name = 'runner.recv' AND p.role = 'runner' AND s.dur > 0
+  WHERE s.name = 'runner.recv' AND p.role = 'model_worker' AND s.dur > 0
 ),
 rr_any AS (SELECT DISTINCT node, stage FROM rr),
 uw AS (

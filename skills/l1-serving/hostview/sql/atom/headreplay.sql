@@ -56,14 +56,14 @@ INCLUDE PERFETTO MODULE intervals.intersect;
 
 -- -- who and when -----------------------------------------------------------------------
 
--- The head: the pp_head process whose MainThread ran the most head.step in the window.
+-- The head: the pp_head_engine process whose MainThread ran the most head.step in the window.
 CREATE PERFETTO TABLE atom_hr_head(upid LONG, utid LONG, process STRING, node STRING, steps LONG) AS
 SELECT t.upid, t.utid, p.process, p.node, count(*) AS steps
 FROM slice s
 JOIN thread_track tt ON s.track_id = tt.id
 JOIN thread t USING (utid)
 JOIN atom_process p USING (upid), atom_window w
-WHERE p.role = 'pp_head' AND t.name = 'MainThread' AND s.name = 'head.step'
+WHERE p.role = 'pp_head_engine' AND t.name = 'MainThread' AND s.name = 'head.step'
   AND s.ts < w.ts_end AND s.ts + s.dur > w.ts
 GROUP BY t.utid
 ORDER BY steps DESC
@@ -76,7 +76,7 @@ FROM slice s
 JOIN thread_track tt ON s.track_id = tt.id
 JOIN thread t USING (utid)
 JOIN atom_process p USING (upid), atom_window w
-WHERE p.role = 'runner' AND p.stage = 0 AND p.node = (SELECT node FROM atom_hr_head)
+WHERE p.role = 'model_worker' AND p.stage = 0 AND p.node = (SELECT node FROM atom_hr_head)
   AND s.name = 'runner.forward' AND s.depth = 0 AND s.ts < w.ts_end AND s.ts + s.dur > w.ts
 GROUP BY t.utid
 ORDER BY p.rank, forwards DESC
@@ -754,7 +754,7 @@ CREATE PERFETTO TABLE atom_head_replay_status(item STRING, status STRING, detail
 SELECT 'head' AS item,
   iif((SELECT count(*) FROM atom_hr_head) > 0, 'measured', 'not measured') AS status,
   coalesce((SELECT process || ': ' || steps || ' head.step in the window' FROM atom_hr_head),
-           'no pp_head MainThread spans (head.step) in the profiling window') AS detail
+           'no pp_head_engine MainThread spans (head.step) in the profiling window') AS detail
 UNION ALL
 SELECT 'stage-0 runner', iif((SELECT count(*) FROM atom_hr_runner) > 0, 'measured', 'not measured'),
   coalesce((SELECT process || ': ' || forwards || ' runner.forward' FROM atom_hr_runner),

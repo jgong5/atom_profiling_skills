@@ -24,7 +24,7 @@ def test_collector_arms_the_drain_writer_and_stops_on_its_stop_file(tmp_path):
     (nd / "spans").mkdir(parents=True)
     with open(f"/proc/{pid}/stat", "rb") as f:
         life = int(f.read().rsplit(b")", 1)[1].split()[19])
-    meta = json.dumps({"role": "runner", "rank": 3, "title": "ATOM::TP3"}).encode()
+    meta = json.dumps({"role": "model_worker", "rank": 3, "title": "ATOM::TP3"}).encode()
     ring = bytearray(drain.BASE)
     drain.HDR.pack_into(ring, 0, drain.HDR_MAGIC, 1, pid, drain.REC.size, 1024, 0, 0,
                         time.clock_gettime_ns(time.CLOCK_BOOTTIME), len(meta))
@@ -49,7 +49,7 @@ def test_collector_arms_the_drain_writer_and_stops_on_its_stop_file(tmp_path):
         if p is not None and p.poll() is None:
             p.kill()
     rec = json.loads((nd / "procs.jsonl").read_text())
-    assert (rec["pid"], rec["role"], rec["rank"], rec["title"], rec["start_ticks"]) == (pid, "runner", 3, "ATOM::TP3",
+    assert (rec["pid"], rec["role"], rec["rank"], rec["title"], rec["start_ticks"]) == (pid, "model_worker", 3, "ATOM::TP3",
                                                                                         life)
     cj = json.loads((nd / "collector.json").read_text())
     assert (cj["status"], cj["stop_reason"], cj["sched"]["nice"]) == ("stopped", "stop-file", 19)

@@ -135,7 +135,7 @@ SELECT upid, process, node, role, stage, rank, utid, thread FROM (
   FROM atom_agg_track t
   JOIN _atom_agg_sum((SELECT ts FROM atom_full_window), (SELECT ts_end FROM atom_full_window)) s USING (track_id)
   JOIN atom_process p USING (upid)
-  WHERE t.metric = 'self' AND t.parent = '' AND p.role IN ('pp_head', 'pp_stage', 'runner', 'engine_core')
+  WHERE t.metric = 'self' AND t.parent = '' AND p.role IN ('pp_head_engine', 'pp_stage_engine', 'model_worker', 'engine')
   GROUP BY t.utid
 ) WHERE rn = 1;
 

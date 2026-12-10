@@ -9,7 +9,7 @@ and run inside the server container, so it sees the engine's pid namespace:
 
     docker exec -d <ctr> python3 -I atom_sysprof_collector.py --out <node dir> \\
         --austin <austin bin> --tap <austin_tap.py> [--spans-dir <node dir>/spans] \\
-        [--rates pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50] \\
+        [--rates model_worker=50,...] \\
         [--cpu-period 1] [--stop-file <path>] [--duration <s>] [--max-austin 32]
 
 What it does
@@ -22,12 +22,11 @@ What it does
     name's start_ticks and before the file's last clock anchor, and /proc/<pid>/fd
     shows it holding the file (an unreadable fd dir proves nothing: skipped).
     role / title / ppid / stage /
-    rank come from the drain header's JSON, else from /proc/<pid>/cmdline
-    (ATOM::EngineCore_PP0 = pp_head, _PP<n> = pp_stage, pd-send-pp<n>, TP<n> =
-    runner, EngineCore = engine_core).
-  * Per armed process: austin through the tap at its role's rate (Hz, 0 = none),
-    at most --max-austin at once, a freed slot going to the waiting process of the
-    highest role (ROLE_ORDER); /proc/<pid>/task/*/schedstat (stat where missing) and
+    rank come from the drain header's JSON, else from /proc/<pid>/cmdline through
+    the catalog's title patterns (atom_sysprof_catalog.ROLES).
+  * Per armed process: austin through the tap at its role's rate (Hz, 0 = none; the
+    catalog's rates, --rates over them), at most --max-austin at once, a freed slot
+    going to the waiting process of the lowest role order (the catalog's); /proc/<pid>/task/*/schedstat (stat where missing) and
     /proc/<pid>/stat every --cpu-period. A process that exits is closed out; a new one is picked up when
     its file appears; a pid seen again with another start time, or by a collector
     restarted on the same node dir, gets <pid>-r<n> file names.
@@ -69,7 +68,6 @@ import argparse
 import fnmatch
 import json
 import os
-import re
 import resource
 import select
 import signal
@@ -82,6 +80,7 @@ _runtime = os.path.dirname(os.path.abspath(__file__))
 if _runtime not in sys.path:
     sys.path.insert(0, _runtime)
 
+import atom_sysprof_catalog as catalog  # noqa: E402
 import daemon  # noqa: E402
 import drain  # noqa: E402
 
@@ -92,17 +91,8 @@ try:
 except (ImportError, OSError):  # a stripped image: taps then outlive a SIGKILLed collector
     _LIBC = None
 
-DEFAULT_RATES = "pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50"
 UNKNOWN_ROLE_HZ = 5.0  # a role --rates does not name ("default=<hz>" overrides)
-ROLE_ORDER = ("pp_head", "pp_stage", "runner", "pd_send", "engine_core", "api")
 AUSTIN_ARGS = ("-P", "-f", "-g")  # pipe (the tap stamps reads), wall + idle + mem, GC
-TITLE_ROLES = (  # (pattern on the title, role, what its number is)
-    (re.compile(r"EngineCore_PP0(?!\d)"), "pp_head", "stage"),
-    (re.compile(r"EngineCore_PP(\d+)"), "pp_stage", "stage"),
-    (re.compile(r"pd-send-pp(\d+)"), "pd_send", "stage"),
-    (re.compile(r"(?:^|::)(?:DP\d+)?TP(\d+)(?!\d)"), "runner", "rank"),
-    (re.compile(r"(?:^|::)EngineCore(?:_DP\d+)?(?!\w)"), "engine_core", None),
-)
 THREAD_COLS = "epoch,tid,comm,ticks,cpu_ns,runq_ns,slices"  # the last three: schedstat
 HOT_IDLE = 5  # unchanged reads before a thread drops to the cold rotation
 COLD_EVERY = 30  # a cold thread is read every this many periods
@@ -124,7 +114,7 @@ PR_SET_PDEATHSIG = 1
 # --------------------------------------------------------------------- helpers
 def parse_rates(text: str) -> dict[str, float]:
     rates: dict[str, float] = {}
-    for spec in (DEFAULT_RATES, text or ""):
+    for spec in (catalog.default_rates(), text or ""):
         for item in filter(None, (s.strip() for s in spec.split(","))):
             role, sep, hz = item.partition("=")
             if not sep:
@@ -141,18 +131,7 @@ def interval_us(hz: float) -> int:
 
 
 def role_rank(role: str) -> int:
-    return ROLE_ORDER.index(role) if role in ROLE_ORDER else len(ROLE_ORDER)
-
-
-def infer_role(title: str) -> dict:
-    for pat, role, what in TITLE_ROLES:
-        m = pat.search(title)
-        if m:
-            out: dict = {"role": role}
-            if what:
-                out[what] = int(m.group(1)) if m.groups() else 0
-            return out
-    return {}
+    return catalog.ROLES.get(role, {}).get("order", 1000)
 
 
 def stat_fields(raw: bytes, n: int) -> tuple[bytes, list[bytes]]:
@@ -575,12 +554,12 @@ class Collector:
         self.awaiting.pop(name, None)
         self.skipped.pop(name, None)
         title = meta.get("title") or read_cmdline(pid)
-        guess = infer_role(title)
+        guess = catalog.match_title(title)
         role = meta.get("role") or guess.get("role") or "unknown"
         ppid = meta.get("ppid") or int(fl[1])
         stage = _first(meta.get("stage"), meta.get("pp_rank"), guess.get("stage"))
         rank = _first(meta.get("rank"), meta.get("tp_rank"), guess.get("rank"))
-        if stage is None and role == "runner":
+        if stage is None and role == "model_worker":
             parent = next((q for q in self.active.values() if q.pid == ppid), None)
             stage = parent.stage if parent is not None else None
         key = self._new_key(pid)
@@ -859,7 +838,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spans-dir", help="drain files (default <out>/spans)")
     ap.add_argument("--austin", help="austin binary")
     ap.add_argument("--tap", help="austin_tap.py")
-    ap.add_argument("--rates", default=DEFAULT_RATES, help="role=Hz,... (over the defaults; 0 = none)")
+    ap.add_argument("--rates", default="", help="role=Hz,... (over the catalog's; 0 = none)")
     ap.add_argument("--cpu-period", type=float, default=1.0, help="s between /proc reads")
     ap.add_argument("--stop-file", help="stop when this path exists")
     ap.add_argument("--duration", type=float, default=0.0, help="stop after this many s (0 = never)")

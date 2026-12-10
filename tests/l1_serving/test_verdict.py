@@ -686,7 +686,7 @@ def test_spans_rows_without_producer_metrics():
     for own, passed in ((0.85, None), (0.5, True)):
         v = _bare(verdict)
         v.why["producer"] = why
-        split = [{"process": "P-a · EngineCore_PP0 (head)", "role": "pp_head", "stage": 0, "own": own, "steps": 100,
+        split = [{"process": "P-a · EngineCore_PP0 (head)", "role": "pp_head_engine", "stage": 0, "own": own, "steps": 100,
                   "step_max_ms": 30.0}]
         verdict._spans({"split": split, "gc": [], "win": [{"s": 120.0}], "cnt": [{"n": 10, "thread_n": 10}],
                         "aligned": [], "hold": {}, "storeload": {}, "head": {}}, v)
@@ -848,3 +848,42 @@ def test_side_work_without_upstream_wait_is_an_upper_bound(pr):
     p6 = _by(v, "P6")
     assert p6.value > 0.02 and p6.passed is None  # busy - F alone: an upper bound, never a failure
     assert p6.note.endswith("not judged: R (upstream wait) not measured on this stage: busy - F, an upper bound")
+
+
+def test_d4_takes_the_engine_and_its_workers_from_the_decode_spans():
+    from hostview import verdict
+
+    v = _bare(verdict)
+    v.decode = [{"node": "D0-a", "gap_ms": None, "fwd_why": "not measured", "device_not_compute": False}]
+    v.criteria.append(verdict.Criterion("D4", "decode", "D0-a", None, "", None, "", "n/a"))
+    split = [{"node": "D0-a", "role": "engine", "steps": 1000, "step_mean_ms": 20.0, "utid": 1, "host": 0.1,
+              "step_untracked": 0.0, "gc": 0.0},
+             {"node": "D0-a", "role": "model_worker", "steps": 1000, "compute_wait": 0.6, "idle": 0.2, "host": 0.1,
+              "step_untracked": 0.0}]
+    verdict._decode_spans({"decode": {"split": split, "parts": []}, "win": [{"s": 20.0}]}, v)
+    assert (v.decode[0].get("host_split", {}).get("workers"), _by(v, "D4").value) == (1, 0.2)
+
+
+
+def test_the_spans_rows_take_their_roles(sp, tp_bin, tmp_path):
+    from hostview import verdict
+    from hostview.query import _tp
+    from hostview.trace.writer import TraceWriter
+
+    out, s = str(tmp_path / "t.pftrace"), 1_000_000_000
+    with TraceWriter(out) as w:
+        w.clock_identity(0)
+        w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), 10 * s, 60 * s, "profiling window")
+        up = w.process(30, "P · TP0 (stage 0)", ["node=P", "role=model_worker", "stage=0", "rank=0"], 40)
+        w.slice(w.thread(up, 30, 30, "MainThread"), 20 * s, s // 10, "gc.gen2")
+        ec = w.thread(w.process(50, "D · EngineCore", ["node=D", "role=engine"], 10), 50, 50, "MainThread")
+        for k in range(10):
+            w.slice(ec, (20 + k) * s, s // 2, "ec.step")
+    tp = _tp(out)
+    try:
+        d = verdict._spans_query(tp)
+    finally:
+        tp.close()
+    assert [(r["process"], r["stage"], r["collections"]) for r in d["gc"]] == [("P · TP0 (stage 0)", 0, 1)]
+    assert [(r["process"], r["steps"]) for r in d["decode"]["split"]] == [("D · EngineCore", 10)]
+    assert {r["name"] for r in d["decode"]["parts"]} == {"ec.step"}

@@ -154,8 +154,8 @@ SEND_PROCESS_ON = ("1", "true", "yes", "on")
 
 def _send_spans(tp) -> tuple[str | None, str]:
     """The send mode the spans show: pd-send processes (a send subprocess) or pd.xfer on a runner."""
-    r = _rows(tp, "SELECT (SELECT count(*) FROM process p JOIN args a ON a.arg_set_id = p.arg_set_id "
-                  "WHERE a.key GLOB 'chrome.process_label*' AND a.display_value = 'role=pd_send') AS sp, "
+    r = _rows(tp, "INCLUDE PERFETTO MODULE atom.procs; "
+                  "SELECT (SELECT count(*) FROM atom_process WHERE role = 'kv_sender') AS sp, "
                   "(SELECT count(*) FROM slice WHERE name = 'pd.xfer') AS xfer")[0]
     if r["sp"]:
         return "send process", "pd-send processes in the spans"

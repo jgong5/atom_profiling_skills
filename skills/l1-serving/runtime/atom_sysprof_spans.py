@@ -12,7 +12,7 @@ roles in two child processes) and decodes what they recorded.
 What it does:
   * install() (sitecustomize, ATOM_SYSPROF_SPANS=1) adds a meta-path finder and a
     PY_START trigger on each role's loop (catalog.ROLES). The first trigger a process
-    runs arms that role, once: pp_head, pp_stage, runner, pd_send, engine_core.
+    runs arms that role, once (the catalog's roles; an unhooked one has no trigger).
   * CPython 3.12 sys.monitoring, LOCAL events only: PY_START / PY_RETURN on the code
     objects of the armed role's targets (PY_YIELD / PY_RESUME too for one flagged
     "gen"). Nothing else in the interpreter is instrumented.
@@ -53,7 +53,7 @@ Env:
                                   none (plain callbacks only); unset: the catalog's default ones
   ATOM_SYSPROF_SPANS_ONLY=1       only the EXTRA targets (tests)
   ATOM_SYSPROF_SPANS_TRIGGER=[role=]mod:Qual.name,...   replace a role's triggers
-                                  (no role=: pp_head; tests and benches)
+                                  (no role=: pp_head_engine; tests and benches)
   ATOM_SYSPROF_TP=0               do not arm the tracepoint module (its sites stay off)
 """
 
@@ -178,7 +178,7 @@ def _plan_roles() -> dict[str, dict]:
     replaced: set[str] = set()
     for item in filter(None, (s.strip() for s in os.environ.get("ATOM_SYSPROF_SPANS_TRIGGER", "").split(","))):
         role, _, target = item.rpartition("=")
-        role = role or "pp_head"
+        role = role or "pp_head_engine"
         mod, _, qual = target.partition(":")
         if not mod or not qual:
             _note_error(f"ATOM_SYSPROF_SPANS_TRIGGER item {item!r} is not [role=]mod:Qual: skipped")
@@ -1683,12 +1683,12 @@ Inner = factory()
 '''
 
 _TOY_ROLE_SPANS = (
-    "pp_head/toyroles:Head.step=head.step",
-    "pp_stage/toyroles:Stage.recv=stage.recv@cpu", "pp_stage/toyroles:Stage.rpc=stage.rpc",
-    "pp_stage/toyroles:make_sender.<locals>.send=stage.send",
-    "pp_stage/toyroles:Stage.report.<locals>.<lambda>=stage.report.lambda",
-    "pp_stage/toyroles:factory.<locals>.Inner.work=stage.inner",
-    "pp_stage/toyroles:Stage.unwrapped=refused.wrapper",
+    "pp_head_engine/toyroles:Head.step=head.step",
+    "pp_stage_engine/toyroles:Stage.recv=stage.recv@cpu", "pp_stage_engine/toyroles:Stage.rpc=stage.rpc",
+    "pp_stage_engine/toyroles:make_sender.<locals>.send=stage.send",
+    "pp_stage_engine/toyroles:Stage.report.<locals>.<lambda>=stage.report.lambda",
+    "pp_stage_engine/toyroles:factory.<locals>.Inner.work=stage.inner",
+    "pp_stage_engine/toyroles:Stage.unwrapped=refused.wrapper",
 )
 
 
@@ -1722,7 +1722,7 @@ def _selftest_child(which: str) -> int:
         sys.meta_path.insert(0 if order == "first" else 1, _DelegatingFinder({"toyroles"}))
     import toyroles  # resolved by the finder as it loads
 
-    if which == "stage-only":  # ATOM_SYSPROF_ROLES leaves pp_stage out: nothing arms
+    if which == "stage-only":  # ATOM_SYSPROF_ROLES leaves pp_stage_engine out: nothing arms
         toyroles.Stage().loop(400)
     elif which == "stage":
         toyroles.Stage().loop(400)
@@ -1746,13 +1746,13 @@ def _selftest_roles(tmp: str) -> bool:
     env = {k: v for k, v in os.environ.items() if not k.startswith("ATOM_SYSPROF")}
     env.update(ATOM_SYSPROF_SELFTEST_DIR=tmp, ATOM_SYSPROF_SPANS_ONLY="1", ATOM_SYSPROF_SPANS_DIR=out_dir,
                ATOM_SYSPROF_SPANS_RECORDS=str(1 << 16),
-               ATOM_SYSPROF_SPANS_TRIGGER="pp_head=toyroles:Head.loop,pp_stage=toyroles:Stage.loop",
+               ATOM_SYSPROF_SPANS_TRIGGER="pp_head_engine=toyroles:Head.loop,pp_stage_engine=toyroles:Stage.loop",
                ATOM_SYSPROF_SPANS_EXTRA=",".join(_TOY_ROLE_SPANS))
     me = os.path.abspath(__file__)
     pids = {}
     for which, extra in (("head", {"ATOM_SYSPROF_SELFTEST_FINDER": "first"}),
                          ("stage", {"ATOM_SYSPROF_SELFTEST_FINDER": "second"}),
-                         ("restricted", {"ATOM_SYSPROF_ROLES": "pp_head"})):
+                         ("restricted", {"ATOM_SYSPROF_ROLES": "pp_head_engine"})):
         p = subprocess.run([sys.executable, "-I", me, "--selftest-child",
                             "stage-only" if which == "restricted" else which],
                            env={**env, **extra}, capture_output=True, text=True, timeout=120, check=False)
@@ -1765,9 +1765,9 @@ def _selftest_roles(tmp: str) -> bool:
     for name in files:
         d = decode(os.path.join(out_dir, name))
         by_pid[d["meta"]["pid"]] = d
-    ok = len(files) == 2 and pids["restricted"] not in by_pid  # restricted: pp_stage not armed
-    want = {"head": ("pp_head", {"head.step": 300}),
-            "stage": ("pp_stage", {"stage.recv": 400, "stage.rpc": 400, "stage.send": 400,
+    ok = len(files) == 2 and pids["restricted"] not in by_pid  # restricted: pp_stage_engine not armed
+    want = {"head": ("pp_head_engine", {"head.step": 300}),
+            "stage": ("pp_stage_engine", {"stage.recv": 400, "stage.rpc": 400, "stage.send": 400,
                                    "stage.report.lambda": 400, "stage.inner": 400})}
     for which, (role, counts) in want.items():
         d = by_pid.get(pids[which])
@@ -1847,7 +1847,7 @@ def _selftest() -> int:
     ok = (by["head.step"][0] == passes and by["dispatch.rpc"][2] == passes // 97 + 1
           and by["gen.items"][0] == passes * 4 and out["stats"]["open"] == 0 and out["gc"]
           and by.get("bg.work", [0])[0] == 1 and out["stats"]["orphan_exits"] >= 1
-          and out["meta"]["role"] == "pp_head"
+          and out["meta"]["role"] == "pp_head_engine"
           and miss == {"nope": ("not found in its module", False), "gone.opt": ("not found in its module", True),
                        "absent.module": ("module not imported", False)})
     args_ok = _selftest_args(out, passes)

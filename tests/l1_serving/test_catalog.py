@@ -29,7 +29,8 @@ def test_catalog_resolves_on_the_atom_tree(sp):
     assert not bad, "\n".join(f"{r.role}: {r.module}:{r.qualname} = {r.label}: {r.status}: {r.why}" for r in bad)
     ours = [r for r in rep.results if r.module.split(".")[0] == "atom"]
     assert ours and all(r.status == "ok" or r.optional for r in ours)
-    assert {r.role for r in rep.results if r.label == "trigger" and r.status == "ok"} == set(sp.catalog.ROLES)
+    hooked = {role for role, row in sp.catalog.ROLES.items() if row["triggers"]}
+    assert {r.role for r in rep.results if r.label == "trigger" and r.status == "ok"} == hooked
     # the stdlib targets resolve against this interpreter; only third-party ones stay unchecked
     assert {r.module.split(".")[0] for r in rep.results if r.status == "unchecked"} <= {"aiter", "torch"}
 
