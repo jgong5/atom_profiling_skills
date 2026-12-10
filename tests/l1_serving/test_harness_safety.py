@@ -380,7 +380,8 @@ def test_the_profile_commands_but_analyze_import_the_stdlib_only(env, tmp_path):
             "from hostview import pointsum, runsrc\n"
             f"rc = cli.main(['plan', {str(spec)!r}, '--no-probe'])\n"
             "assert not [m for m, v in sys.modules.items() if v and m.startswith(('perfetto', 'hostview.trace'))]\n"
-            "extra = sorted({m.split('.')[0] for m in set(sys.modules) - before} - set(sys.stdlib_module_names) - {'hostview', 'aiperf_log'})\n"
+            f"ours = {{'hostview', 'aiperf_log', *{sorted(p.stem for p in (SRC / 'runtime').glob('*.py'))!r}}}\n"
+            "extra = sorted({m.split('.')[0] for m in set(sys.modules) - before} - set(sys.stdlib_module_names) - ours)\n"
             "assert not extra, f'not stdlib: {extra}'\n"
             "sys.exit(rc)\n")
     e = dict(os.environ, PYTHONPATH=str(SRC))
