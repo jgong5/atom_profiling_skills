@@ -42,13 +42,14 @@ import statistics
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
-from hostview.query import _rows, _tp
+from hostview.query import _rows, _tp, thresholds
 from hostview.stagefit import token_budget
 
 LEDGER_VERSION = 1
 LAG_SCAN = (-8, 40)  # in-flight passes scanned for the FIFO alignment (below 0: the log's 1 s stamps)
 DECODE_FIT_FROM = 0.75  # the decode slope (atom_decode_slope) over intervals at >= this share of the node's mean batch
-FIT_MIN_R2 = 0.8  # a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
+# a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
+FIT_MIN_R2 = thresholds()["fit_r2"]
 FED_MIN_S = 60.0  # seconds of fed intervals the reachable F needs
 FULL_PASS = 0.998  # a log pass of at least this share of the budget is a full pass
 SMALL_PASS = 4096  # new tokens: a small pass (the pass-size summary)
@@ -57,7 +58,7 @@ REPLY_LAG = 1  # the head forms pass j after stage 0 took pass j - REPLY_LAG
 DISPATCH_S = 0.002  # head -> stage 0 dispatch (E)
 RETURN_S = 0.005  # last stage -> head completion (E)
 KNEE_BAND = 0.05  # C within this share of the knee range reads "at the knee"
-STORE_SHORT = 0.95  # the verdict's V3: usable / planned below this is a shrunk Store
+STORE_SHORT = thresholds()["store_usable_share"]  # the verdict's V3: usable / planned below this is a shrunk Store
 
 _PASS = re.compile(r"\[\w+ (\d\d):(\d\d):(\d\d)\] Scheduled prefill batch: (\d+) reqs, (\d+) new tokens "
                    r"\(done: \[([^\]]*)\], new: \[([^\]]*)\]\)")

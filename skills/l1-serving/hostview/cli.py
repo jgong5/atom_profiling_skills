@@ -39,7 +39,7 @@ from atom_sysprof_catalog import ROLES
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
 from hostview.overlay import overlay_problems
-from hostview.query import _rows, _tp, sql_packages
+from hostview.query import _rows, _tp, sql_packages, thresholds
 
 GATE_EXIT = 3
 
@@ -386,7 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                         "rate at F = 1, else the stage fit; without them the ceiling and the spare read against it are "
                         "not measured)")
     p.add_argument("--held-ok", type=float, default=None,
-                   help="D7's decode prefix held threshold (default 0.73, calibrated on one workload, not derived)")
+                   help=f"D7's decode prefix held threshold (default {thresholds()['held_ok']:g}, calibrated on one "
+                        "workload, not derived)")
     p.add_argument("--spans", help="a spans trace of the same point (export-run --cut): judges host pacing (P5) and GC (P9)")
     p.add_argument("--register", help="a register Markdown file: each failing criterion names the rows (levers) it maps to")
     p.add_argument("--stage-ref", help="atom.stagefit reference JSON: per-token ratio of the producer stages (P7)")

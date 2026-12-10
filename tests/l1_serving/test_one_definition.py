@@ -11,6 +11,9 @@ the TTFT split."""
 import gzip
 import json
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,14 +58,14 @@ def test_one_definition_a_step_lands_at_the_same_ts():
     assert [p for p in w.pts["held"] if p[1] == 3.0] == [(10 * S, 3.0)]
 
 
-def _window_trace(path: Path, t_end: float, tracks: dict[str, list]) -> str:
+def _window_trace(path: Path, t_end: float, tracks: dict[str, list], process: str = "N-a · probe") -> str:
     """A trace with a 'profiling window' [0, t_end] s and one process's counter tracks of (ts ns, value) points."""
     from hostview.trace.writer import TraceWriter
 
     w = TraceWriter(str(path))
     w.clock_identity(0)
     w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), 0, int(t_end * S), "profiling window", {})
-    up = w.process(2, "N-a · probe", ["node=N-a"], 1)
+    up = w.process(2, process, ["node=N-a"], 1)
     for name, pts in tracks.items():
         tr = w.counter_track(up, name, "")
         for ts, v in pts:
@@ -221,6 +224,80 @@ def test_one_definition_every_target_and_cut_off_is_one_row(tmp_path, tp_bin):
     assert len(names) == len(set(names)) and {r["name"]: r["value"] for r in rows} == query.thresholds()
     assert th == query.thresholds()["pd_send.queue_over_write"]
     assert not [r.id for r in criteria.CRITERIA if r.target and r.target not in names]
+    # atom_th returns NULL for a name without a row: every name the SQL reads has one
+    read = {n for f in query.SQL_PKG.parent.rglob("*.sql") for n in re.findall(r"atom_th\('([^']+)'\)", f.read_text())}
+    assert read and not read - set(names), read - set(names)
+
+
+def _moved_sql(tmp_path: Path, moved: dict) -> Path:
+    """A copy of the SQL packages with each moved row at its new value; returns the atom package."""
+    from hostview import query
+
+    shutil.copytree(query.SQL_PKG.parent, tmp_path / "sql")
+    p = tmp_path / "sql" / "atom" / "thresholds.sql"
+    t = p.read_text()
+    for name, x in moved.items():
+        t, n = re.subn(rf"\('{re.escape(name)}', [^,]+,", f"('{name}', {x!r},", t)
+        assert n == 1, name
+    p.write_text(t)
+    return p.parent
+
+
+# the Python readers of the table, run in a process whose table is the moved copy (argv[1]): each module reads it
+# once, at import or at its call
+READERS = """
+import contextlib, io, json, sys
+from pathlib import Path
+from types import SimpleNamespace as N
+sys.path[:0] = json.loads(sys.argv[2])
+from hostview import query
+query.SQL_PKG = Path(sys.argv[1])
+from hostview import capacity, cli, compare, criteria
+from hostview.export import importer
+k = N(prod=True, fb=0.5, tok=100.0, stage=lambda x: x)
+out = io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
+    cli.main(["verdict", "-h"])
+print(json.dumps({"p1": criteria._p1(k, None), "p7": criteria._p7(k, N(value=1.06)), "fit_r2": capacity.FIT_MIN_R2,
+                  "store": capacity.STORE_SHORT, "slow": compare.SLOW, "v1": compare.V1_SHARE,
+                  "kfd": importer.KFD_EVICTED, "help": " ".join(out.getvalue().split())}))
+"""
+
+
+def test_one_definition_every_reader_takes_its_row(tmp_path):
+    """With the table's rows moved, P1's and P7's gains, the capacity ledger's fit and Store cut-offs, compare's slow
+    node and V1 cut-offs, the importer's kfd count and the --held-ok help read the moved values."""
+    moved = {"stage_f": 0.93, "per_token_vs_reference": 1.07, "fit_r2": 0.7, "store_usable_share": 0.9,
+             "decode_slow_index": 1.05, "kfd_evicted_share": 0.02, "held_ok": 0.6}
+    pkg = _moved_sql(tmp_path, moved)
+    r = json.loads(subprocess.run([sys.executable, "-c", READERS, str(pkg), json.dumps(sys.path)], check=True,
+                                  capture_output=True, text=True).stdout)
+    assert r["p1"] == [pytest.approx(0.43), "binding stage F to 0.93"]
+    assert r["p7"] == [None, ""]  # 1.06 x the reference is under the moved 1.07
+    assert (r["fit_r2"], r["store"], r["v1"], r["kfd"]) == (0.7, 0.9, 0.02, 0.02)
+    assert r["slow"] == {"producer": 1.07, "decode": 1.05}
+    assert "(default 0.6, calibrated on one workload" in r["help"]
+
+
+@pytest.mark.parametrize("cut", [0.05, 0.5])
+def test_one_definition_metrics_read_the_client_errors_row(tmp_path, tp_bin, monkeypatch, cut):
+    """A client failing 1 of the 10 requests it starts a second (0.1 a request, no 5xx): compare's client errors row
+    shows past a 0.05 cut-off, named by it, and not past 0.5."""
+    from hostview import query
+
+    ticks = range(10)
+    trace = _window_trace(tmp_path / "rh.pftrace", 10.0, {"requests started/s": [(k * S, 10.0) for k in ticks],
+                                                          "client request errors/s": [(k * S, 1.0) for k in ticks]},
+                          "N-a · router / client health")
+    monkeypatch.setattr(query, "SQL_PKG", _moved_sql(tmp_path, {"errors_per_request": cut}))
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.metrics")
+        rows = query._rows(tp, "SELECT metric, value FROM atom_metrics WHERE metric GLOB 'client errors per request*'")
+    finally:
+        tp.close()
+    assert rows == ([{"metric": "client errors per request (past S7: > 0.05 or a 5xx)", "value": pytest.approx(0.1)}]
+                    if cut < 0.1 else [])
 
 
 def _rewrite_scrape(run: Path, fn) -> None:
@@ -307,6 +384,37 @@ def test_one_definition_card_and_verdict_flag_the_same_gpu_active_share(tmp_path
     assert v.producer["device_not_compute"] == ([0] if flagged else [])
     assert [r["item"] for r in card] == [
         "PP stage device time is not compute (GPU idle inside the forward)" if flagged else "PP stage paced by its device (GPU)"]
+
+
+def _send_trace(path: Path, queue_x: float) -> str:
+    """A stage-0 pd-send process over a 60 s window: 40 sends of 10 ms, each queued queue_x x its write by its
+    listener span (the xfer's queue_ms) and by its tracepoints (pd.submit -> pd.exec; pd.exec -> pd.done, ok)."""
+    from hostview.trace.writer import TraceWriter
+
+    t0, write = 1_800_000_000 * S, 10_000_000
+    w = TraceWriter(str(path))
+    w.clock_identity(t0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), t0, 60 * S, "profiling window", {})
+    p = w.process(100, "P-h1 · pd-send pp0", ["node=P-h1", "role=kv_sender", "stage=0", "pid=100"], 10)
+    worker, listener = w.thread(p, 100, 101, "pd-send-worker_0"), w.thread(p, 100, 102, "mooncake-listener")
+    for j in range(40):
+        t = t0 + (j + 1) * S
+        w.slice(worker, t, write, "pd.xfer", {"queue_ms": queue_x * write / 1e6})
+        for tr, ts, name, kind, b in ((listener, t - int(queue_x * write), "pd.submit", 8, 8),
+                                      (worker, t, "pd.exec", 9, 8), (worker, t + write, "pd.done", 10, 1)):
+            w.instant(tr, ts, name, {"tp": kind, "a": 5000 + j, "b": b, "instance": 77}, category="tp")
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("queue_x", [1.5, 0.8])
+def test_one_definition_card_flags_a_send_queued_over_its_write(tmp_path, tp_bin, queue_x):
+    """Sends queued 1.5x (then 0.8x) their write: the card's listener-span finding (41, the means) and its tracepoint
+    finding (53, the p50s over >= 20 paired sends) flag them at the table's 1x, or neither does (both cut at 2x
+    before)."""
+    card = _card(_send_trace(tmp_path / "send.pftrace", queue_x))
+    flagged = {o for o, _ in card} & {41, 53}
+    assert flagged == ({41, 53} if queue_x > 1 else set()), flagged
 
 
 # -- one view per fact -----------------------------------------------------------------------------
