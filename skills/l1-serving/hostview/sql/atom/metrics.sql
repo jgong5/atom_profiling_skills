@@ -197,7 +197,7 @@ UNION ALL SELECT 'run', 'concurrency', 'run', '', EXTRACT_ARG(arg_set_id, 'debug
 UNION ALL SELECT 'run', 'requests', 'run', '', requests, 'requests', 'count', 0, 'atom_request_summary' FROM cl
 UNION ALL SELECT 'run', 'errors (client records)', 'run', '', errors, 'requests', 'count', -1, 'atom_request_summary'
   FROM atom_request_summary WHERE requests + errors > 0
--- the point's engine-log events in the window (a skill run's sysprof-point.json events_<name>)
+-- the point's engine-log events in the window (a recording's phase summary, events_<name>)
 UNION ALL SELECT 'run', 'event ' || substr(a.key, length('debug.events_') + 1), 'run', '', a.int_value, 'count', 'count', -1,
   'profiling window args'
 FROM slice s JOIN args a USING (arg_set_id)

@@ -60,7 +60,7 @@ def test_storeload_reads_through_the_run_source(tmp_path):
     from hostview import storeload
 
     run = sf.build(tmp_path / "runs")
-    w = storeload.point_window(run, sf.POINT)  # a skill run: sysprof-point.json's window, not a kit point.json
+    w = storeload.point_window(run, sf.POINT)  # a recording: its phase summary's window
     assert w[0] == pytest.approx(sf.W0 + 0.2, abs=1e-3) and w[1] == pytest.approx(sf.W1 + 0.4, abs=1e-3)
     s = storeload.analyze(run, *w, point=sf.POINT)
     assert s == {"status": "not measured",

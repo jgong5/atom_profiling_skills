@@ -136,7 +136,7 @@ def test_pointsum_prints_the_summary_the_source_reads(skill_run, capsys):
     args = _src(skill_run).point_args(sf.POINT)
     assert args["events_kv_receive_failed"] == 1 and args["transfer_sub_failures"] == 3
     assert args["window_ns"] == "-".join(map(str, d["window_ns"])) and "tok_s_source" in args
-    assert "p90_tpot_ms" not in args and args["source"] == "sysprof-point.json"
+    assert "p90_tpot_ms" not in args and args["source"] == "pointsum"
 
 
 def test_log_clock_zone_offset_and_local_midnight(skill_run):

@@ -255,7 +255,7 @@ class SkillRun:
         """The 'profiling window' slice args: the phase summary's measured fields (absent ones left out, their
         status beside them) and the events flattened (events_<name>)."""
         pj = self.point(point)
-        args: dict = {"topo": pj.get("topo") or "", "source": "sysprof-point.json"}
+        args: dict = {"topo": pj.get("topo") or "", "source": "pointsum"}
         if w := pj.get("window_ns"):
             args["window_ns"] = f"{w[0]}-{w[1]}"
         for k in ("conc", "conc_source", "records_status", "window_source", "tok_s", "tok_s_source",
