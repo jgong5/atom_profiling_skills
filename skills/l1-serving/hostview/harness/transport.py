@@ -190,18 +190,24 @@ class Where:
         """<run_dir>/<subtree>... behind the prefix, unpacked into ``dest`` (regular files only)."""
         p = subprocess.Popen(self.argv("pack", *subtrees), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         late = _Deadline(p, timeout)
+        errs = []  # stderr is read alongside stdout: either pipe filling up while the other is read cannot stall it
+        reader = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
+        reader.start()
         try:
             with tarfile.open(fileobj=p.stdout, mode="r|*") as tf:
                 tf.extractall(dest, filter="data")
+            p.stdout.read()  # the end padding after the archive: the agent blocks writing it until it is read
         except tarfile.TarError as e:
             p.kill()
             p.wait()
+            reader.join()
             late.cancel()
             if late.fired:
                 raise AgentError(f"{self.label}: pack {subtrees}: no answer in {timeout:g} s") from None
-            raise AgentError(f"{self.label}: pack: {e}: {p.stderr.read().decode(errors='replace')[-500:]}") from None
-        err = p.stderr.read().decode(errors="replace")
+            raise AgentError(f"{self.label}: pack: {e}: {errs[0].decode(errors='replace')[-500:]}") from None
         p.wait()
+        reader.join()
+        err = errs[0].decode(errors="replace")
         late.cancel()
         if late.fired:
             raise AgentError(f"{self.label}: pack {subtrees}: no answer in {timeout:g} s")
