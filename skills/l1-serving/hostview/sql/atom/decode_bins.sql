@@ -53,29 +53,41 @@ SELECT i.*,
 FROM i ORDER BY node, ts;
 
 -- The run's decode slope, ms per row: least squares of TP rank 0's forward (beta) and of the wall per step
--- (wall_beta) on N over every decode's intervals with N >= 64 and N >= start_share x the node's mean N
--- (step-weighted); intervals = the points of each fit. The verdict reads the forward's from 0; the capacity
--- ledger's upper-batch fit reads it from its start share, the range its decode bound extrapolates from, and the
--- wall's on a build without the device timer (no forward).
-CREATE PERFETTO FUNCTION atom_decode_slope(start_share DOUBLE)
-RETURNS TABLE(beta_ms_per_row DOUBLE, intervals LONG, wall_beta_ms_per_row DOUBLE, wall_intervals LONG) AS
+-- (wall_beta) on N over every decode's intervals with N >= min_n and N >= start_share x the node's mean N
+-- (step-weighted); intervals = the points of each fit, r_batch_step = their correlation of N and ms. The capacity
+-- ledger's upper-batch fit reads it from its start share at any N, the range its decode bound extrapolates from,
+-- and the wall's on a build without the device timer (no forward).
+CREATE PERFETTO FUNCTION atom_decode_slope_from(start_share DOUBLE, min_n DOUBLE)
+RETURNS TABLE(
+  beta_ms_per_row DOUBLE, intervals LONG, r_batch_step DOUBLE, wall_beta_ms_per_row DOUBLE, wall_intervals LONG,
+  wall_r_batch_step DOUBLE
+) AS
 WITH m AS (SELECT node, sum(n * steps) / sum(steps) AS n0 FROM atom_decode_iv_n WHERE n IS NOT NULL GROUP BY node),
 q AS (
   SELECT 'fwd' AS y, i.n, i.fwd_ms AS ms FROM atom_decode_iv_n i JOIN m USING (node)
-  WHERE i.n >= 64 AND i.n >= $start_share * m.n0 AND i.fwd_ms IS NOT NULL
+  WHERE i.n >= $min_n AND i.n >= $start_share * m.n0 AND i.fwd_ms IS NOT NULL
   UNION ALL
   SELECT 'wall', i.n, i.wall_ms FROM atom_decode_iv_n i JOIN m USING (node)
-  WHERE i.n >= 64 AND i.n >= $start_share * m.n0
+  WHERE i.n >= $min_n AND i.n >= $start_share * m.n0
 ),
 p AS (SELECT y, n, ms, avg(n) OVER (PARTITION BY y) AS mx, avg(ms) OVER (PARTITION BY y) AS my FROM q),
 f AS (
   SELECT y, iif(count(*) > 2 AND sum((n - mx) * (n - mx)) > 0, sum((n - mx) * (ms - my)) / sum((n - mx) * (n - mx)), NULL)
-    AS beta, count(*) AS k
+    AS beta, count(*) AS k,
+    iif(count(*) > 2, sum((n - mx) * (ms - my)) / nullif(sqrt(sum((n - mx) * (n - mx)) * sum((ms - my) * (ms - my))), 0), NULL)
+    AS r
   FROM p GROUP BY y
 )
 SELECT (SELECT beta FROM f WHERE y = 'fwd') AS beta_ms_per_row, coalesce((SELECT k FROM f WHERE y = 'fwd'), 0) AS intervals,
-  (SELECT beta FROM f WHERE y = 'wall') AS wall_beta_ms_per_row,
-  coalesce((SELECT k FROM f WHERE y = 'wall'), 0) AS wall_intervals;
+  (SELECT r FROM f WHERE y = 'fwd') AS r_batch_step, (SELECT beta FROM f WHERE y = 'wall') AS wall_beta_ms_per_row,
+  coalesce((SELECT k FROM f WHERE y = 'wall'), 0) AS wall_intervals, (SELECT r FROM f WHERE y = 'wall') AS wall_r_batch_step;
+
+-- The run's forward-vs-N slope (verdict.py's beta): atom_decode_slope_from over every decode's intervals with N >= 64.
+CREATE PERFETTO TABLE atom_decode_slope(
+  beta_ms_per_row DOUBLE, intervals LONG, r_batch_step DOUBLE, wall_beta_ms_per_row DOUBLE, wall_intervals LONG,
+  wall_r_batch_step DOUBLE
+) AS
+SELECT * FROM atom_decode_slope_from(0, 64);
 
 -- Per decode node and N bin (node 'all': every decode pooled). time_share = the bin's share of the node's window
 -- time; n = rows / batches.

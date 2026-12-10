@@ -47,7 +47,7 @@ from hostview.stagefit import token_budget
 
 LEDGER_VERSION = 1
 LAG_SCAN = (-8, 40)  # in-flight passes scanned for the FIFO alignment (below 0: the log's 1 s stamps)
-DECODE_FIT_FROM = 0.75  # the decode slope (atom_decode_slope) over intervals at >= this share of the node's mean batch
+DECODE_FIT_FROM = 0.75  # the decode slope (atom_decode_slope_from) over intervals at >= this share of the node's mean batch
 # a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
 FIT_MIN_R2 = thresholds()["fit_r2"]
 FED_MIN_S = 60.0  # seconds of fed intervals the reachable F needs
@@ -376,12 +376,12 @@ def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, floor: se
 # -- part 3: closed loop --------------------------------------------------------------------
 def _decode_model(tp) -> dict | None:
     """Decode step time vs batch: the run's decode slope over the intervals at >= DECODE_FIT_FROM of each node's mean
-    batch (atom_decode_slope: the range the bound extrapolates from), the forward's, else the wall's (no device
+    batch (atom_decode_slope_from: the range the bound extrapolates from), the forward's, else the wall's (no device
     timer); N0 = mean batch, t0 = mean wall ms/step (step-weighted, mean over nodes)."""
     rows = [r for r in _rows(tp, "SELECT node, dt, steps_per_s, rows_per_s, batches_per_s FROM atom_v_decode_iv")
             if r["steps_per_s"] and r["rows_per_s"] and r["batches_per_s"]]
     tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
-    sl = _rows(tp, f"SELECT * FROM atom_decode_slope({DECODE_FIT_FROM})")[0]
+    sl = _rows(tp, f"SELECT * FROM atom_decode_slope_from({DECODE_FIT_FROM}, 0)")[0]
     fwd = sl["beta_ms_per_row"] is not None
     slope = sl["beta_ms_per_row"] if fwd else sl["wall_beta_ms_per_row"]
     if not rows or slope is None:
@@ -395,7 +395,8 @@ def _decode_model(tp) -> dict | None:
         t0.append(sum(r["dt"] for r in rr) / sum(w) * 1e3)
     return {"slope_ms_per_row": slope, "N0": statistics.fmean(n0), "t0_ms": statistics.fmean(t0),
             "slope_source": "TP rank 0's forward" if fwd else "the wall per step (no forward: the device timer is off)",
-            "nodes": len(nodes), "intervals": sl["intervals" if fwd else "wall_intervals"]}
+            "nodes": len(nodes), "intervals": sl["intervals" if fwd else "wall_intervals"],
+            "r_batch_step": sl["r_batch_step" if fwd else "wall_r_batch_step"]}
 
 
 def _decode_at(dm: dict | None, r: float) -> tuple[float, float]:
@@ -718,6 +719,8 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     if xb is not None:
         out["B1"] = {"tok_s": a["a_tok_s"] * (1 - xb), "F_reach": 1 - xb, "fed": fed}
         lv["B1"] = out["B1"]["tok_s"]
+    elif a["r"] is None:
+        out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured: no upstream-wait part, X unknown"}
     elif fed and b in fed["stages"]:
         out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured on the full-feed intervals: X unknown"}
     else:
@@ -857,7 +860,7 @@ def render_md(led: dict) -> str:
         if lp.get("decode"):
             d = lp["decode"]
             L += ["", f"Decode slows along {d['slope_source']}: {d['slope_ms_per_row']:.4f} ms a row ({d['intervals']} "
-                      "intervals, atom_decode_slope)."]
+                      "intervals, atom_decode_slope_from)."]
         L += ["", "Knee N* (a ceiling's req/s x the cycle without the producer queue; decode unchanged - slowing): " + "; ".join(
             f"{k} {x['decode unchanged']:.0f}" + (f"-{x['decode slows']:.0f}" if x.get("decode slows") else "")
             for k, x in lp["knee"].items())]
