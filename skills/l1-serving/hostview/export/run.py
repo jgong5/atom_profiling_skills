@@ -530,7 +530,7 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
                     kit_named = tpid in w.claimed_uuid
                     if tpid in w.foreign:  # an imported process holds this number as a host pid
                         tpid = node_pid(CONTAINER_NS + ctx.idx, rec.pid)
-                        notes.append(f"{tag}: a kit host pid has the same number; moved to {tpid}")
+                        notes.append(f"{tag}: an imported process's host pid has the same number; moved to {tpid}")
                         w.claim(tpid, name, lbs, rank)
                     u = w.process(tpid, name, lbs, rank)
                     # the threads' summed run-queue wait on the process, unless an imported sched CSV already gives it

@@ -44,7 +44,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from hostview.query import SQL_PKG, _rows, _tp
-from launchfacts import flags
+from launchfacts import flags, option
 
 ENGINE = "engine"  # atom_metrics_engine's section
 TOK_GPU = "tok/s/GPU (AIPerf records, InferenceX method)"
@@ -162,25 +162,31 @@ def _send_spans(tp) -> tuple[str | None, str]:
     return ("runner", "pd.xfer spans on a runner, no pd-send process") if r["xfer"] else (None, "")
 
 
-def _producer_env(run: Run) -> dict | None:
-    """The prefill server's launch env (its atom.launch snapshot); None without one."""
+def _producer_launch(run: Run) -> tuple[str, list[str], dict] | None:
+    """The prefill server's name, launch argv and env (its atom.launch snapshot); None without one."""
     for d in (run.norm.get("launch_facts") or {}).values():
         snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
         if snap is not None:
-            return snap[1]
+            return d["name"], *snap
     return None
 
 
 def _send_mode(run: Run) -> tuple[str | None, str]:
     """How the producer sends P->D, (mode, source): 'send process' (ATOM_PD_SEND_PROCESS on) or 'runner' (its send
     workers, ATOM's default): the prefill server's launch env, else the spans; None unknown."""
-    for d in (run.norm.get("launch_facts") or {}).values():
-        snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
-        if snap is not None:
-            x = snap[1].get("ATOM_PD_SEND_PROCESS")
-            return ("send process" if str(x).lower() in SEND_PROCESS_ON else "runner",
-                    f"{d['name']} launch env ATOM_PD_SEND_PROCESS={'unset (the default 0)' if x is None else x}")
-    return run.norm.get("send_spans") or (None, "")
+    if (pl := _producer_launch(run)) is None:
+        return run.norm.get("send_spans") or (None, "")
+    x = pl[2].get("ATOM_PD_SEND_PROCESS")
+    return ("send process" if str(x).lower() in SEND_PROCESS_ON else "runner",
+            f"{pl[0]} launch env ATOM_PD_SEND_PROCESS={'unset (the default 0)' if x is None else x}")
+
+
+def _pp_partition(run: Run) -> tuple[str | None, str] | None:
+    """The producer's PP layer split as launched: (VLLM_PP_LAYER_PARTITION, its PP size); an unset partition is
+    ATOM's even split over that many stages. None without a launch snapshot."""
+    if (pl := _producer_launch(run)) is None:
+        return None
+    return pl[2].get("VLLM_PP_LAYER_PARTITION"), option(pl[1], ("--pipeline-parallel-size",)) or "1"
 
 
 _SEND_PHASE = re.compile(r"pd-send .*(queue|lookup|write|notify|in service)|pd0?_(queue|write|util)|pdsend_\w+\.(queue|write|util)")
@@ -948,13 +954,13 @@ def _bands(a: Run, b: Run, cfg: list[str] | None, notes: list[str]) -> list[Band
     out = []
     pa, pb = a.norm.get("producer") or {}, b.norm.get("producer") or {}
     if pa.get("t1") and pb.get("t1"):
-        ea, eb = _producer_env(a), _producer_env(b)
-        # the stage fit's binding stages pace the pipeline only under one PP partition (the producer's launch env)
-        unread = ea is None or eb is None
-        split = unread or ea.get("PP_PARTITION") != eb.get("PP_PARTITION")
+        qa, qb = _pp_partition(a), _pp_partition(b)
+        # the stage fit's binding stages pace the pipeline only under one PP partition
+        unread = qa is None or qb is None
+        split = unread or qa != qb
         k = "busiest" if split else "t1"
         what = ("stage fit, busiest stage, median of 30 s intervals: the PP partition "
-                + ("was not read (no launch env of the producer)" if unread else "changed") if split
+                + ("was not read (no launch snapshot of the producer)" if unread else "changed") if split
                 else f"stage fit, binding stages {pa['t1_stages']}, median of 30 s intervals")
         if pa[k] and pb[k]:
             out.append(Band("producer", "P", what, pa[k], pb[k], pa["host"], pb["host"], pa[k]["ratio"] > SLOW,

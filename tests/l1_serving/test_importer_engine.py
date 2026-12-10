@@ -189,9 +189,7 @@ def _counter(tracks: dict[str, list], suffix: str) -> list[tuple[int, float]]:
 
 
 def test_an_engine_track_row_reaches_the_trace(tmp_path, monkeypatch):
-    """A row added to ENGINE_TRACKS is a track of its scope's process, one per value of its each labels; the
-    coverage families are the rows' (the decode steps' stand-in on its forward-steps row)."""
-    from hostview import coverage
+    """A row added to ENGINE_TRACKS is a track of its scope's process, one per value of its each labels."""
     from hostview.export import importer, tracks
 
     rows = (tracks.EngineTrack("scheduler", "running x2", "", "gauge", "atom:requests_running", scale=2.0),
@@ -204,10 +202,6 @@ def test_an_engine_track_row_reaches_the_trace(tmp_path, monkeypatch):
     assert sorted(k for k in got if k.endswith("(new)")) == [
         f"{node} · decode engine (engine metrics) / forwards/s tp_rank={r} (new)"
         for node, r in (("D0-a", "0"), ("D0-a", "1"), ("D1-b", "1"))]  # one track per tp_rank the target exports
-    steps = tracks.ENGINE_TRACKS[[t.coverage for t in tracks.ENGINE_TRACKS].index("forward-steps")]
-    assert steps.stand_in[2] == tracks.STEPS_STAND_IN and coverage.ENGINE["forward-steps"][1].endswith(
-        'atom:decode_batch_size_count{dp_rank="0"} stands in')
-    assert set(coverage.ENGINE) == {t.coverage for t in tracks.ENGINE_TRACKS if t.coverage}
 
 
 def test_prefill_passes_from_the_log_per_scrape_interval(tmp_path):

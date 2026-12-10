@@ -50,8 +50,8 @@ class EngineTrack:
 
 T = EngineTrack
 _PARTS = (("gpu_forward", "device: compute share"), ("gpu_recv_wait", "device: upstream wait share"),
-          ("prepare", "host: prepare share"), ("launch", "host: launch share"), ("send", "host: send share"),
-          ("post", "host: post share"), ("recv_wait", "host: recv wait share"), ("kv_status", "host: kv_status share"),
+          *((x, f"host: {x} share") for x in "prepare launch send post".split()),  # launch: kernel launches
+          ("recv_wait", "host: recv wait share"), ("kv_status", "host: kv_status share"),
           ("connector", "host: connector share"), ("out_wait", "reporter: out_wait share"),
           ("ack_wait", "reporter: ack_wait share"),
           *((f"loop_{x}", f"loop: {x} share") for x in ("util", "held", "meta", "idle", "connector", "rpc", "kv", "report")))

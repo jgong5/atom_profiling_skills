@@ -1183,8 +1183,9 @@ def _validity(v: Verdict) -> None:
 
 def _store(tp, v: Verdict) -> None:
     """The Store's capacity (an atom.store_capacity instant), its stranded objects (the importer's atom.store_lookups
-    instant: the peak minute's rank objects past an uneven hit), and whether the deployment has one: True with a
-    capacity, lookups or Store masters, False when the coverage says no Store, else None (unknown)."""
+    instant: the peak minute's rank objects past an uneven hit) against the objects it writes in a minute, and
+    whether the deployment has one: True with a capacity, lookups or Store masters, False when the coverage says no
+    Store, else None (unknown)."""
     caps = _instants(tp, "atom.store_capacity")
     cap = {**caps[0], "read_from": "trace (atom.store_capacity)"} if caps else {}
     lk = _instants(tp, "atom.store_lookups")
@@ -1193,6 +1194,7 @@ def _store(tp, v: Verdict) -> None:
     no_store = any(st == NO_STORE for (f, _), st in v.coverage.items() if f in ("offload profile", "store lookups"))
     v.store = {"capacity": cap, "stranded_objects": sl.get("stranded_objects"), "lookups": sl.get("lookups"),
                "uneven": sl.get("uneven"), "lookups_source": "trace (atom.store_lookups)" if lk else "",
+               "puts_per_min": None,  # V4's denominator: no recorded input gives the Store's puts yet
                "deployed": True if cap or sl or masters else (False if no_store else None)}
 
 
@@ -1225,11 +1227,16 @@ def _store_validity(v: Verdict) -> list[Criterion]:
         out.append(Criterion("V3", "system", "Store", None, t3, None, src, "n/a",
                              "not measured: Store plan (no atom.store_capacity in the trace; whether the deployment "
                              "runs a Store is not recorded)"))
-    so = st.get("stranded_objects")
+    so, pm = st.get("stranded_objects"), st.get("puts_per_min")
     t4 = f"stranded objects (peak minute) <= {STRANDED_OK:g} x the objects the Store writes in a minute"
     s4 = st.get("lookups_source") or "[OFFLOAD-LOOKUP-STATS] (producer log)"
     if st.get("deployed") is False:
         out.append(Criterion("V4", "system", "Store", None, t4, None, s4, "n/a", NO_STORE))
+    elif so is not None and pm:
+        out.append(Criterion("V4", "system", "Store", round(so / pm, 3), t4, so / pm <= STRANDED_OK,
+                             f"{s4}, the Store's puts", "M",
+                             f"{so:,} objects present on some ranks past an uneven hit (unusable); {pm:,.0f} objects written "
+                             f"per minute; {st.get('uneven') or 0:,} uneven of {st.get('lookups') or 0:,} lookups"))
     elif so is not None:
         out.append(Criterion("V4", "system", "Store", None, t4, None, s4, "n/a",
                              f"{so:,} stranded objects (peak minute); not judged: the Store's puts not measured: "

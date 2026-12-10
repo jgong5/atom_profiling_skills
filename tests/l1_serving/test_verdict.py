@@ -573,6 +573,20 @@ def test_no_store_is_not_applicable():
     assert (v4.id, v4.note, v4.passed) == ("V4", "not applicable: no Store in the deployment", None)
 
 
+def test_v4_judges_stranded_objects_against_the_stores_puts():
+    from hostview import verdict
+
+    x = verdict.Verdict(run="", point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
+    x.store = {"capacity": {}, "stranded_objects": 70, "lookups": 900, "uneven": 12, "deployed": True,
+               "lookups_source": "trace (atom.store_lookups)", "puts_per_min": 1000.0}
+    v4 = verdict._store_validity(x)[1]
+    assert (v4.id, v4.value, v4.passed, v4.confidence) == ("V4", 0.07, True, "M")
+    assert v4.note == ("70 objects present on some ranks past an uneven hit (unusable); 1,000 objects written per "
+                       "minute; 12 uneven of 900 lookups")
+    x.store["puts_per_min"] = 70 / (verdict.STRANDED_OK * 2)
+    assert verdict._store_validity(x)[1].passed is False
+
+
 def test_store_load_text_names_what_the_load_lines_lack():
     """S10's server.log evidence: ATOM main's load lines log no slot_wait (an overlay field) and no dispatch stamp, a
     dense connector's no get / unpack / windows; each absent part is named, never printed as 0."""

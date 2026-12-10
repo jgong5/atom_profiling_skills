@@ -65,7 +65,7 @@ PD_BACKENDS, PD_DEFAULT = ("moriio", "mooncake"), "moriio"  # ATOM kv_transfer/d
 DRAIN = re.compile(r"spans-.+-\d+(?:-\d+)?\.bin")
 ENV_PREFIXES = ("ATOM_", "AITER_", "AIPERF_", "OFFLOAD_")
 ENV_NAMES = {"TZ", "PYTHONPATH", "OMP_NUM_THREADS", "GPU_MAX_HW_QUEUES", "MORI_SHMEM_HEAP_SIZE",
-             "ENABLE_TORCH_PROFILER", "ENABLE_RTL_PROFILER", "USE_ATOMESH_ENTRYPOINTS"}
+             "ENABLE_TORCH_PROFILER", "ENABLE_RTL_PROFILER", "USE_ATOMESH_ENTRYPOINTS", "VLLM_PP_LAYER_PARTITION"}
 SECRET = re.compile("TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)  # shared/conventions.md redaction rule
 INTERACTIVITY = ".github/scripts/atomesh/interactivity.py"
 ARG_UTILS = "atom/model_engine/arg_utils.py"
@@ -145,7 +145,8 @@ def redact(env: dict) -> dict:
 
 
 def env_filter(env: dict) -> dict:
-    """The recorded subset of a process environment: ATOM, AITER and AIPerf settings, GPU selection, TZ, redacted."""
+    """The recorded subset of a process environment: ATOM, AITER and AIPerf settings, the PP layer partition, GPU
+    selection, TZ, redacted."""
     keep = {k: v for k, v in env.items()
             if k.startswith(ENV_PREFIXES) or k in ENV_NAMES or k.endswith("_VISIBLE_DEVICES")}
     return redact(dict(sorted(keep.items())))
