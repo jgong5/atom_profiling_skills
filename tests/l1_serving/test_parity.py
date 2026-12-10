@@ -4,15 +4,18 @@ card section and verdict criterion gives rows, or a `not measured` / `not judged
 The fixture runs as the default host view records it (no server launched with the span hook), plus the router's
 route counters and the PP head's thread CPU, and is exported with a detail cut, as analyze exports a point. A part
 whose input the fixture does not hold (spans, stack samples, tracepoint notes, a ROCm/ATOM#4369 family) names the
-coverage family whose `not measured` row the card carries.
+coverage family whose `not measured` row the card carries. A second leg feeds those inputs (the fed leg): there
+every part that names a family gives rows.
 """
 
 import gzip
+import itertools
 import json
 import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -70,14 +73,18 @@ def _cli(*args, cwd: Path) -> str:
     return r.stdout
 
 
-@pytest.fixture(scope="module")
-def host(tmp_path_factory):
-    """(run dir, trace, work dir, card rows, verdict criteria): the fixture without the hook env, with route counters
-    and the PP head's thread CPU, exported by `export-run --cut`."""
+def _need_tp() -> None:
     path = os.environ.get("ATOM_SYSPROF_TP_BIN") or ""
     if not path or not os.access(path, os.X_OK):
         pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
     pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+
+
+@pytest.fixture(scope="module")
+def host(tmp_path_factory):
+    """(run dir, trace, work dir, card rows, verdict criteria): the fixture without the hook env, with route counters
+    and the PP head's thread CPU, exported by `export-run --cut`."""
+    _need_tp()
     tmp = tmp_path_factory.mktemp("parity")
     run = hf.build(tmp / "runs")
     for name in ("prefill", "decode0"):
@@ -148,6 +155,13 @@ def test_parity_serve(host):
         p.wait(timeout=30)
 
 
+def _module_rows(cli, tp, module: str) -> tuple[list[str], int]:
+    """The module's tables and their rows summed."""
+    tables = re.findall(r"CREATE PERFETTO (?:TABLE|VIEW) (atom_\w+)", (cli.SQL_PKG / f"{module}.sql").read_text())
+    tp.query(f"INCLUDE PERFETTO MODULE atom.{module}")
+    return tables, sum(cli._rows(tp, f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in tables)
+
+
 def test_parity_sql_modules(host, monkeypatch):
     from hostview import cli
 
@@ -156,10 +170,7 @@ def test_parity_sql_modules(host, monkeypatch):
     tp = cli._tp(str(trace))
     try:
         for module, family in SQL_MODULES.items():
-            sql = (cli.SQL_PKG / f"{module}.sql").read_text()
-            tables = re.findall(r"CREATE PERFETTO (?:TABLE|VIEW) (atom_\w+)", sql)
-            tp.query(f"INCLUDE PERFETTO MODULE atom.{module}")
-            n = sum(cli._rows(tp, f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in tables)
+            tables, n = _module_rows(cli, tp, module)
             assert tables and (n if family is None else _not_measured(card, family)), (module, n, family)
         tp.query("INCLUDE PERFETTO MODULE atom_overlay.patterns")  # the shipped overlay: its slot, no rows
         assert cli._rows(tp, "SELECT count(*) AS n FROM atom_overlay_pattern")[0]["n"] == 0
@@ -192,3 +203,192 @@ def test_parity_verdict_criteria(host):
     for c in rows:  # D2's reason is its source: kernel-level, outside the host view
         why = c["note"] or (c["source"] if c["id"] == "D2" else "")
         assert c["status"] in ("pass", "FAIL") or (c["status"] in STATUSES and why), (c["id"], c["scope"])
+
+
+# The fed leg: the fixture plus the inputs the default leg lacks, written the way their writers write them.
+MS = hf.S // 1000
+STEP = 200 * MS  # a loop step every 200 ms over the profiling window
+# role -> one step's spans: (thread slot, label, from ms, to ms, records thread CPU, args of step k); slot 1 is the
+# MainThread, a pd-send child's listener 2 and its worker 3
+LOOPS = {
+    "pp_head": [(1, "head.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
+                (1, "batch.build", 2, 8, True, lambda k: {"tokens": 4000 + 100 * (k % 5), "reqs": 2}),
+                (1, "dispatch.rpc", 11, 60, True, lambda k: {"wait": 1}),
+                (1, "dispatch.rpc_enqueue", 12, 14, False, None), (1, "poll", 61, 70, False, None),
+                (1, "poll.recv_kv_status", 62, 66, False, None), (1, "collect", 71, 90, False, None),
+                (1, "collect.recv", 72, 80, False, None)],
+    "pp_stage": [(1, "stage.recv", 0, 30, True, None), (1, "stage.rpc", 31, 80, False, None),
+                 (1, "stage.rpc.enqueue", 32, 34, False, None), (1, "stage.kv_status", 81, 90, False, None)],
+    "runner": [(1, "rpc.recv", 0, 20, True, None), (1, "rpc.dequeue", 10, 19, False, None),
+               (1, "runner.forward", 21, 95, True, None), (1, "runner.prepare", 22, 30, True, None),
+               (1, "runner.run_model", 31, 90, False, None), (1, "runner.recv", 32, 50, False, None),
+               (1, "runner.send", 70, 80, False, None)],
+    "engine_core": [(1, "ec.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
+                    (1, "dispatch.rpc", 11, 60, True, lambda k: {"wait": 1}), (1, "collect", 61, 90, False, None)],
+    "pd_send": [(2, "pd.listen.submit", 0, 1, False, lambda k: {"nonce": k, "transfer": k}),
+                (3, "pd.xfer", 5, 40, True, lambda k: {"nonce": k, "transfer": k, "dst_blocks": 8 + k % 4}),
+                (3, "pd.ready_wait", 6, 10, False, None), (3, "pd.staged", 11, 35, False, None),
+                (3, "pd.slot", 12, 30, False, None),
+                (3, "pd.build", 13, 20, False, lambda k: {"items": 10 + k % 7, "plan_pages": 64, "desc": 20 + k % 7}),
+                (3, "pd.rdma", 21, 29, True, None), (3, "pd.notify", 36, 39, False, None)],
+}
+M2E = int(hf.TA * hf.S) - 10**12  # epoch minus the writers' monotonic and boot clocks
+
+
+def _notes(tp, role: str, j: int) -> list[tuple]:
+    """Profiling request j's tracepoint notes on a process of `role`: (ms after its start, slot, kind, a, b)."""
+    seq, xfer = j + 1, tp.key("10.0.0.1", 9000, j + 1)
+    return {
+        "pp_head": [(0, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (10, 1, tp.REQ_ADMIT, seq, 1000),
+                    (20, 1, tp.PP_BATCH, seq, 1), (200, 1, tp.D_FIRST, seq, 7), (210, 1, tp.PD_HANDOFF, seq, xfer)],
+        "pp_stage": [(25, 1, tp.PP_STAGE_RECV, seq, 1), (100, 1, tp.PP_STAGE_DONE, seq, 0)],
+        "pd_send": [(300, 2, tp.PD_SUBMIT, xfer, 16), (310, 3, tp.PD_EXEC, xfer, 16), (350, 3, tp.PD_DONE, xfer, 1)],
+        "engine_core": [(250, 1, tp.REQ_ARRIVE, seq, tp.key(f"req-{j}")), (260, 1, tp.REQ_ADMIT, seq, 1000),
+                        (270, 1, tp.D_RECV, xfer, seq), (400, 1, tp.D_LANDED, seq, 512 << 32 | 1024),
+                        (450, 1, tp.D_FIRST, seq, 8)],
+    }.get(role, [])
+
+
+def _drain(path: Path, host: str, proc: tuple) -> None:
+    """The process's drain file as the hook's drainer writes it (through drain.py): its header, then a records chunk
+    a second. Each step of LOOPS[role], a GC pass on the MainThread after it, the profiling requests' notes."""
+    from hostview.export import tpnotes as tp  # hostview puts runtime/ on sys.path
+
+    import atom_sysprof_spans as sp
+    from drain import BASE, HDR, HDR_MAGIC, REC, THR, THR_OFF, write_block, write_header, write_records
+
+    _hp, _pp, _comm, cmd, ticks, _cg, pid, role, _key = proc
+    fids, arg_names, groups = {}, {}, []  # groups: (epoch ns, exits first, slot, [(kind, fid, ts field or None)])
+    t0 = int((hf.W0 + hf.OFF_A) * hf.S)
+    for k in range(int((hf.W1 + 1 - hf.W0) * hf.S) // STEP):
+        ts = t0 + k * STEP
+        for slot, label, a, b, cpu, args in LOOPS[role]:
+            fid = fids.setdefault(label, len(fids) + 1)
+            av = args(k) if args else {}
+            arg_names[label] = list(av)
+            groups += [(ts + a * MS, 1, slot, [(sp.ENTER, fid, None), *[(sp.CPU_ENTER, fid, 0)] * cpu,
+                                               *[(sp.ARG0 + i, fid, v) for i, v in enumerate(av.values())]]),
+                       (ts + b * MS, 0, slot, [*[(sp.CPU_EXIT, fid, (b - a) * MS // 2)] * cpu, (sp.EXIT, fid, None)])]
+        groups += [(ts + 96 * MS, 1, 1, [(sp.GC_START, 0, None)]), (ts + 97 * MS, 0, 1, [(sp.GC_STOP, 5, None)])]
+    for j in range(hf.N_PROF):
+        for ms, slot, kind, a, b in _notes(tp, role, j):
+            t = int((hf.W0 + 0.5 + 6 * j + hf.OFF_A) * hf.S) + ms * MS
+            groups.append((t, 1, slot, [(sp.NOTE, kind, None), (sp.NOTE_A, 0, a), (sp.NOTE_B, 0, b)]))
+    meta = {"meta_version": 2, "role": role, "pid": pid, "ppid": 1, "title": cmd.split()[0], "host": host,
+            "start_ticks": ticks, "tp": "armed", "missing": [], "missing_n": 0,
+            "targets": [{"fid": f, "label": lb, "args": [{"kind": sp.ARG0 + i, "name": n}
+                                                          for i, n in enumerate(arg_names[lb])]}
+                        for lb, f in fids.items()]}
+    head = bytearray(BASE)
+    blob = json.dumps(meta).encode()
+    head[HDR.size:HDR.size + len(blob)] = blob
+    threads = {1: (pid, "MainThread"), **({2: (pid + 100, "listener"), 3: (pid + 101, "worker")}
+                                          if role == "pd_send" else {})}
+    for slot, (tid, name) in threads.items():
+        THR.pack_into(head, THR_OFF + slot * THR.size, tid, slot, name.encode())
+
+    def anchor(t: int) -> bytearray:
+        HDR.pack_into(head, 0, HDR_MAGIC, 1, pid, REC.size, 1 << 22, t - M2E, t, t - M2E, len(blob))
+        return head
+
+    recs, note = [], 0
+    for t, _o, slot, rs in sorted(groups, key=lambda g: g[:2]):
+        for kind, fid, v in rs:
+            note = len(recs) if kind == sp.NOTE else note
+            fid = note & 0xFFFF if kind in (sp.NOTE_A, sp.NOTE_B) else fid
+            recs.append((t, REC.pack(t - M2E if v is None else v, len(recs) & 0xFFFFFFFF, fid, kind, slot)))
+    path.parent.mkdir(exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        good = write_header(fd, anchor(recs[0][0]), write_block(fd))
+        for sec, chunk in itertools.groupby(enumerate(recs), key=lambda r: r[1][0] // hf.S):
+            chunk = list(chunk)
+            lo = chunk[0][0]
+            body = b"".join(r for _i, (_t, r) in chunk)
+            good = write_records(fd, anchor((sec + 1) * hf.S), lo, lo + len(chunk), [(lo, body)], good)
+    finally:
+        os.close(fd)
+
+
+def _mojo(path: Path, pid: int) -> None:
+    """austin's MOJO (v3) of the MainThread every 20 ms over the window, every other sample off-CPU, with
+    austin_tap's index: its JSON header, then (end offset, CLOCK_BOOTTIME ns) a sample."""
+    from hostview.sampling import mojo as mj
+
+    def vi(n: int) -> bytes:  # Mojo.int's varint, n >= 0
+        out = [n & 0x3F | (0x80 if n >> 6 else 0)]
+        n >>= 6
+        while n:
+            out.append(n & 0x7F | (0x80 if n >> 7 else 0))
+            n >>= 7
+        return bytes(out)
+
+    defs = b"".join(bytes([mj.STRING]) + vi(i) + s + b"\0" for i, s in enumerate(
+        (b"engine.py", b"busy_loop", b"step", b"encode", b"threading.py", b"wait"), 2))
+    defs += b"".join(bytes([mj.FRAME]) + vi(k) + vi(f) + vi(fn) + vi(k) + vi(0) * 3  # key, file, function, line
+                     for k, (f, fn) in enumerate(((2, 3), (2, 4), (2, 5), (6, 7)), 1))
+    step_us, n = 20_000, int((hf.W1 + 1 - hf.W0) * 50)
+    data = bytearray(b"MOJ" + vi(3))
+    idx = [json.dumps({"argv": ["austin", "-i", "20ms", "-P", "-p", str(pid)], "epoch_minus_boot_ns": M2E}).encode()
+           + b"\n"]
+    for k in range(n):
+        idle = k % 2
+        data += bytes([mj.STACK]) + vi(pid) + vi(0) + b"MainThread\0" + (defs if k == 0 else b"")
+        data += b"".join(bytes([mj.FRAME_REF]) + vi(f) for f in ((1, 4) if idle else (1, 2, 3)))
+        data += bytes([mj.METRIC_TIME]) + vi(step_us) + bytes([mj.IDLE]) * idle
+        idx.append(struct.pack("<QQ", len(data), int((hf.W0 + hf.OFF_A) * hf.S) - M2E + (k + 1) * step_us * 1000))
+    data += bytes([mj.METADATA]) + b"duration\0" + str(n * step_us).encode() + b"\0"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(bytes(data))
+    Path(f"{path}.idx").write_bytes(b"".join(idx))
+
+
+@pytest.fixture(scope="module")
+def fed(tmp_path_factory):
+    """(trace, card rows): the fixture with ROCm/ATOM#4369's pp-stage series, austin configured, a drain file per
+    hooked process and a MOJO per loop process, exported as the default leg."""
+    _need_tp()
+    tmp = tmp_path_factory.mktemp("parity-fed")
+    orig = hf._scrape
+
+    def scrape(k, t):
+        out = orig(k, t)
+        for st in ("0", "1"):
+            for part, v in (("gpu_forward", 6.0), ("loop_rpc", 3.0), ("loop_idle", 1.0)):  # seconds per 10 s round
+                out["prefill"][f'atom:pp_stage_seconds_total{{pp_rank="{st}",part="{part}"}}'] = v * k
+            out["prefill"][f'atom:pp_stage_steps_total{{pp_rank="{st}"}}'] = 30 * k
+        return out
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hf, "_scrape", scrape)
+        run = hf.build(tmp / "runs")
+    manifest = json.loads((run / "run.json").read_text())
+    manifest["record"]["austin"] = "/usr/bin/austin"
+    (run / "run.json").write_text(json.dumps(manifest))
+    for node, procs in (("P", hf.PROCS_P), ("D0", hf.PROCS_D0)):
+        for proc in procs:
+            if proc[7] in LOOPS:
+                _drain(run / "sysprof" / node / "spans" / f"spans-{proc[6]}.bin", hf.HOST_A, proc)
+            if proc[7] in ("pp_head", "pp_stage", "runner", "engine_core"):
+                _mojo(run / "sysprof" / node / "samples" / f"{proc[6]}.mojo", proc[6])
+    trace = tmp / "run.pftrace"
+    _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp)
+    return trace, json.loads(_cli("card", trace, "--json", cwd=tmp))
+
+
+def test_parity_fed_sql_modules(fed, monkeypatch):
+    from hostview import cli
+
+    monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
+    tp = cli._tp(str(fed[0]))
+    try:
+        empty = [m for m, family in SQL_MODULES.items() if family and not _module_rows(cli, tp, m)[1]]
+    finally:
+        tp.close()
+    assert empty == []
+
+
+def test_parity_fed_card_sections(fed):
+    card = fed[1]
+    measured = {r["section"] for r in card if not r["value"].startswith("not ")}
+    assert [s for s, family in CARD_SECTIONS.items() if family and s not in measured] == []
