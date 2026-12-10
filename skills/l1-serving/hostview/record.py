@@ -847,7 +847,8 @@ def driver_alive(root: Path) -> dict | None:
 def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict[str, str], dict[str, dict]]:
     """Each server's (and the router's) discovered process by its URL port; errors per node; per node, the servers
     and routers found there that no row names (a process a row names through another node of the same pid namespace
-    is named)."""
+    is named). A process several nodes of one pid namespace see goes to one node only, since the shared /proc cannot
+    tell which runs it: the first node without a [[server]] row, else the first node."""
     out, errs, disc, named = {}, {}, {}, set()
     for n, w in nodes.items():
         try:
@@ -866,9 +867,17 @@ def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict
         if hit:
             out[name] = {**hit, "pid_ns": d.get("pid_ns")}
             named.add((d.get("hostname"), d.get("pid_ns_inode"), hit.get("pid")))
-    unnamed = {n: {k: [{**x, "pid_ns": d.get("pid_ns")} for x in d.get(k, [])
-                       if (d.get("hostname"), d.get("pid_ns_inode"), x.get("pid")) not in named]
-                   for k in ("servers", "routers")} for n, d in disc.items()}
+    unnamed: dict[str, dict] = {}
+    written = {x["node"] for x in spec["servers"]}
+    for n in sorted(disc, key=lambda n: n in written):  # nodes without a [[server]] row first, in spec order
+        d = disc[n]
+        unnamed[n] = {"servers": [], "routers": []}
+        for k, procs in unnamed[n].items():
+            for x in d.get(k, []):
+                key = (d.get("hostname"), d.get("pid_ns_inode"), x.get("pid"))
+                if key not in named:  # a process seen from several nodes of one pid namespace is listed once
+                    named.add(key)
+                    procs.append({**x, "pid_ns": d.get("pid_ns")})
     return out, errs, unnamed
 
 

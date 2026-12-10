@@ -238,6 +238,36 @@ def test_remote_discovery_leaves_out_a_process_another_node_names(H, env):
     assert [x["name"] for x in rj(dr.root / "run.json")["servers"]] == ["srv"]
 
 
+def _shared_ns(H, env, servers, procs):
+    """N0@A and N1@B, both behind an exec prefix, read one pid namespace (the simulated hosts)."""
+    seen = {"hostname": "h", "pid_ns_inode": 7, "servers": procs, "routers": []}
+    dr = driver(H, env, hosts=[{"name": "A", "exec": ["ssh", "A"]}, {"name": "B", "exec": ["ssh", "B"]}],
+                nodes=[{"name": "N0", "host": "A"}, {"name": "N1", "host": "B"}], servers=servers,
+                load={"url": "http://A:8001", "node": "N0"})
+    dr.hosts = {h: Place(h, [], answers=READS) for h in dr.hosts}
+    dr.nodes = {n: Place(n, [], answers={**READS, "discover": seen}) for n in ("N0", "N1")}
+    dr.growth_s = 0.0
+    dr.precheck()
+    return rj(dr.root / "run.json")
+
+
+def test_remote_discovery_fills_a_process_two_bare_nodes_share_once(H, env):
+    m = _shared_ns(H, env, [], [_server(20, 8001, "prefill"), _server(21, 8002, "decode")])
+    # /proc cannot tell which node runs it: the first node without a row takes it
+    assert [(x["name"], x["node"], x["url"]) for x in m["servers"]] == [("prefill", "N0", "http://A:8001"),
+                                                                         ("decode0", "N0", "http://A:8002")]
+    assert {n["name"]: n["tag"] for n in m["nodes"]} == {"N0": "P", "N1": "N1"}
+
+
+def test_remote_discovery_fills_a_shared_process_on_the_bare_node(H, env, capsys):
+    m = _shared_ns(H, env, [{"name": "srv", "role": "prefill", "node": "N0", "url": "http://A:8001"}],
+                   [_server(20, 8001, "prefill"), _server(21, 8002, "decode")])
+    # N0's rows do not name the decode server; N1, which has none, records it rather than N0 noting it
+    assert [(x["name"], x["node"], x["url"]) for x in m["servers"]] == [("srv", "N0", "http://A:8001"),
+                                                                         ("decode0", "N1", "http://B:8002")]
+    assert "not recorded" not in capsys.readouterr().out
+
+
 # -- the run directory SkillRun reads --------------------------------------------------------------------------------
 def test_an_absent_interactivity_names_its_cause_in_run_json(H, env):
     from hostview.runsrc import SkillRun
