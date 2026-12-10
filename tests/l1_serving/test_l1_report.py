@@ -1,5 +1,4 @@
 import gzip
-import importlib.util
 import json
 import statistics
 
@@ -7,7 +6,6 @@ import pytest
 
 import l1_report
 import l1_timeline
-from atomprof import atom_root
 
 T0 = 1_788_854_400.0
 ROUNDS = 19  # one scrape every 10 s over 180 s
@@ -17,14 +15,6 @@ B_ITL = (("0.005", 0), ("0.02", 100), ("+Inf", 100))  # per round: p90 18.5 ms
 TARGETS = {"prefill": {"url": "http://10.0.0.1:8010/metrics", "kind": "atom", "role": "prefill"},
            "decode": {"url": "http://10.0.0.2:8020/metrics", "kind": "atom", "role": "decode"},
            "router": {"url": "http://10.0.0.1:29000/metrics", "kind": "router", "role": "router"}}
-
-
-def export_report():
-    path = atom_root() / ".github" / "scripts" / "atomesh" / "observability" / "export_report.py"
-    spec = importlib.util.spec_from_file_location("export_report_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def hist(name, c, count, total, buckets=(), labels=""):
@@ -95,7 +85,7 @@ def test_scrape_report_passes_validate_data_and_l1_timeline_reads_it(tmp_path):
     run = make_run(tmp_path)
     assert l1_report.main([str(run)]) == 0
     data = json.loads((run / "inputs" / "report-data.json").read_text())
-    export_report().validate_data(data)
+    l1_report.load_exporter().validate_data(data)
     meta = data["meta"]
     assert (meta["step"], meta["window"], meta["kind"], meta["start"], meta["end"]) == (5, 60, "scrape", T0, T0 + 180)
     p = {x["id"]: x for x in data["panels"]}
@@ -151,3 +141,29 @@ def test_a_standalone_target_takes_the_standalone_panels(tmp_path):
     p = {x["id"]: x for x in data["panels"]}
     assert "mesh_ttft" not in p
     assert values(p["api_ttft"]["series"]["mean"]) == pytest.approx([9000] * (len(GRID) - 2))  # streaming="true"
+
+
+def test_a_cache_tier_missing_on_one_target_gives_that_tier_no_value(tmp_path):
+    no_offload = lambda k: {key: v for key, v in prefill(k).items() if "offload" not in key}  # noqa: E731
+    targets = {"prefill": TARGETS["prefill"], "prefill2": {**TARGETS["prefill"], "url": "http://10.0.0.3:8010/metrics"}}
+    data = l1_report.report(make_run(tmp_path, targets, {"prefill": prefill, "prefill2": no_offload}))
+    panel = {x["id"]: x for x in data["panels"]}["prefill_cache_hit"]
+    assert panel["series"]["reuse"] == panel["series"]["lmcache"] == []
+    assert values(panel["series"]["gpu"])[-1] == pytest.approx(50)
+    alone = panel["instances"]["10.0.0.3:8010"]["series"]
+    assert alone["lmcache"] == [] and values(alone["gpu"])[-1] == pytest.approx(50)
+
+
+def test_a_selector_with_a_negative_matcher_is_refused(tmp_path, monkeypatch):
+    er = l1_report.load_exporter()
+    panels_for = er.panels_for
+
+    def negated(mode):
+        panels = panels_for(mode)
+        panels[0]["selector"] += ',streaming!="true"'
+        return panels
+
+    monkeypatch.setattr(er, "panels_for", negated)
+    first = panels_for("pd")[0]["id"]
+    with pytest.raises(ValueError, match=f"^{first}: selector .*streaming!="):
+        l1_report.report(make_run(tmp_path))

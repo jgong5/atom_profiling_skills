@@ -35,6 +35,7 @@ from atomprof import atom_root  # noqa: E402
 STEP, WINDOW = 5, 60  # s: collect_metrics.py's REPORT_STEP, and its window at the scraper's 10 s interval
 JOB_KIND = {"atom": "atom", "atom-mesh": "router"}  # a panel selector's job -> the scrape target's kind
 LABEL = re.compile(r'(\w+)="([^"]*)"')
+SELECTOR = re.compile(rf'{LABEL.pattern}(?:,{LABEL.pattern})*')
 # export_report.py: cache_count_query_for's counter per state, and query_for's states per cache statistic
 CACHE_COUNTER = {"cached": "atom:prefix_cache_cached_tokens_total", "gpu": "atom:prefix_cache_cached_tokens_total",
                  "lmcache": "atom:prefix_cache_offload_tokens_total", "prompt": "atom:prefix_cache_full_tokens_total"}
@@ -199,6 +200,8 @@ def report(run_dir):
     roles = {d["role"] for d in targets.values() if d["kind"] == "atom"}
     panels, notes = er.panels_for("standalone" if "standalone" in roles else "pd"), []
     for panel in panels:
+        if not SELECTOR.fullmatch(panel["selector"]):  # a !=, =~ or !~ matcher would be dropped, not applied
+            raise ValueError(f'{panel["id"]}: selector {panel["selector"]!r} is not all label="value" matchers')
         want = dict(LABEL.findall(panel["selector"]))
         kind, role = JOB_KIND[want.pop("job")], want.pop("role", None)
         names = [n for n, d in targets.items() if n in scrape and d["kind"] == kind
