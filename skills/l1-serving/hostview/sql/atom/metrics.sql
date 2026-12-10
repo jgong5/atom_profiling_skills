@@ -222,7 +222,7 @@ UNION ALL SELECT 'run', 'TPOT p90', 'run', '', _atom_m_tpot_pct(0.9), 'ms', 'tim
 UNION ALL SELECT 'run', 'requests in flight (client)', 'run', '', mean, 'requests', 'level', 0, 'atom_proc_counter_mean'
   FROM atom_proc_counter_mean WHERE role GLOB 'requests (aiperf*' AND track = 'requests in flight'
 UNION ALL SELECT 'run', 'export problems', 'run', '', count(*), 'problems', 'count', -1, 'atom_export_problem' FROM atom_export_problem
--- validity (the verdict's V1): the worst GPU process's KFD queue-eviction share of the window; > 0.01 = not a perf result
+-- validity (the verdict's V1): the worst GPU process's KFD queue-eviction share of the window; above the kfd_evicted_share row = not a perf result
 UNION ALL SELECT 'run', 'GPU process KFD evicted share (worst process)', 'run', '', max(share), 'fraction', 'share', -1,
   'atom_health_eviction' FROM atom_health_eviction HAVING count(*) > 0
 

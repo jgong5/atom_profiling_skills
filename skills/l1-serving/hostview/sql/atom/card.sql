@@ -373,7 +373,7 @@ SELECT 9, 'finding', 'GPU queues evicted by KFD: point invalid',
     100 * share, evicted_s,
     iif(onset_utc IS NULL, '', printf('; eviction run since %s UTC%s', onset_utc,
       iif(onset_before_window, ' (before the window)', ''))),
-    iif(first_minute IS NULL, '', printf('; first minute above 1%%: %d (%s)', first_minute, first_minute_utc))),
+    iif(first_minute IS NULL, '', printf('; first minute above %g%%: %d (%s)', 100 * atom_th('kfd_evicted_share'), first_minute, first_minute_utc))),
   printf('rule: a GPU process''s queues evicted > %g%% of the window (atom_health_eviction): its forwards wait for the restore, so the device time, clock and busy rows below do not describe the point',
     100 * atom_th('kfd_evicted_share'))
 FROM (SELECT * FROM atom_health_eviction WHERE share > atom_th('kfd_evicted_share') ORDER BY share DESC LIMIT 4)

@@ -834,7 +834,7 @@ def _decode_hold(tp, v: Verdict) -> dict:
     out = {"nodes": {}, "session": ses[0] if ses else {}, "collapse": col[0] if col else None,
            "collapse_state": cst[0] if cst else None, "summary": summ[0] if summ else {},
            "pdsend": pds, "legs": {r["leg"]: r["mean"] for r in legs if r["mean"] is not None}}
-    # degraded minutes: the decode holds under half the prefix while pd-send queues > 3x its write; a minute
+    # degraded minutes: the decode holds under DEGRADED_HIT of the prefix while pd-send queues > DEGRADED_QUEUE_X x its write; a minute
     # without both signals is not measured, and with no measured minute the share is None (not 0)
     meas = [r for r in cmin if r["d_hit"] is not None and r["pd_queue_ms_max"] is not None]
     deg = [r["bin"] for r in meas if r["d_hit"] < DEGRADED_HIT
@@ -1308,7 +1308,7 @@ def _health_notes(v: Verdict) -> None:
     for n in sorted({r["node"] for r in h["evicted"] if r["share"] > EVICTED_OK}):
         rs = [r for r in h["evicted"] if r["node"] == n and r["share"] > EVICTED_OK]
         first = min(rs, key=lambda r: r["onset_epoch"] or float("inf"))
-        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above 1% of the window, "
+        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above {EVICTED_OK:.0%} of the window, "
                        f"{_onset(first)}; worst {rs[0]['process']} {rs[0]['share']:.1%}")
     for n, m in sorted(h["memory"].items()):
         rates = [f"{label} {m[k]['mean']:.2f}/s (max {m[k]['max']:.0f})" for k, label in MEM_RATES if k in m]
