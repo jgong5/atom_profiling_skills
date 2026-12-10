@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -125,12 +126,25 @@ def hook_env(H, capsys, spans_root: Path, node: str) -> dict:
     return out
 
 
-def users_aiperf(t: dict, port: int, out: Path, delay_s: float) -> subprocess.Popen:
-    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``."""
-    return subprocess.Popen([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
-                             "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
-                            env=dict(os.environ, FAKE_AIPERF_DELAY=str(delay_s)), stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.Thread, list]:
+    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``, started in a thread
+    once the run under ``runs`` waits for it (its log marks taken). Returns the thread and the list its exit code
+    lands in."""
+    rc = []
+
+    def go():
+        end = time.time() + 120
+        while not ((st := next(runs.glob("sysprof-*/state.json"), None)) and "aiperf_started" in rj(st)):
+            if time.time() > end:
+                return
+            time.sleep(0.1)
+        rc.append(subprocess.run([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
+                                  "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
+                                 capture_output=True, timeout=60, check=False).returncode)
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th, rc
 
 
 def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
@@ -159,7 +173,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert drafted[f"http://127.0.0.1:{p0}"]["log"] == str(log0)
         assert drafted[f"http://127.0.0.1:{p1}"]["role"] == "standalone"
         adir = env["tmp"] / "aiperf"
-        aiperf = users_aiperf(t, p0, adir, 6)  # starts once the install and the pre-check are done
+        aiperf, aiperf_rc = users_aiperf(t, p0, adir, runs)
         rc = H.cli.main(["observe", str(spec), "--point", "C4", "--aiperf-dir", str(adir), "--wait-s", "120",
                          "--growth-s", "0.5"])
         out = capsys.readouterr().out
@@ -169,7 +183,8 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
         assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out
         assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
-        assert aiperf.wait(timeout=60) == 0
+        aiperf.join(60)
+        assert aiperf_rc == [0]
         run = run_dir(runs)
         m = rj(run / "run.json")
         assert (m["schema"], m["mode"], m["status"]) == ("atom.sysprof.run/1", "observe", "done")
@@ -243,10 +258,10 @@ def test_observe_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
-        aiperf = users_aiperf(t, port, far / "points/C4/aiperf", 5)
+        aiperf, _ = users_aiperf(t, port, far / "points/C4/aiperf", runs)
         rc = H.cli.main(["observe", str(spec), "--point", "C4", "--wait-s", "120"])
         out = capsys.readouterr().out
-        aiperf.wait(timeout=60)
+        aiperf.join(60)
     finally:
         hf.stop(srv)
     assert rc == 0, out
