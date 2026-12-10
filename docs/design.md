@@ -1765,7 +1765,7 @@ flowchart LR
 flowchart TD
   L["l1_timeline.py: phase_span, failures (D73, D74)"] --> B["L1 e2e"]
   L --> W["trace atom_window slice and KV-failure count"]
-  W --> S["SQL views: atom_stage_fr, fed floor, collapse and degraded minutes, LAG intervals (D75, D77, D78)"]
+  W --> S["SQL views: atom_stage_fr, fed floor, collapse and degraded minutes, start-stamped intervals (D75, D77, D78)"]
   T["thresholds.sql (D76)"] --> CARD["card.sql findings"]
   T --> VER["verdict criteria (D79)"]
   S --> CARD
@@ -2163,38 +2163,87 @@ request-level failure lines of `l1_timeline.py: KV_FAILED` and
 `<sp>/pointsum.py: REQUEST_EVENTS` together, stamped inside the window on
 its host's clock; `l1_timeline.py: failures` is the one function, and
 L1's `e2e.failures.kv_transfer`, the verdict's criterion S7 and the card read it.
-The Store taint line stays a Store count. Under PD, L1 asks for the
-prefill server's log too. Basis: code: `l1_timeline.py: failures` counts
-distinct ids over whole decode logs, `pointsum.count_events` counts lines
-in the window over every server log, and ATOM logs the producer side on
-the prefill (`mooncake_connector.py`, "[PRODUCER] transfer failed for
-req"); #83 Goal 5. Rejected: counting lines, as `pointsum` does, which
+The Store taint line stays a Store count. With a host view both callers
+pass `failures` the same logs, every `host/logs/<server>.log` of the
+recording (D66): `hostview analyze` reads them, and `l1_timeline.py`,
+seeing `host.json` (D72), reads them from the run directory and refuses
+a `--decode-log` beside them, naming `host/logs/`. Without a host view,
+under PD, L1 asks for the prefill server's log too and passes both with
+`--decode-log`. Basis: code: `l1_timeline.py: failures` counts
+distinct ids over whole decode logs given as `--decode-log`,
+`pointsum.count_events` counts lines in the window over every server
+log of the recording, and ATOM logs the producer side on the prefill
+(`mooncake_connector.py`, "[PRODUCER] transfer failed for req"); #83
+Goal 5 and A5, which compare the two counts; principle: Make illegal
+states unrepresentable; fail fast (a setting that would take no effect
+is refused). Rejected: counting lines, as `pointsum` does, which
 counts a request once per rank and side that logs it.
 
 #### One definition
 
-**D75. Rate-interval attribution.** A counter-track value at `ts` covers
-(previous `ts`, `ts`] of its track, clipped to the window. That holds
-for a gauge too (scheduler requests, `kv_cache_usage_ratio`, admission
-queued): the interval reads the value sampled at its end, as
-`verdict.sql: atom_v_feed_seg` already reads "waiting at the interval's
-end". `base.sql: atom_proc_counter_iv` moves from LEAD to LAG, which
-`atom_proc_counter_mean` and every module reading either inherit (`agentx`, `capacity`,
-`card`, `cpu`, `decode`, `gc`, `gpu`, `health`, `metrics`,
-`pdsend_detail`, `pp`, `router`, `scheduler`, `verdict`); the modules
-that pair counter samples with their own LEAD (`cpu.sql:
-atom_thread_cpu`, `procs.sql`, `hold.sql: _atom_hd_metric`,
-`ledger_base.sql: _atom_agg_iv_of`, `pdsend_detail.sql`'s thread and
-aggregate intervals) read the view or take LAG. The PR shows each moved
-number before and after. Basis: code: the importer writes a rate at a
-scrape's time from the delta since the one before
-(`<sp>/legacy/kit_run.py: RunImporter._emit_ratio`),
-`<sp>/sql/atom/verdict.sql: _atom_v_raw` reads it with LAG, and
-`l1_timeline.py: means_window` takes a report point to summarise the
-window before it, Prometheus `rate()`'s convention; a gauge sampled at
-`ts` is the state at `ts`, which LAG puts at its interval's end and
-LEAD at its start; #83 Goal 5. Rejected: LEAD, which places every rate
-one scrape late.
+**D75. One stamp convention.** Every counter value the exporter or
+the importer writes at `ts` holds over [`ts`, next `ts`) of its track,
+clipped to the window: a rate made from samples at `ta` < `tb` is
+written at `ta`, a value held over an interval at the interval's start,
+and a gauge sample at its own time, holding until the next one. A
+gauge "at an interval's end" is the sample stamped at the interval's
+next `ts`.
+
+- Already on it: `<sp>/export/run.py: _proc_counters`,
+  `<sp>/export/process.py: _held_counter` and `_summed`,
+  `<sp>/export/aggregate.py: write_aggregates`, and in
+  `<sp>/legacy/kit_run.py: RunImporter`, `_kfd_evictions`,
+  `_node_memory`'s vmstat rates, `_requests`' in-flight bins,
+  `router_client_health`'s per-second rows and every gauge writer
+  (`_emit_gauge`, `_emit_rounded`, `_emit_changes`, `_pd_send_ranks`,
+  the GPU and NUMA rows of `_node_counters`).
+- Writers that move, each to its interval's start, all in the importer
+  core (`hostview/export/importer.py` after HV5): `_rate_series` (so
+  `_emit_rate`), `_emit_ratio`, `_node_counters`' NIC tx and rx,
+  `_proc_counters` for the node sampler's sched rows (each row's rate
+  covers the sampler tick before it), `_passes_from_log`,
+  `_gates_from_log`, `_cache_pool_from_log`'s eviction rate,
+  `_store_lookups`' stranded objects per minute, and
+  `_gate_summaries_from_log`, whose summary covers the period since the
+  line before it.
+- Readers that move, from LAG to the next sample: `verdict.sql:
+  _atom_v_raw` and the views over it (`verdict.sql`'s stage, gate and
+  feed views, with `atom_v_feed_iv`'s `waiting_end` and its two-ended
+  KV means reading the samples at `ts` and the next `ts`;
+  `capacity.sql`'s interval tables; `decode_bins.sql`;
+  `headreplay.sql: atom_head_share_iv`), `headreplay.sql:
+  _atom_hr_eng_g`, and `pdsend_detail.sql`'s Store eviction and NIC
+  intervals. Each reads `base.sql: atom_proc_counter_iv` or takes LEAD
+  as it does.
+- Readers that stay and read the moved rates one interval earlier:
+  `atom_proc_counter_iv`, `atom_proc_counter_mean` and every module
+  reading them (`agentx`, `capacity`, `card`, `cpu`, `decode`, `gc`,
+  `gpu`, `health`, `metrics`, `pdsend_detail`, `pp`, `router`,
+  `scheduler`, `verdict`), and `hold.sql: _atom_hd_metric`'s
+  `requests finished/s`. `cpu.sql`, `procs.sql` and `ledger_base.sql:
+  _atom_agg_iv_of` read start-stamped tracks already and do not move.
+
+D72's report-data panel tracks are outside the convention: each point
+is a statistic over `meta.window` seconds ending at its time, not one
+interval of a partition. They stay at that time, as L1's Chrome
+timeline draws them, and no SQL view reads them. The PR shows each moved
+number before and after.
+
+Basis: reference: Perfetto's own reading of a counter, the UI's step
+from each value to the next and the standard library's
+`counters.intervals: counter_leading_intervals` ("from its ts to the
+next"), so the timeline the user opens (D72) draws each value over the
+time it describes; code: `base.sql: atom_proc_counter_iv` already holds
+each sample until the next; the change-only writers (`_held_counter`,
+`write_aggregates`, `_emit_rounded`, `_emit_changes`) are correct only
+when a value holds forward, since a skipped repeat must keep its
+interval; the importer stamps a rate at the later scrape
+(`RunImporter._emit_ratio`), which `verdict.sql: _atom_v_raw` reads
+with LAG and every LEAD reader reads one scrape late; #83 Goal 5.
+Rejected: end stamps and LAG over every track, which moves more writers
+(the exporter's three and the importer's held and change-only ones),
+makes every change-only writer write each value, and draws every
+counter one interval late in the timeline.
 
 **D76. One threshold table.** `sql/atom/thresholds.sql:
 atom_threshold(name, value, unit, rule)` is the only home of a cut-off,
@@ -2393,7 +2442,7 @@ interval, as PR #77's head bench reported the hook (+0.12% +/- 0.49).
 austin joins the default when the change is under 1% and the interval
 includes 0, and `SKILL.md` states the figures either way. The same live
 run measures the gpuclk merge and the schedstat drop and applies each
-only if harmless. Whichever task runs the live acceptance (HV17, or the
+only if harmless. Whichever task runs the live acceptance (HV18, or the
 MI355 issue #87; Dependencies) owns these measurements; until one does,
 the code ships with austin in span mode, the gpuclk sampler separate and
 the schedstat read kept. Basis: #83 Goal 4 and A8; design input;
@@ -2513,9 +2562,10 @@ Live acceptance (#83 A6-A8) needs ATOM main with both PRs serving a
 model on GPUs. This host has no ATOM build with GPU torch and aiter for
 its gfx1250 GPUs, and the public TheRock nightly index has no gfx1250
 wheels, so it cannot serve one now. The owner has not ruled where A6-A8
-run. HV17 is cut so that either ruling fits:
+run. The live chain is two tasks, so that HV17 lands under either
+ruling:
 
-- Its local part runs under any ruling: the whole chain (`hostview init`,
+- HV17 runs under any ruling: the whole chain (`hostview init`,
   `record` in the background, `l1_report.py`, `analyze`,
   `l1_timeline.py`, a findings block with `host`, `accept.py l1`, the
   overview) on this host
@@ -2525,14 +2575,20 @@ run. HV17 is cut so that either ruling fits:
   `atom.utils.tracepoints` from the ATOM checkout on `PYTHONPATH`) and a
   fake AIPerf (a script writing `aiperf.log`'s phase lines and
   `profile_export.jsonl` over a few seconds), with the node sampler on a
-  fake sysfs. It is a test under `tests/l1_serving/`, so the gate runs
-  it; it asserts A6's and A7's checks on the fake run, and leaves no
-  process or unit behind (A13).
-- If the owner moves A6-A8 to #87: HV17 is the local part only, #87's
-  brief gains A6-A8 and the austin, gpuclk and schedstat measurements
-  (D86), and #83's A6-A8 are met there.
-- If the owner keeps A6-A8 on this host: HV17 also runs them on a real
-  `<run>` and `<run-spans>`, and waits, labeled
+  fake sysfs. The test sets `ATOM_PROCESS_NAME_PREFIX` to a prefix of
+  its own for the fake servers and the recording, so a second gate on
+  the host is not seen: the agent's `discover` and the node sampler
+  default `--title-prefix` to it. It is
+  a test under `tests/l1_serving/`, so the gate runs it; it asserts
+  A6's and A7's checks on the fake run, and leaves no process or unit
+  behind (A13).
+- HV18 runs A6-A8 on a real `<run>` and `<run-spans>` and writes the
+  austin figures, the `OBSERVERS` austin row and the gpuclk and
+  schedstat results (D86) into `skills/l1-serving/SKILL.md`. Its
+  issue is opened only once the owner rules where A6-A8 run. If the
+  owner moves them to #87, there is no HV18: #87's brief gains A6-A8
+  and those measurements, and #83's A6-A8 are met there. If the owner
+  keeps them on this host, HV18 depends on HV17 and waits, labeled
   `agent-team/need-human`, until the owner provides an ATOM build that
   serves a model on gfx1250.
 
@@ -2562,14 +2618,15 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | `hostview/record.py` (the harness's observe path), `hostview/clocks.py`, spec | D59, D65, D66, D67, D68 | HV7 |
 | catalog `ROLES`, collector, `export/naming.py`, `export/run.py`, `procs.sql` and role-naming SQL | D69, D70 | HV8 |
 | `hostview/criteria.py`, `verdict.py`, `cli.py` help | D79 | HV9 |
-| `sql/atom/*.sql`, `thresholds.sql`, `verdict.py`, `capacity.py`, `stagefit.py` | D75-D78 | HV10 |
+| `sql/atom/*.sql`, `thresholds.sql`, `verdict.py`, `capacity.py`, `stagefit.py`, the rate writers of `hostview/export/importer.py` | D75-D78 | HV10 |
 | `l1_timeline.py: failures`, `hostview` window and counts, `pointsum.py`, `aiperf.py` | D73, D74, D80's `pointsum` | HV11 |
 | `skills/l1-serving/l1_report.py`, `runtime` scraper keep-list | D71 | HV12 |
-| `hostview analyze`, `l1_timeline.py` (reads `host.json`, `l2_handoff`), `shared/atomprof.py`, `tools/accept.py` | D72, D81, D82, D84 | HV13 |
+| `hostview analyze`, `l1_timeline.py` (reads `host.json` and `host/logs/`, `l2_handoff`), `shared/atomprof.py`, `tools/accept.py` | D72, D74, D81, D82, D84 | HV13 |
 | `hostview/compare.py` | D83 | HV14 |
 | `skills/overview/overview.py`, `tools/accept.py` overview | D85 | HV15 |
 | `skills/l1-serving/SKILL.md`, `recipes.md`, `shared/conventions.md`, `README.md`, `.claude-plugin/marketplace.json`; `skills/sysprof/` and `tests/sysprof/test_skill_doc.py` deleted | D66, D67, D86, D88, D89 | HV16 |
-| `tests/l1_serving/` live-chain test on fake servers and a fake AIPerf; `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` row, node sampler when HV17 runs A8 | D86, Dependencies | HV17 |
+| `tests/l1_serving/` live-chain test on fake servers and a fake AIPerf | Dependencies | HV17 |
+| `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` austin row, gpuclk and schedstat results, only if A6-A8 stay on this host | D86, Dependencies | HV18 |
 
 **Tasks.** Each is one PR; estimates are weighted lines (rules.md);
 `Depends on` chains tasks that edit one file.
@@ -2585,14 +2642,15 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | HV7 the L1 recorder | HV6 | `hostview record` on a stub server and a fake AIPerf log writes D66's `host/` with clocks at both ends | 450 | 250 |
 | HV8 roles, process table | HV7 | `pytest tests -q -k role_declared_once` passes | 600 | 200 |
 | HV9 criterion table | HV8 | `pytest tests -q -k criterion_declared_once` passes | 600 | 150 |
-| HV10 SQL one definition | HV9 | `pytest tests -q -k one_definition` passes for stage F, the collapse rule and the fed interval; the PR lists each moved number | 600 | 200 |
+| HV10 SQL one definition | HV9 | `pytest tests -q -k one_definition` passes for stage F, the collapse rule, the fed interval and the stamp convention (one step in a scrape-made rate and in a held counter lands at the same `ts`); the PR lists each moved number | 700 | 250 |
 | HV11 L1's facts in the host view | HV7, HV10 | `pytest tests -q -k one_definition` passes for KV failures, window and cancelled count | 300 | 150 |
 | HV12 `l1_report.py` | HV3 | a synthetic scrape's `report-data.json` passes ATOM's `validate_data` and `l1_timeline.py` | 250 | 200 |
 | HV13 L1 integration | HV11, HV12 | `accept.py l1` exits 0 on the fixture run with `host`; `pytest tests -q -k missing_metric` passes | 650 | 300 |
 | HV14 compare on run directories | HV13 | `compare` on two fixture run directories prints the moved rows; one without `host` reads `not comparable` | 150 | 100 |
 | HV15 overview host part | HV13 | #83 A11 on the fixture run | 150 | 120 |
 | HV16 skill docs and plugin | HV14, HV15 | #83 A1 and A12 pass | 600 | 0 |
-| HV17 live chain | HV16 | the live-chain test passes in the gate, asserting A6's and A7's checks on the fake run; A13; A6-A8 on a real run only if the owner keeps them on this host (Dependencies) | 100 | 250 |
+| HV17 live chain on fakes | HV16 | the live-chain test passes in the gate, asserting A6's and A7's checks on the fake run; A13 | 50 | 250 |
+| HV18 real run, only if A6-A8 stay on this host (Dependencies) | HV17 | #83 A6-A8 on a real `<run>` and `<run-spans>`; A13 | 50 | 0 |
 
 **Acceptance trace.**
 
@@ -2603,9 +2661,9 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | #83 A3 | H5; D87; HV1, kept green by every task |
 | #83 A4 | H5; D87; HV1, every task that moves the golden |
 | #83 A5 | H6; D73-D78; HV10, HV11 |
-| #83 A6 | H1; D65-D68, D71, D72, D81, D82; HV13, HV17 or #87 |
-| #83 A7 | H2; D81, D86, D88; HV17 or #87 |
-| #83 A8 | H10; D86; HV17 or #87 |
+| #83 A6 | H1; D65-D68, D71, D72, D81, D82; HV13, HV17, HV18 or #87 |
+| #83 A7 | H2; D81, D86, D88; HV17, HV18 or #87 |
+| #83 A8 | H10; D86; HV18 or #87 |
 | #83 A9 | H7; D89; HV13 |
 | #83 A10 | H8; D70, D79; HV8, HV9 |
 | #83 A11 | H9; D85; HV15 |
