@@ -98,8 +98,8 @@ def test_the_binding_stages_band_needs_one_pp_partition(sp):
         r = compare.Run(path=label, label=label)
         r.norm["producer"] = {"t1": fit, "t1_stages": [1], "busiest": fit, "host": "h"}
         if env is not None:
-            r.norm["launch"] = {"prefill": {"kind": "server", "role": "prefill", "name": "prefill",
-                                            "argv": shlex.join(ARGV + ["-pp", pp]), "env": json.dumps(env)}}
+            r.norm["launch_facts"] = {"prefill": {"kind": "server", "role": "prefill", "name": "prefill",
+                                                  "argv": shlex.join(ARGV + ["-pp", pp]), "env": json.dumps(env)}}
         return r
 
     def measure(a, b) -> str:
