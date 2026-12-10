@@ -377,5 +377,6 @@ def test_the_recording_s_spec_copy_keeps_its_place_dirs(H, env, tmp_path):
     H.record.Driver(H.spec.resolve(H.spec.load(path), env["runs"] / "r"), root, spec_path=str(path)).create("given", "")
     want = [str(tmp_path / "far" / "r" / "host")]  # host A and its node: one place
     assert [w.run_dir for w in H.cli._driver_for(root, None).places()] == want
+    assert [w.run_dir for w in H.cli._driver_for(root, str(root / "spec.toml")).places()] == want
     path.unlink()  # stop and status --agents now rebuild the recorder from host/spec.toml
     assert [w.run_dir for w in H.cli._driver_for(root, None).places()] == want
