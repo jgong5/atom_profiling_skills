@@ -5,8 +5,9 @@
 """``python -m hostview``: record the host view of one AIPerf phase, export it, print its card, query it, compare
 runs, judge a phase, serve it.
 
-  init (--discover HOST[=EXEC] ... | --observe) -o SPEC   draft a spec (servers discovered on this host only), print
-                                                 the analysis dependency rows; runs nothing remote
+  init (--discover HOST[=EXEC] ... | --observe) -o SPEC   draft a spec (servers discovered on this host only; the
+                                                 recording's pre-check finds another host's), print the analysis
+                                                 dependency rows; runs nothing remote
   env --node N [--spans-root DIR] [--roles R]    the hook env for servers the user starts (span mode)
   plan SPEC [--json]                             what a recording starts, from the spec alone; exit 3 until confirmed
   record RUN_DIR --spec SPEC [--aiperf-dir D] [--wait-s S] [--growth-s S] --confirm
@@ -296,7 +297,7 @@ def _host_arg(x: str) -> tuple[str, list[str]]:
 
 
 def cmd_init(a) -> int:
-    from hostview.record import analysis_rows
+    from hostview.record import analysis_rows, draft_rows
 
     if Path(a.out).exists() and not a.force:
         print(f"{a.out} exists (--force to replace it)", file=sys.stderr)
@@ -305,33 +306,25 @@ def cmd_init(a) -> int:
                "load": {"aiperf": ["aiperf"], "duration_s": 1200.0}, "hosts": [], "nodes": [], "servers": [],
                "services": [], "router": None}
     if a.discover:
-        n = {"prefill": 0, "decode": 0, "standalone": 0}
+        taken: set[str] = set()
         for x in a.discover:
             name, ex = _host_arg(x)
             d["hosts"].append({"name": name, "exec": ex})
             d["nodes"].append({"name": name, "host": name, "exec": []})
             if ex:  # nothing runs on another host before the user's consent
-                print(f"discover on {name}: not run (the runtime reaches it only in a consented recording): add its "
-                      "[[server]] rows by hand; the recording's pre-check finds their processes", file=sys.stderr)
+                print(f"discover on {name}: not run (the runtime reaches it only in a consented recording): the "
+                      "recording's pre-check finds its servers and router and fills their rows", file=sys.stderr)
                 continue
             try:  # this host: the skill's own runtime
                 found = Where(name, [], "python3", str(RUNTIME.parent)).call("discover", {}, timeout=120)
             except (AgentError, ValueError) as e:
                 print(f"discover on {name}: {e}", file=sys.stderr)
                 return 1
-            addr = "127.0.0.1"
-            for s in found.get("servers", []):
-                role = specmod.ROLES.get((s.get("kv") or {}).get("role") or "", "standalone")
-                sname = role if role == "prefill" and not n["prefill"] else f"{role}{n[role]}"
-                n[role] += 1
-                row = {"name": sname, "role": role, "node": name, "url": f"http://{addr}:{s.get('port')}"}
-                if (s.get("log") or {}).get("kind") == "file":
-                    row["log"] = s["log"]["path"]
-                d["servers"].append(row)
-            for r in found.get("routers", [])[:1]:
-                d["router"] = {"node": name, "url": f"http://{addr}:{r['port']}",
-                               "metrics": f"http://{addr}:{r['prometheus_port']}/metrics"}
-        if not d["servers"]:
+            servers, routers = draft_rows(found, name, "127.0.0.1", taken)
+            d["servers"] += servers
+            if routers and not d["router"]:
+                d["router"] = routers[0]
+        if not d["servers"] and all(not h["exec"] for h in d["hosts"]):
             print("no ATOM server found: add [[server]] rows by hand", file=sys.stderr)
     else:
         d["hosts"] = [{"name": "local", "exec": []}]
