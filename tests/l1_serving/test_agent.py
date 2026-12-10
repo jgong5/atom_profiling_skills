@@ -354,6 +354,11 @@ def test_snapshot_records_the_filtered_redacted_env_and_log_clock(tmp_path):
     assert json.loads((tmp_path / "decode0.json").read_text())["name"] == "decode0"
 
 
+def test_env_filter_keeps_the_pp_layer_partition_a_compare_reads():
+    env = {"VLLM_PP_LAYER_PARTITION": "30,31", "VLLM_USE_V1": "1", "PATH": "/bin"}
+    assert agent.env_filter(env) == {"VLLM_PP_LAYER_PARTITION": "30,31"}
+
+
 def test_log_locate_names_files_pipes_and_sockets(tmp_path):
     fp = FakeProc(tmp_path / "proc")
     log = tmp_path / "a.log"

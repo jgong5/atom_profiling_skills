@@ -364,10 +364,9 @@ def _producer(tp, v: Verdict) -> None:
                 d[g][1] += r["dt"]
     floor = segs.get("floor")
     # a full step is the producer's token budget: its launch facts, else the full feed's, else ATOM's
-    step, step_src = None, ""
     fact = ((v.launch.get(v.prefill_node) or {}).get("facts") or {}).get("max_num_batched_tokens")
-    if fact and fact["source"] != launchfacts.FALLBACK_SOURCE:
-        step, step_src = float(fact["value"]), fact["source"]
+    step, step_src = ((float(fact["value"]), fact["source"]) if fact and fact["source"] != launchfacts.FALLBACK_SOURCE
+                      else (None, ""))
     if not step and floor and floor["passes"]:
         step, step_src = floor["tok"] / floor["passes"], "full-feed tok/pass"
     if not step:
