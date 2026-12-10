@@ -6,7 +6,7 @@
 
 One page per point (verdict.md + verdict.json) from the point's trace: the
 limiting role (handoff, decode, producer, or demand: the client concurrency C
-when neither side is full), every criterion of the spec (value,
+when neither side is full), every criterion (value,
 target, pass, source, confidence), and the non-compute losses in two measures
 that are never mixed:
 
@@ -2622,7 +2622,7 @@ def _head_criteria(h: dict, v: Verdict, ws: str) -> None:
     v.head["status"] = h.get("status") or err
 
 
-N_FULL = 0.9  # spec D7 target: N >= this x seats (or the TPOT bound first)
+N_FULL = 0.9  # D7 target: N >= this x seats (or the TPOT bound first)
 
 
 def _n_full(d: dict) -> float:
@@ -2707,7 +2707,7 @@ def _rank_key(c: Criterion) -> float:
 
 
 def _judge(v: Verdict) -> None:
-    """The limiting role's criteria (1a / 1b) then the system's (1c) decide; hand-off: its own rows in their order first;
+    """The limiting role's criteria then the system's decide; hand-off: its own rows in their order first;
     demand: C first, no P / D. Kernel-level rows and V1 / V2 not recorded never decide; an invalid point (V1) ranks
     nothing. Flags, kernel-level and structural rows: their CRITERIA rows say."""
     row = {r.id: r for r in cr.CRITERIA}
@@ -2959,7 +2959,7 @@ def render_md(v: Verdict) -> str:
     t = v.tool
     if t:
         out += [f"sysprof verdict v{t['verdict_version']} ({t['contract']}), source digest `{t['source_digest']}`.", ""]
-    out += ["## Criteria (spec order)", "",
+    out += ["## Criteria", "",
             "| id | role | scope | value | target | pass | confidence | gain if passed, tok/s/GPU (E) | lever | source | note |",
             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in v.criteria:
