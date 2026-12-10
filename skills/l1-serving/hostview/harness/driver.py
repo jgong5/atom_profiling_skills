@@ -534,8 +534,7 @@ class Driver:
             pointsum.write(SkillRun(self.root), point, harness)
         except Exception as e:  # noqa: BLE001 - a summary that fails is a failed point, said once
             p = self.root / "points" / point / "sysprof-point.json"
-            write_json(p, {"schema": "atom.sysprof.point/1", "point": point, "conc": harness.get("conc"),
-                           **{k: harness.get(k) for k in ("aiperf_argv", "aiperf_rc", "log_slices")},
+            write_json(p, {"schema": "atom.sysprof.point/1", "point": point, "log_slices": harness.get("log_slices"),
                            "status": harness.get("status") or f"failed: point summary: {type(e).__name__}: {e}"})
         return read_json(self.root / "points" / point / "sysprof-point.json") or {}
 
@@ -552,7 +551,7 @@ class Driver:
         watch = loadmod.Watch()
         off, t_end, t0 = 0, time.time() + wait_s, time.time()
         tail = self.spec["record"]["tail_s"]
-        harness = {"conc": None, "aiperf_argv": None, "aiperf_rc": None, "status": None, "stop_rule": None}
+        harness = {"status": None}
         while True:
             r = w.call("read-from", {"path": log, "offset": off}, check=False)
             if r.get("next") is not None:

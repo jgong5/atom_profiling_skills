@@ -197,8 +197,9 @@ def test_install_through_ssh_then_docker_without_shell_or_shared_fs(tmp_path, pr
     assert {f["path"]: f["sha256"] for f in out["files"]} == {
         str(far / "runtime" / n): hashlib.sha256(d).hexdigest() for n, d in files}
     assert all((far / "runtime" / n).read_bytes() == d for n, d in files)
-    facts = call("host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
+    facts = call("--sys", tmp_path / "nosys", "host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
     assert (facts["name"], facts["python"].count(".")) == ("A", 2) and facts["clk_tck"] > 0
+    assert facts["gpus"] == []  # listed from --sys, not this host's /sys
     assert isinstance(facts["clock"]["tm_gmtoff"], int) and facts["pid_ns"] in ("host", "container", "unknown")
     assert (far / "hosts").exists() is False  # printed; written only with --out
 
