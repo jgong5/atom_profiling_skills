@@ -136,6 +136,31 @@ def test_a_second_ctrl_c_does_not_cut_the_teardown(H, env, monkeypatch):
     assert signal.getsignal(signal.SIGINT) is before
 
 
+# -- the pre-check --------------------------------------------------------------------------------------------------
+def test_the_pre_check_notes_a_py311_server_austin_a_log_and_a_gone_server_and_goes_on(H, env, capsys):
+    from hostview.harness.transport import AgentError
+
+    def no_log(o):
+        raise AgentError(f"{o['path']}: no such file")
+
+    answers = {"disk": {"writable": True, "free_gib": 100.0},
+               "discover": {"servers": [{"pid": 10, "port": 1}], "pid_ns": "container"},
+               "atom-root": {"root": "/opt/atom", "python": "3.11.9", "python_ok": False},
+               "log-offset": no_log, "caps": {"ptrace_ok": False, "why": "no CAP_SYS_PTRACE", "austin": {"ok": False}},
+               "host-facts": {"python": "3.12.3", "gpus": []}}
+    dr = driver(H, env, record={"austin": "/opt/austin"}, load={"url": "http://127.0.0.1:1"},
+                servers=[{"name": "srv", "role": "standalone", "url": "http://127.0.0.1:1", "log": "/far/srv.log"},
+                         {"name": "gone", "role": "standalone", "url": "http://127.0.0.1:2"}])
+    dr.hosts = {h: Place(h, [], answers=answers) for h in dr.hosts}
+    dr.nodes = {n: Place(n, [], answers=answers) for n in dr.nodes}
+    dr.growth_s = 0.0
+    dr.precheck()  # no Stop: none of these rows makes the run impossible
+    out = capsys.readouterr().out
+    for row in ("srv Python: Python 3.11.9 < 3.12", "srv log: /far/srv.log", "austin on local", "gone process"):
+        assert f"pre-check [note] {row}" in out, row
+    assert "REFUSED" not in out
+
+
 # -- the run directory SkillRun reads --------------------------------------------------------------------------------
 def test_an_absent_interactivity_names_its_cause_in_run_json(H, env):
     from hostview.runsrc import SkillRun

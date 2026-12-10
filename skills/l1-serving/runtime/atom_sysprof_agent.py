@@ -60,7 +60,7 @@ sys.path.insert(0, str(RUNTIME))
 
 import daemon  # noqa: E402
 import drain  # noqa: E402
-from launchfacts import FALLBACK, FALLBACK_SOURCE, option  # noqa: E402
+from launchfacts import FALLBACK, FALLBACK_SOURCE, option, server_gpus  # noqa: E402
 from launchfacts import FLAGS as DEFAULT_FLAGS  # noqa: E402
 
 HOST_PID_NS = 0xEFFFFFFC  # PROC_PID_INIT_INO: the host's (initial) pid namespace
@@ -526,14 +526,15 @@ def kv_role(argv: list[str]) -> dict:
 
 
 def parallel(argv: list[str]) -> dict:
-    """GPUs of one server: tp x pp x dp, without dp under --enable-dp-attention (ATOM benchmarks metadata.py)."""
+    """GPUs of one server (launchfacts.server_gpus) and the sizes it is the product of."""
     try:
-        tp, pp, dp = (int(option(argv, (name,)) or 1) for name in
-                      ("--tensor-parallel-size", "--pipeline-parallel-size", "--data-parallel-size"))
+        gpus = server_gpus(argv)
     except ValueError:
         return {"gpus": None, "error": "a parallel size is not an integer"}
-    dpa = option(argv, ("--enable-dp-attention",)) is not None
-    return {"tp": tp, "pp": pp, "dp": dp, "dp_attention": dpa, "gpus": tp * pp * (1 if dpa else dp)}
+    tp, pp, dp = (int(option(argv, (name,)) or 1) for name in
+                  ("--tensor-parallel-size", "--pipeline-parallel-size", "--data-parallel-size"))
+    return {"tp": tp, "pp": pp, "dp": dp, "dp_attention": option(argv, ("--enable-dp-attention",)) is not None,
+            "gpus": gpus}
 
 
 def hook_state(env: dict | None, err: str | None, drains: list[str]) -> dict:
