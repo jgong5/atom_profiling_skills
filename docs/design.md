@@ -2400,7 +2400,7 @@ ATOM interfaces used (`export_report.py`, `aiperf_to_chrome_trace.py`,
 `atom.utils.tracepoints`, the #4369 metrics) exist at ATOM ec32e2b0e;
 without #4348 or #4369 the host view reads statuses (D89). Live acceptance
 (#83 A6-A8) assumes ATOM main with both PRs serves a model on the
-acceptance host's gfx1250 GPUs, which nothing here has run; T27 checks it
+acceptance host's gfx1250 GPUs, which nothing here has run; HV17 checks it
 first and escalates if it does not. PP, PD, Store and multi-node paths are
 validated by [#87](https://github.com/jgong5/atom_profiling_skills/issues/87).
 
@@ -2418,64 +2418,64 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 
 | File or directory | Content | Task |
 |---|---|---|
-| `skills/sysprof/` to `skills/l1-serving/runtime/`, `hostview/`; `tests/sysprof/` to `tests/l1_serving/` | D57, the package renamed, `hostview/aiperf_log.py` replaced by `shared/aiperf_log.py`; parity and golden tests (D87) | T11 |
-| `runtime/drain.py`, the hook, `hostview/export/nodedir.py`, `export/tpnotes.py` | D58 (hook and catalog copies), D60, D88's constants | T12 |
-| `runtime/daemon.py`, collector, node sampler, scraper, gpuclk, austin tap, agent `OBSERVERS` | D58 (the other copies), D61, D63, D80's options | T13 |
-| `runtime/launchfacts.py`, `hostview/query.py` and their callers | D62, D64 | T14 |
-| `hostview/legacy/`, `convert.py`, `runsrc.py`, `cli.py`, `hostview/export/importer.py` | the kit and `RunSource` removed; the importer core kept | T15 |
-| `hostview/harness/`, agent commands | D65's deletions | T16 |
-| `hostview/record.py` (the harness's observe path), `hostview/clocks.py`, spec | D59, D65, D66, D67, D68 | T17 |
-| catalog `ROLES`, collector, `export/naming.py`, `export/run.py`, `procs.sql` and role-naming SQL | D69, D70 | T18 |
-| `hostview/criteria.py`, `verdict.py`, `cli.py` help | D79 | T19 |
-| `sql/atom/*.sql`, `thresholds.sql`, `verdict.py`, `capacity.py`, `stagefit.py` | D75-D78 | T20 |
-| `l1_timeline.py: failures`, `hostview` window and counts, `pointsum.py`, `aiperf.py` | D73, D74, D80's `pointsum` | T21 |
-| `skills/l1-serving/l1_report.py`, `runtime` scraper keep-list | D71 | T22 |
-| `hostview analyze`, `l1_timeline.py` (`--host-trace`, `l2_handoff`), `shared/atomprof.py`, `tools/accept.py` | D72, D81, D82, D84 | T23 |
-| `hostview/compare.py` | D83 | T24 |
-| `skills/overview/overview.py`, `tools/accept.py` overview | D85 | T25 |
-| `skills/l1-serving/SKILL.md`, `recipes.md`, `shared/conventions.md`, `README.md`, `.claude-plugin/marketplace.json`; `skills/sysprof/` and `tests/sysprof/test_skill_doc.py` deleted | D66, D67, D86, D88, D89 | T26 |
-| `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` row, node sampler | D86 | T27 |
+| `skills/sysprof/` to `skills/l1-serving/runtime/`, `hostview/`; `tests/sysprof/` to `tests/l1_serving/` | D57, the package renamed, `hostview/aiperf_log.py` replaced by `shared/aiperf_log.py`; parity and golden tests (D87) | HV1 |
+| `runtime/drain.py`, the hook, `hostview/export/nodedir.py`, `export/tpnotes.py` | D58 (hook and catalog copies), D60, D88's constants | HV2 |
+| `runtime/daemon.py`, collector, node sampler, scraper, gpuclk, austin tap, agent `OBSERVERS` | D58 (the other copies), D61, D63, D80's options | HV3 |
+| `runtime/launchfacts.py`, `hostview/query.py` and their callers | D62, D64 | HV4 |
+| `hostview/legacy/`, `convert.py`, `runsrc.py`, `cli.py`, `hostview/export/importer.py` | the kit and `RunSource` removed; the importer core kept | HV5 |
+| `hostview/harness/`, agent commands | D65's deletions | HV6 |
+| `hostview/record.py` (the harness's observe path), `hostview/clocks.py`, spec | D59, D65, D66, D67, D68 | HV7 |
+| catalog `ROLES`, collector, `export/naming.py`, `export/run.py`, `procs.sql` and role-naming SQL | D69, D70 | HV8 |
+| `hostview/criteria.py`, `verdict.py`, `cli.py` help | D79 | HV9 |
+| `sql/atom/*.sql`, `thresholds.sql`, `verdict.py`, `capacity.py`, `stagefit.py` | D75-D78 | HV10 |
+| `l1_timeline.py: failures`, `hostview` window and counts, `pointsum.py`, `aiperf.py` | D73, D74, D80's `pointsum` | HV11 |
+| `skills/l1-serving/l1_report.py`, `runtime` scraper keep-list | D71 | HV12 |
+| `hostview analyze`, `l1_timeline.py` (`--host-trace`, `l2_handoff`), `shared/atomprof.py`, `tools/accept.py` | D72, D81, D82, D84 | HV13 |
+| `hostview/compare.py` | D83 | HV14 |
+| `skills/overview/overview.py`, `tools/accept.py` overview | D85 | HV15 |
+| `skills/l1-serving/SKILL.md`, `recipes.md`, `shared/conventions.md`, `README.md`, `.claude-plugin/marketplace.json`; `skills/sysprof/` and `tests/sysprof/test_skill_doc.py` deleted | D66, D67, D86, D88, D89 | HV16 |
+| `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` row, node sampler | D86 | HV17 |
 
 **Tasks.** Each is one PR; estimates are weighted lines (rules.md);
 `Depends on` chains tasks that edit one file.
 
 | Task | Depends on | Named result | Code | Tests |
 |---|---|---|---|---|
-| T11 move and guards | none | `pytest tests -q -k "parity or golden"` passes; `test ! -e skills/sysprof/src` | 450 | 350 |
-| T12 drain module, hook copy | T11 | A1's `sha1sum` check prints no hook or catalog pair; the tracepoint constants test passes against ATOM | 750 | 100 |
-| T13 daemon helpers, observers, collector copies | T12 | A1's `sha1sum` check prints nothing; a node-sampler test reads a fake sysfs only | 700 | 150 |
-| T14 launch parser, query helpers | T13 | no module but `__main__.py` and `cli.py` imports `hostview.cli`; one `launchfacts` test per former parser's case | 300 | 100 |
-| T15 kit removed | T14 | A2's grep prints no `KitRun`, `kit_run`, `convert-kit`, `import-kit` or `headbench` line; golden unchanged | 550 | 250 |
-| T16 attach, launch and site removed | T15 | A2's grep prints nothing; the gate leaves no `atom-sysprof*` unit | 450 | 200 |
-| T17 the L1 recorder | T16 | `hostview record` on a stub server and a fake AIPerf log writes D66's `host/` with clocks at both ends | 450 | 250 |
-| T18 roles, process table | T17 | `pytest tests -q -k role_declared_once` passes | 600 | 200 |
-| T19 criterion table | T18 | `pytest tests -q -k criterion_declared_once` passes | 600 | 150 |
-| T20 SQL one definition | T19 | `pytest tests -q -k one_definition` passes for stage F, the collapse rule and the fed interval; the PR lists each moved number | 600 | 200 |
-| T21 L1's facts in the host view | T17, T20 | `pytest tests -q -k one_definition` passes for KV failures, window and cancelled count | 300 | 150 |
-| T22 `l1_report.py` | T13 | a synthetic scrape's `report-data.json` passes ATOM's `validate_data` and `l1_timeline.py` | 250 | 200 |
-| T23 L1 integration | T21, T22 | `accept.py l1` exits 0 on the fixture run with `host`; `pytest tests -q -k missing_metric` passes | 650 | 300 |
-| T24 compare on run directories | T23 | `compare` on two fixture run directories prints the moved rows; one without `host` reads `not comparable` | 150 | 100 |
-| T25 overview host part | T23 | #83 A11 on the fixture run | 150 | 120 |
-| T26 skill docs and plugin | T24, T25 | #83 A1 and A12 pass | 600 | 0 |
-| T27 live acceptance | T26 | #83 A6, A7, A8 and A13 on the acceptance host | 150 | 50 |
+| HV1 move and guards | none | `pytest tests -q -k "parity or golden"` passes; `test ! -e skills/sysprof/src` | 450 | 350 |
+| HV2 drain module, hook copy | HV1 | A1's `sha1sum` check prints no hook or catalog pair; the tracepoint constants test passes against ATOM | 750 | 100 |
+| HV3 daemon helpers, observers, collector copies | HV2 | A1's `sha1sum` check prints nothing; a node-sampler test reads a fake sysfs only | 700 | 150 |
+| HV4 launch parser, query helpers | HV3 | no module but `__main__.py` and `cli.py` imports `hostview.cli`; one `launchfacts` test per former parser's case | 300 | 100 |
+| HV5 kit removed | HV4 | A2's grep prints no `KitRun`, `kit_run`, `convert-kit`, `import-kit` or `headbench` line; golden unchanged | 550 | 250 |
+| HV6 attach, launch and site removed | HV5 | A2's grep prints nothing; the gate leaves no `atom-sysprof*` unit | 450 | 200 |
+| HV7 the L1 recorder | HV6 | `hostview record` on a stub server and a fake AIPerf log writes D66's `host/` with clocks at both ends | 450 | 250 |
+| HV8 roles, process table | HV7 | `pytest tests -q -k role_declared_once` passes | 600 | 200 |
+| HV9 criterion table | HV8 | `pytest tests -q -k criterion_declared_once` passes | 600 | 150 |
+| HV10 SQL one definition | HV9 | `pytest tests -q -k one_definition` passes for stage F, the collapse rule and the fed interval; the PR lists each moved number | 600 | 200 |
+| HV11 L1's facts in the host view | HV7, HV10 | `pytest tests -q -k one_definition` passes for KV failures, window and cancelled count | 300 | 150 |
+| HV12 `l1_report.py` | HV3 | a synthetic scrape's `report-data.json` passes ATOM's `validate_data` and `l1_timeline.py` | 250 | 200 |
+| HV13 L1 integration | HV11, HV12 | `accept.py l1` exits 0 on the fixture run with `host`; `pytest tests -q -k missing_metric` passes | 650 | 300 |
+| HV14 compare on run directories | HV13 | `compare` on two fixture run directories prints the moved rows; one without `host` reads `not comparable` | 150 | 100 |
+| HV15 overview host part | HV13 | #83 A11 on the fixture run | 150 | 120 |
+| HV16 skill docs and plugin | HV14, HV15 | #83 A1 and A12 pass | 600 | 0 |
+| HV17 live acceptance | HV16 | #83 A6, A7, A8 and A13 on the acceptance host | 150 | 50 |
 
 **Acceptance trace.**
 
 | Item | Design part |
 |---|---|
-| #83 A1 | H11; D57, D58; T11-T13, T26 |
-| #83 A2 | H11; D65, D80; T15, T16 |
-| #83 A3 | H5; D87; T11, kept green by every task |
-| #83 A4 | H5; D87; T11, every task that moves the golden |
-| #83 A5 | H6; D73-D78; T20, T21 |
-| #83 A6 | H1; D65-D68, D71, D72, D81, D82; T23, T27 |
-| #83 A7 | H2; D81, D86, D88; T27 |
-| #83 A8 | H10; D86; T27 |
-| #83 A9 | H7; D89; T23 |
-| #83 A10 | H8; D70, D79; T18, T19 |
-| #83 A11 | H9; D85; T25 |
-| #83 A12 | H11; this section, `docs/principles.md`; T26 |
-| #83 A13 | H11; D80, D87; T16, T27 |
+| #83 A1 | H11; D57, D58; HV1-HV3, HV16 |
+| #83 A2 | H11; D65, D80; HV5, HV6 |
+| #83 A3 | H5; D87; HV1, kept green by every task |
+| #83 A4 | H5; D87; HV1, every task that moves the golden |
+| #83 A5 | H6; D73-D78; HV10, HV11 |
+| #83 A6 | H1; D65-D68, D71, D72, D81, D82; HV13, HV17 |
+| #83 A7 | H2; D81, D86, D88; HV17 |
+| #83 A8 | H10; D86; HV17 |
+| #83 A9 | H7; D89; HV13 |
+| #83 A10 | H8; D70, D79; HV8, HV9 |
+| #83 A11 | H9; D85; HV15 |
+| #83 A12 | H11; this section, `docs/principles.md`; HV16 |
+| #83 A13 | H11; D80, D87; HV6, HV17 |
 | #83 Goal 1 one skill | H1, H11; D57, D66, D81 |
 | #83 Goal 2 every function kept | H5; D65, D80, D87 |
 | #83 Goal 3 ATOM and AIPerf only | H1; D71, D88 |
