@@ -47,15 +47,6 @@ def test_records_stream_once_in_file_order(tmp_path):
     assert got[10].parent == "sess-0-0" and got[10].depth == 1
 
 
-def test_window_is_the_span_of_the_successful_profiling_records(tmp_path):
-    recs = sf.records()
-    md = [r["metadata"] for r in recs]
-    assert _dir(tmp_path / "a").window() == (md[sf.N_WARM]["request_start_ns"], md[-1]["request_end_ns"])
-    recs[-1]["error"] = {"type": "RequestError", "message": "late"}
-    assert _dir(tmp_path / "b", recs=recs).window() == (md[sf.N_WARM]["request_start_ns"], md[-2]["request_end_ns"])
-    assert _dir(tmp_path / "c", recs=recs[: sf.N_WARM]).window() is None
-
-
 def test_phases_prefer_phase_time_ranges_then_either_log(tmp_path):
     ad = _dir(tmp_path / "a")
     assert ad.phases() == {k: [round((a + A) * S) / S, round((b + A) * S) / S] for k, (a, b) in sf.RANGES.items()}
@@ -109,19 +100,6 @@ def test_without_an_anchor_the_log_is_utc_and_a_console_log_is_not_placed(tmp_pa
     con = type(ad)(ad.path)
     assert con.lines() == [] and con.client_start() is None
     assert len(con.lines(ref=sf.AIPERF[0][0] - 1.0)) == len(sf.AIPERF)
-
-
-def test_counts_drop_separators_and_cancelled_comes_from_the_log_only(tmp_path):
-    ev = [*sf.AIPERF[:-1], (sf.W1 + 1.0, "NOTICE", "PhaseRunner", "Phase profiling (profiling) complete | "
-                            "completed=67,300, cancelled=1,204, errors=0 | elapsed=181.50s")]
-    recs = sf.records()
-    recs[-1]["metadata"]["was_cancelled"] = True
-    ad = _dir(tmp_path / "a", events=ev, recs=recs)
-    assert ad.phase_counts() == {"phase": "profiling", "kind": "profiling", "completed": 67300, "cancelled": 1204,
-                                 "errors": 0}
-    assert ad.phase_counts("warmup")["cancelled"] == 0
-    no_line = _dir(tmp_path / "b", events=sf.AIPERF[:-1], recs=recs)
-    assert no_line.phase_counts() is None and any(r.cancelled for r in no_line.records())
 
 
 def test_concurrency_and_aiperf_throughput_from_the_summary(tmp_path):

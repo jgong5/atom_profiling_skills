@@ -95,9 +95,9 @@ def test_events_in_the_window_on_the_log_clock(skill_run):
     from hostview import pointsum
 
     d = pointsum.summarize(_src(skill_run), sf.POINT)
-    assert d["events"] == {"kv_receive_failed": 1, "producer_transfer_failed": 1, "consumer_failed": 1,
-                           "producer_reported_failure": 1, "store_taint": 0, "traceback": 0}
-    assert d["events_outside_window"] == 5  # FAILED in the warm-up, three tracebacks, the taint line after the window
+    # r9 and r10 on the prefill, r20 twice on decode1 (once); r1's FAILED in the warm-up is outside
+    assert d["events"] == {"kv_transfer": 3, "store_taint": 0, "traceback": 0}
+    assert d["events_outside_window"] == 4  # three tracebacks, the taint line after the window
     assert d["transfer_sub_failures"] == {"block": 1, "slot": 0, "staged_index": 0, "labelled": 1, "chunked": 0,
                                           "receive_not_waiting": 1}
     assert d["events_status"] == "not measured: no log for decode0 (stdout is a pipe)"
@@ -125,16 +125,12 @@ def test_without_interactivity_the_aiperf_throughput_stands(tmp_path):
     assert d["aiperf_total_tok_s"] == 640.5 and d["ttft_p50_s"] is not None  # TTFT: the same rule, by the skill
 
 
-def test_pointsum_prints_the_summary_the_source_reads(skill_run, capsys):
-    from hostview import pointsum
-
-    assert pointsum.main([str(skill_run), "--point", sf.POINT]) == 0
-    assert "events_status: not measured: no log for decode0" in capsys.readouterr().out
+def test_the_summary_is_the_window_slice_s_args(skill_run):
     assert not list(skill_run.parent.rglob("sysprof-point.json"))  # computed, never written
     d = _src(skill_run).point(sf.POINT)
     assert d["schema"] == "atom.sysprof.point/1" and d["status"] == "ok"
     args = _src(skill_run).point_args(sf.POINT)
-    assert args["events_kv_receive_failed"] == 1 and args["transfer_sub_failures"] == 3
+    assert args["events_kv_transfer"] == 3 and args["transfer_sub_failures"] == 3
     assert args["window_ns"] == "-".join(map(str, d["window_ns"])) and "tok_s_source" in args
     assert "p90_tpot_ms" not in args and args["source"] == "pointsum"
 
@@ -208,15 +204,16 @@ def test_coverage_instants_carry_family_scope_and_key():
     assert cov.device_timer_status("d", set(), False) == "present"
 
 
-def test_count_events_splits_request_level_sub_request_and_outside():
+def test_count_events_splits_log_events_sub_request_and_outside():
     from hostview.pointsum import count_events
 
     lines = [(None, "Traceback (most recent call last):\n"), (5.0, "[PRODUCER] slot transfer failed for req a\n"),
              (5.0, "[PRODUCER] staged index transfer failed for req a region 2\n"),
-             (6.0, "Chunked KV transfer failed for t1\n"), (7.0, "[PRODUCER] transfer failed for req a\n"),
-             (20.0, "[CONSUMER] req a failed; held\n"), (8.0, "nothing to see\n")]
-    inside, outside, sub = count_events(lines, 0.0, 10.0)
-    assert inside["producer_transfer_failed"] == 1 and sum(inside.values()) == 1 and outside == 2
+             (6.0, "Chunked KV transfer failed for t1\n"), (7.0, "the Store at x holds the taint marker y\n"),
+             (20.0, "Traceback (most recent call last):\n"), (7.5, "[PRODUCER] transfer failed for req a\n"),
+             (8.0, "nothing to see\n")]
+    inside, outside, sub = count_events(lines, 0.0, 10.0)  # a request's KV transfer is l1_timeline.failures'
+    assert inside == {"store_taint": 1, "traceback": 0} and outside == 2
     assert sub == {"block": 0, "slot": 1, "staged_index": 1, "labelled": 0, "chunked": 1, "receive_not_waiting": 0}
 
 
@@ -264,7 +261,7 @@ def test_without_records_no_count_reads_as_zero(skill_run):
     d = pointsum.summarize(src, sf.POINT)
     assert (d["completed"], d["errors"], d["conc"], d["window_ns"]) == (None, None, None, None)
     assert d["tok_s_source"] == d["records_status"] == f"not measured: no AIPerf records for point {sf.POINT}"
-    assert d["events"]["kv_receive_failed"] == 1 and d["events_outside_window"] == 5  # the profiling phase's range
+    assert d["events"]["kv_transfer"] == 3 and d["events_outside_window"] == 4  # the profiling phase's range
     args = _src(skill_run).point_args(sf.POINT)
     assert not {"conc", "completed", "errors", "window_ns"} & args.keys()  # agentx falls back on in-flight, not C 0
     assert args["conc_source"].startswith("not measured") and args["records_status"].startswith("not measured")
@@ -295,4 +292,4 @@ def test_a_log_slice_is_dated_from_its_start_in_run_json(skill_run):
     with log.path.open() as f:
         got = [t for t, _ in log.stamped(f, "[OFFLOAD-LOOKUP-STATS]")]
     assert got == pytest.approx([int(sf.W0 - 60 + 60 * k + sf.OFF_A) - sf.OFF_A for k in range(5)], abs=1e-6)
-    assert pointsum.summarize(src, sf.POINT)["events"]["kv_receive_failed"] == 1
+    assert pointsum.summarize(src, sf.POINT)["events"]["kv_transfer"] == 3

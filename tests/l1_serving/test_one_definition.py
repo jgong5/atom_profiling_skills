@@ -590,3 +590,77 @@ def test_one_definition_the_small_pass_cut_follows_the_token_budget():
     imp._log_lines = lambda server, marker: [(1.5, f"Scheduled prefill batch: 1 reqs, {x} new tokens") for x in (8000, 8192)]
     imp._passes_from_log(1, [(0.0, {}), (10.0, {})])
     assert w.pts["prefill small-pass share (< 8,128 new tok)"] == [(0, 0.5)]
+
+
+@pytest.fixture(scope="module")
+def l1_facts(tmp_path_factory):
+    """The skill run whose last profiling record fails and ends last, and whose AIPerf log completes the profiling
+    phase twice, exported with its card and verdict: (run, trace, window slice args, card's run rows, S7)."""
+    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+    from hostview import query, verdict
+    from hostview.export.run import export_run
+
+    tmp = tmp_path_factory.mktemp("one-def-l1")
+    run = sf.build(tmp / "runs")
+    recs = sf.records()
+    recs[-1]["error"] = {"type": "RequestError", "message": "upstream 503"}
+    again = (sf.W1 + 2.0, "NOTICE", "PhaseRunner", "Phase profiling (profiling) complete | completed=0, cancelled=3, "
+             "errors=0 | elapsed=1.00s")
+    sf.write_aiperf(run / "aiperf", recs=recs, events=[*sf.AIPERF, again])
+    trace = str(tmp / "l1.pftrace")
+    export_run(str(run), trace, point=sf.POINT, agg_jobs=1)
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        args = {r["key"][6:]: r["v"] for r in query._rows(
+            tp, "SELECT a.key, coalesce(a.int_value, a.real_value, a.string_value) AS v FROM slice s "
+                "JOIN args a USING (arg_set_id) WHERE s.name = 'profiling window'")}
+        args.update(query._rows(tp, "SELECT ts, dur FROM slice WHERE name = 'profiling window'")[0])
+        card = {r["item"]: r for r in query._rows(tp, "SELECT * FROM atom_card WHERE section = 'run'")}
+    finally:
+        tp.close()
+    s7 = next(c for c in verdict.build(trace).criteria if c.id == "S7")
+    return run, args, card, s7
+
+
+def test_one_definition_the_window_is_l1_s_phase_span(l1_facts):
+    """The window is l1_timeline.phase_span of the phase's records, the failed last one included (the host view kept
+    the successful records only), on the reference clock."""
+    import l1_timeline
+
+    run, args, _, _ = l1_facts
+    recs = [json.loads(x) for x in (run / "aiperf" / "profile_export.jsonl").read_text().splitlines()]
+    a, b = l1_timeline.phase_span(l1_timeline.phase_rows(recs))
+    assert (args["ts"], args["ts"] + args["dur"]) == (pytest.approx((a - sf.OFF_A) * S, abs=1e3),
+                                                      pytest.approx((b - sf.OFF_A) * S, abs=1e3))
+    assert args["ts"] + args["dur"] == pytest.approx((sf.W1 + 0.4) * S, abs=1e3)
+
+
+def test_one_definition_the_cancelled_count_is_l1_s(l1_facts):
+    """Cancelled requests are l1_timeline.cancelled: every 'Phase profiling complete' line of the AIPerf log (the
+    host view took the last one)."""
+    import l1_timeline
+
+    run, args, _, _ = l1_facts
+    assert args["cancelled"] == l1_timeline.cancelled(run / "aiperf" / "logs" / "aiperf.log") == 5
+
+
+def test_one_definition_kv_transfer_failures_are_l1_s_count(l1_facts):
+    """KV-transfer failures are l1_timeline.failures over every server log of the recording in the window: r9 and
+    r10 on the prefill, r20 on decode1 once (its consumer and producer-reported lines); r1's line before the
+    window is out. The card's run row and S7 read that count."""
+    import l1_timeline
+    from hostview.runsrc import SkillRun
+
+    run, args, card, s7 = l1_facts
+    src = SkillRun(run)
+    logs = []
+    for name in ("prefill", "decode1"):  # decode0's stdout is a pipe: no log
+        log = src.log(name, sf.POINT)
+        with log.path.open() as f:
+            logs.append(list(log.timed(f)))
+    kv = l1_timeline.failures([], True, logs, window=src.window(sf.POINT))["kv_transfer"]
+    assert args["events_kv_transfer"] == kv == 3
+    row = card["KV-transfer failures"]
+    assert row["value"] == "3 requests" and "not measured: no log for decode0 (stdout is a pipe)" in row["note"]
+    assert s7.passed is False and "'kv_transfer': 3" in s7.note

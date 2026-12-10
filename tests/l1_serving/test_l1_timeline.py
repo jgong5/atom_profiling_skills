@@ -236,7 +236,7 @@ DECODE_LOG = """[atom 20:07:01] [CONSUMER] req 53 has waited 30s for its produce
 [atom 20:09:06] [CONSUMER] Producer reported transfer failure for req 55
 [atom 20:09:09] [CONSUMER] Producer reported transfer failure for req 57
 """
-# A second decode server reuses id 55 for another request.
+# A second server logs 55 too: one request, counted once over every log.
 DECODE_LOG2 = "[atom 20:08:07] [CONSUMER] Producer reported transfer failure for req 55\n"
 AIPERF_LOG = """2026-12-02 20:05:08.700 - PhaseRunner - NOTICE - Phase warmup complete | completed=8, cancelled=2, errors=0 | elapsed=9.00s
 2026-12-02 20:08:08.752 - PhaseRunner - WARNING - Phase profiling timed out, cancelling all credits. Stats: sent=1,300, completed=66, cancelled=0, in_flight=1,234
@@ -270,7 +270,7 @@ def test_failures_count_distinct_kv_ids_per_log_and_the_phase_cancellations(tmp_
     run, out = failure_run(tmp_path, "pd", [("--decode-log", "decode.log", DECODE_LOG),
                                             ("--decode-log", "decode2.log", DECODE_LOG2),
                                             ("--aiperf-log", "aiperf.log", AIPERF_LOG)])
-    assert out["e2e"]["failures"] == {"kv_transfer": 4, "cancelled": 1234, "empty_replies": 1}
+    assert out["e2e"]["failures"] == {"kv_transfer": 3, "cancelled": 1234, "empty_replies": 1}
     block = {"layer": "l1", "inputs": ["inputs/profile_export.jsonl"], "clock_offsets": [
         {"host": "node-39", "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"}],
         "intrusions": [], **out}
@@ -295,3 +295,17 @@ def test_the_aiperf_0_12_phase_wording_counts_too(tmp_path):
         "Phase profiling complete", "Phase profiling (profiling) complete")
     _, out = failure_run(tmp_path, "pd", [("--aiperf-log", "aiperf.log", log)])
     assert out["e2e"]["failures"]["cancelled"] == 1234
+
+
+def test_failures_count_the_producer_s_lines_and_only_those_in_the_window():
+    prefill = [(5.0, "[PRODUCER] transfer FAILED for req p1 (transfer_id=1); notifying consumer"),
+               (6.0, "KV receive failed for request p2; aborting it"),
+               (6.5, "KV receive failed for request p9, which is not waiting for it; nothing to abort"),
+               (7.0, "[PRODUCER] block transfer failed for req p3"),
+               (8.0, "[PRODUCER] transfer failed for req d1 (transfer_id=2); not sending write-done"),
+               (None, "[PRODUCER] transfer failed for req p4 (transfer_id=3)"),
+               (30.0, "[PRODUCER] transfer failed for req p5 (transfer_id=4)")]
+    decode = [(9.0, "[CONSUMER] req d1 failed; its pages stay held 60s"), (1.0, "[CONSUMER] req d0 failed; held")]
+    got = l1_timeline.failures([], True, [prefill, decode], window=(2.0, 20.0))
+    assert got["kv_transfer"] == 3  # p1, p2, d1: d1 on both sides once; sub-request lines and p4, p5, d0 outside
+    assert l1_timeline.failures([], True, [prefill, decode])["kv_transfer"] == 6  # no window: every request line

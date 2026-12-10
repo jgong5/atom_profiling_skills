@@ -7,14 +7,11 @@
 - Records: ``profile_export.jsonl`` streams once into ``Record`` tuples, which feed the request lanes, the client
   health and the session turns. A record without a start is dropped; one without an end is kept for the client
   health, while lanes and sessions need both.
-- Window: first start .. last end of the successful profiling records (the InferenceX throughput rule).
 - Log: ``logs/aiperf.log`` (dated lines), else a console capture beside it (``aiperf.log``); both are in the AIPerf
   host's local time (``aiperf_log``). The zone is a phase-start line's stamp minus that phase's start on
   the epoch clock (``server_metrics_export.json``, else its first credit), in whole quarter hours. A console line's
   date: the first line's day is the one nearest a reference time, and it steps where the clock goes back 12 h.
 - Phases: ``server_metrics_export.json`` ``summary.phase_time_ranges`` (epoch ns), else the log's phase lines.
-- A phase's completed / cancelled / errors: only its phase-complete log line (separators stripped). A cancelled
-  request leaves no record, so no record count stands in for it.
 """
 
 from __future__ import annotations
@@ -163,11 +160,6 @@ class AiperfDir:
             self._records, self.record_stats = read_records(self.records_path) if self.has_records() else ([], {})
         return self._records
 
-    def window(self) -> tuple[int, int] | None:
-        """(first start, last end) ns of the successful profiling records; None without one."""
-        ok = [r for r in self.records() if r.profiling and r.t1 and r.error is None]
-        return (min(r.t0 for r in ok), max(r.t1 for r in ok)) if ok else None
-
     # -- summary files ------------------------------------------------------------------------------
     def summary(self) -> dict | None:
         """profile_export_aiperf.json; None when absent or unreadable."""
@@ -283,11 +275,3 @@ class AiperfDir:
         for name, (a, b) in self.phase_ranges().items():
             out[name] = [a / S, b / S]
         return out
-
-    def phase_counts(self, phase: str = "profiling") -> dict | None:
-        """completed / cancelled / errors of the phase's last complete line; None without one (cancelled is then
-        not measured: nothing else counts it)."""
-        if self.log_path is None:
-            return None
-        done = LOG.phase_done(self.log_path.read_text(errors="replace"), phase)
-        return done[-1] if done else None

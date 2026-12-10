@@ -86,6 +86,14 @@ UNION ALL SELECT 104, 'run', 'total tok/s (AIPerf)',
     || '; ' || coalesce((SELECT status FROM atom_coverage WHERE family = 'interactivity' AND NOT measured LIMIT 1),
                         'no InferenceX result in the trace')
 FROM slice WHERE name = 'profiling window' AND EXTRACT_ARG(arg_set_id, 'debug.tok_s_gpu') IS NULL
+-- L1's KV-transfer failures (l1_timeline.failures, the window args' events_kv_transfer); none without a P/D hand-off
+UNION ALL SELECT 105, 'run', 'KV-transfer failures', iif(kv IS NULL, 'not measured', printf('%d requests', kv)),
+  iif(kv IS NULL, iif(st = 'present', 'not measured: no server log read', st),
+      'each request id once over every server log read, in the window' || iif(st = 'present', '', '; ' || st))
+FROM (SELECT EXTRACT_ARG(arg_set_id, 'debug.events_kv_transfer') AS kv,
+             coalesce(EXTRACT_ARG(arg_set_id, 'debug.events_status'), 'present') AS st
+      FROM slice WHERE name = 'profiling window')
+WHERE kv IS NOT NULL OR NOT EXISTS (SELECT 1 FROM _atom_card_na WHERE section = 'capacity')
 -- producer PP stages
 UNION ALL
 SELECT 200 + stage, 'producer PP stage', printf('stage %d', stage),

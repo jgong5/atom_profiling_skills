@@ -2,54 +2,51 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A recording's phase summary (schema runsrc.POINT_SCHEMA), computed from its AIPerf dir, the servers' launch
-snapshots and their log slices (stdlib only; ATOM is not imported); ``point`` is the phase's label.
-
-    python -m hostview pointsum RUN_DIR/host --point LABEL [--json]
+"""A recording's phase summary (schema runsrc.POINT_SCHEMA): the 'profiling window' slice's args, computed from its
+AIPerf dir, the servers' launch snapshots and their log slices (stdlib only; ATOM is not imported); ``point`` is the
+phase's label. The window, the KV-transfer failures and the cancelled count are L1's (``l1_timeline.py``: the same
+functions on the same inputs).
 
 Fields and their sources:
-  window_ns          first request_start_ns .. last request_end_ns of the successful profiling records, on the
-                     AIPerf host's clock (SkillRun.window shifts it by that host's offset); window_source says
-                     when the profiling phase's range stands in (no successful record)
+  window_s           l1_timeline.phase_span of the profiling records (first start .. last end, failed ones too), on
+                     the AIPerf host's clock (SkillRun.window shifts it by that host's offset); window_source says
+                     when the profiling phase's range stands in (no profiling record); window_ns the same in ns
   phase_ns           server_metrics_export.json phase_time_ranges, else the dated phase lines of logs/aiperf.log
   conc               profile_export_aiperf.json (input_config.phases, else run_info.cli_command)
   completed, errors  the successful / failed profiling records; null without one (records_status: M-REC)
-  cancelled          only the phase-complete line of the AIPerf log (a cancelled request leaves no record)
+  cancelled          l1_timeline.cancelled: the phase-complete lines of the AIPerf log (a cancelled request leaves no
+                     record); null without one (cancelled_source says why)
   tok_s              interactivity.agentic_throughput (the InferenceX method) of inputs/atom/interactivity.py, the
                      ATOM file the harness copies from the servers' tree; null without it (tok_s_source says M-IA)
   aiperf_total_tok_s AIPerf's total_token_throughput.avg, its own method: never compared with tok_s
-  gpus, tok_s_gpu    tp x pp x (dp unless --enable-dp-attention) of each server's launch argv, once per server
+  gpus, tok_s_gpu    tp x pp x (dp unless --enable-dp-attention) of each server's launch argv (launchfacts), once per
+                     server
   tpot_p90_ms        interactivity.agentic_interactivity itl_latency_s x 1000; null without the file
   ttft_p50_s/_p90_s  the successful profiling records' TTFT, linear percentiles (interactivity.percentile_linear,
                      the same rule without the file); req_s = those records / the window
-  events             request-level ATOM log lines (REQUEST_EVENTS) of each server's point log stamped inside the
-                     window (else the profiling phase's range) on the log clock; the others count in
-                     events_outside_window (a line before the slice's first stamp too); sub-request transfer lines
-                     (SUB_EVENTS) in transfer_sub_failures, in the window; null when no server log was read
-                     (events_status: M-LOG) or there is no window
+  events             over each server's log slice, in the window on the log's clock: kv_transfer, the requests
+                     l1_timeline.failures counts (PD only), and the line counts of LOG_EVENTS (the Store taint stays
+                     a Store count); LOG_EVENTS lines outside it in events_outside_window (a line before the slice's
+                     first stamp too); sub-request transfer lines (SUB_EVENTS) in transfer_sub_failures, in the
+                     window; null when no server log was read (events_status: M-LOG) or there is no window
   log_slices, status: the recorder's (run.json's phase record)
 """
 
 from __future__ import annotations
 
-import argparse
 import importlib.util
 import json
 import math
 import re
-import sys
 from pathlib import Path
 
 import launchfacts
 from hostview.aiperf import AiperfDir
+from l1_timeline import cancelled, failures, phase_rows, phase_span
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, SkillRun
 
 S = 1_000_000_000
-REQUEST_EVENTS = (  # ATOM main's request-level failure lines (the hand-off and the Store)
-    ("kv_receive_failed", re.compile(r"KV receive failed for request \S+; aborting it")),
-    ("producer_transfer_failed", re.compile(r"\[PRODUCER\] transfer (?:failed|FAILED) for req")),
-    ("consumer_failed", re.compile(r"\[CONSUMER\] req \S+ failed;")),
-    ("producer_reported_failure", re.compile(r"\[CONSUMER\] Producer reported transfer failure for req")),
+LOG_EVENTS = (  # ATOM main's failure lines other than a request's KV transfer (l1_timeline.KV_FAILED)
     ("store_taint", re.compile(r"holds the taint marker")),
     ("traceback", re.compile(r"^Traceback \(most recent call last\)")),
 )
@@ -85,15 +82,15 @@ def percentile_linear(values: list[float], pct: float) -> float:
 
 
 def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
-    """(request-level counts inside [w0, w1], those outside it, sub-request counts inside) of (t, line) pairs."""
-    inside = dict.fromkeys((k for k, _ in REQUEST_EVENTS), 0)
+    """(LOG_EVENTS counts inside [w0, w1], those outside it, sub-request counts inside) of (t, line) pairs."""
+    inside = dict.fromkeys((k for k, _ in LOG_EVENTS), 0)
     sub = dict.fromkeys((k for k, _ in SUB_EVENTS), 0)
     outside = 0
     for t, line in lines:
         if not _ANY.search(line):
             continue
         hit = t is not None and w0 <= t <= w1
-        for k, rx in REQUEST_EVENTS:
+        for k, rx in LOG_EVENTS:
             if rx.search(line):
                 if hit:
                     inside[k] += 1
@@ -114,6 +111,7 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
                  "aiperf_dir": str(d.relative_to(src.root)) if d is not None else None,
                  "clock": f"AIPerf host {src.load_host() or '(the driver)'}: raw epoch ns"}
     notes: list[str] = []
+    rows = phase_rows(_records(ad.records_path), "profiling") if ad is not None and ad.has_records() else []
     recs = ad.records() if ad is not None and ad.has_records() else []
     prof = [r for r in recs if r.profiling]  # warm-up records alone measure nothing of the point
     out["records_status"] = "present" if prof else f"not measured: no AIPerf records for point {point}"
@@ -127,18 +125,21 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
         out["phase_ns"], out["phase_source"] = ph, f"AIPerf log phase lines ({ad.zone()[1]})"
     else:
         out["phase_ns"], out["phase_source"] = {}, "not measured: no phase ranges and no AIPerf log"
-    win = ad.window() if ad is not None else None
-    out["window_ns"] = list(win) if win else None
+    win = phase_span(rows)
+    out["window_s"] = list(win) if win else None
+    out["window_ns"] = [round(t * S) for t in win] if win else None
     if not win and "profiling" in out["phase_ns"]:
-        out["window_source"] = "the profiling phase's range (no successful profiling record)"
+        out["window_source"] = "the profiling phase's range (no profiling record)"
     c, csrc = ad.concurrency() if ad is not None else (None, "")
     out["conc"], out["conc_source"] = c, csrc or "not measured: no concurrency"
     out["completed"] = len([r for r in prof if r.error is None]) if prof else None
     out["errors"] = len([r for r in prof if r.error is not None]) if prof else None
-    done = ad.phase_counts("profiling") if ad is not None else None
-    out["cancelled"] = done.get("cancelled") if done else None
-    out["cancelled_source"] = ("AIPerf log phase-complete line" if done else
-                               "not measured: no 'Phase profiling (profiling) complete' line in the AIPerf log")
+    out["cancelled"], out["cancelled_source"] = None, "not measured: no AIPerf log"
+    if ad is not None and ad.log_path is not None:
+        try:
+            out["cancelled"], out["cancelled_source"] = cancelled(ad.log_path), "AIPerf log phase-complete line"
+        except ValueError as e:
+            out["cancelled_source"] = f"not measured: {e}"
     ia = interactivity(src.root)
     out["tok_s"] = out["tpot_p90_ms"] = None
     if ia is None:
@@ -157,13 +158,13 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     ttft = [r.ttft_ms / 1000 for r in ok if r.ttft_ms > 0]
     out["ttft_p50_s"] = round(pct(ttft, 50.0), 4) if ttft else None
     out["ttft_p90_s"] = round(pct(ttft, 90.0), 4) if ttft else None
-    out["req_s"] = round(len(ok) / ((win[1] - win[0]) / S), 4) if win and win[1] > win[0] else None
+    out["req_s"] = round(len(ok) / (win[1] - win[0]), 4) if win and win[1] > win[0] else None
     _gpus(src, out)
     out["tok_s_gpu"] = round(out["tok_s"] / out["gpus"], 3) if out["tok_s"] and out["gpus"] else None
     roles = [s.get("role") for s in src.servers() if s["kind"] == "server"]
     out["topo"] = "".join(f"{roles.count(r)}{k}" for r, k in (("prefill", "p"), ("decode", "d"), ("standalone", "s"))
                           if roles.count(r))
-    _events(src, point, out, h, win or out["phase_ns"].get("profiling"))
+    _events(src, point, out, h, rows, win or [t / S for t in out["phase_ns"].get("profiling") or []])
     for k in ("log_slices", "status"):
         out[k] = h.get(k)
     out["status"] = out["status"] or ("ok" if prof else "no records")
@@ -194,63 +195,62 @@ def _gpus(src: SkillRun, out: dict) -> None:
     out["gpus"], out["gpus_source"] = total or None, "launch argv: tp x pp x dp (dp unless --enable-dp-attention)"
 
 
-def _events(src: SkillRun, point: str, out: dict, h: dict, win) -> None:
-    """events / events_outside_window / transfer_sub_failures over the servers' log slices, in ``win`` (the
-    records' window, else the profiling phase's range); a slice is dated from its start in ``h``, else as
-    SkillRun.log dates it."""
+def _records(path: Path) -> list[dict]:
+    """profile_export.jsonl as the record dicts l1_timeline reads; a torn line (a recording cut mid-write) is
+    skipped, as AiperfDir skips it."""
+    out = []
+    with open(path, errors="replace") as f:
+        for line in f:
+            try:
+                d = json.loads(line) if line.strip() else None
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append(d)
+    return out
+
+
+def _timed(log):
+    """(reference-clock s or None, line) of a log slice (runsrc.LogSlice.timed), read from its file."""
+    with log.path.open(errors="replace") as f:
+        yield from log.timed(f)
+
+
+def _events(src: SkillRun, point: str, out: dict, h: dict, rows: list[dict], win) -> None:
+    """events / events_outside_window / transfer_sub_failures over the servers' log slices, in ``win`` (epoch s on
+    the AIPerf host's clock: the records' window, else the profiling phase's range); a slice is dated from its start
+    in ``h``, else as SkillRun.log dates it. ``rows``: the profiling records."""
     if not win:
         out["events"] = out["events_outside_window"] = out["transfer_sub_failures"] = None
-        out["events_status"] = "not measured: no window (no successful profiling record and no profiling phase range)"
+        out["events_status"] = "not measured: no window (no profiling record and no profiling phase range)"
         return
     sh = src.shift(src.load_host())
-    w0, w1 = win[0] / S - sh, win[1] / S - sh
+    w0, w1 = win[0] - sh, win[1] - sh
     slices = h.get("log_slices") or {}
     inside: dict[str, int] = {}
     sub: dict[str, int] = {}
-    outside, missing, read = 0, [], 0
-    for s in src.servers():
-        if s["kind"] != "server":
-            continue
+    outside, missing, read = 0, [], []
+    servers = [s for s in src.servers() if s["kind"] == "server"]
+    for s in servers:
         t0 = (slices.get(s["name"]) or {}).get("t0")
         log = src.log(s["name"], point, ref=float(t0) if t0 else None)
         if log is None or log.fmt != LOG_ATOM:
             missing.append(f"not measured: no log for {s['name']} ({src.log_reason(s['name'], point)})")
             continue
         try:
-            with log.path.open(errors="replace") as f:
-                a, b, c = count_events(log.timed(f), w0, w1)
+            a, b, c = count_events(_timed(log), w0, w1)
         except OSError:
             missing.append(f"not measured: no log for {s['name']} (not readable)")
             continue
-        read += 1
+        read.append(log)
         outside += b
         for k, n in a.items():
             inside[k] = inside.get(k, 0) + n
         for k, n in c.items():
             sub[k] = sub.get(k, 0) + n
-    out["events"] = inside if read else None
+    pd = any(s.get("role") in ("prefill", "decode") for s in servers)
+    kv = failures(rows, pd, [_timed(log) for log in read], window=(w0, w1))["kv_transfer"]
+    out["events"] = ({"kv_transfer": kv} if kv is not None else {}) | inside if read else None
     out["events_outside_window"] = outside if read else None
     out["transfer_sub_failures"] = sub if read else None
     out["events_status"] = "; ".join(missing) or "present"
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m hostview pointsum",
-                                 description="a recording's phase summary")
-    ap.add_argument("run")
-    ap.add_argument("--point", required=True, help="the phase's label")
-    ap.add_argument("--json", action="store_true", help="print the whole summary as JSON")
-    a = ap.parse_args(argv)
-    d = SkillRun(a.run).point(a.point)
-    if a.json:
-        print(json.dumps(d, indent=1))
-        return 0
-    for k in ("window_ns", "conc", "completed", "errors", "cancelled", "tok_s", "aiperf_total_tok_s", "gpus",
-              "tok_s_gpu", "tpot_p90_ms", "ttft_p50_s", "ttft_p90_s", "req_s", "topo", "events", "events_status"):
-        src_note = d.get(f"{k}_source") if d.get(k) is None else None
-        print(f"{k}: {d.get(k)}" + (f" ({src_note})" if src_note else ""))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

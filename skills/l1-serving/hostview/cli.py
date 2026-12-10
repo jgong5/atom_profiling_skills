@@ -113,7 +113,7 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "pointsum", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
+MODULE_CMDS = ("capacity", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
 
 
 def cmd_module(args) -> int:
@@ -393,7 +393,6 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
-        ("pointsum", "a recording's phase summary (RUN_DIR/host --point LABEL [--json])"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)

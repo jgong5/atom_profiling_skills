@@ -13,7 +13,7 @@ it: the TTFT split, ITL against decode batch size, throughput, the
 inside/outside-forward verdict, per-instance means, a suggested L2 handoff,
 and with `--anomalies` the anomaly windows. Means and the handoff cover only
 the report points whose rate window lies inside the AIPerf phase. `e2e.failures`
-counts failed KV transfers from the decode servers' logs, requests AIPerf
+counts failed KV transfers from the PD servers' logs, requests AIPerf
 cancelled from its log, and empty replies from its records; a count whose
 input was not given is null. Its keys are named as in the L1 findings block.
 
@@ -40,9 +40,13 @@ from atomprof import atom_root  # noqa: E402
 COUNTER_PID = 2
 ANOMALY_FACTOR = 2.0
 L2_WINDOW_S = 4
-# Mooncake consumer lines for a failed KV receive, logged once per TP rank.
-KV_FAILED = re.compile(r"\[CONSUMER\] (?:req (\S+) failed;"
-                       r"|Producer reported transfer failure for req (\S+))")
+# ATOM's request-level lines for a failed KV transfer, on the decode (consumer) and the prefill (producer) side,
+# logged once per TP rank; the request id is the one group that matched. Sub-request lines (a block, a slot) are
+# not here: whether each ends in a request-level line is not known.
+KV_FAILED = re.compile(r"\[CONSUMER\] req (\S+) failed;"
+                       r"|\[CONSUMER\] Producer reported transfer failure for req (\S+)"
+                       r"|KV receive failed for request (\S+); aborting it"
+                       r"|\[PRODUCER\] transfer (?:failed|FAILED) for req (\S+)")
 
 
 @functools.cache
@@ -181,38 +185,53 @@ def throughput(records, phase="profiling"):
             "output_tok_per_s": tokens["output_sequence_length"] / span_s}
 
 
-def failures(records, pd, decode_logs=(), aiperf_log=None, phase="profiling"):
+def untimed(path):
+    """(None, line) of each line of a log: a log given whole, without its clock."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            yield None, line
+
+
+def cancelled(aiperf_log, phase="profiling"):
+    """Requests AIPerf cancelled: the sum of the phase's `Phase <phase> complete` lines of its log.
+
+    ValueError when the log has no such line: the AIPerf run did not finish that phase.
+    """
+    text = Path(aiperf_log).read_text(errors="replace")
+    done = [d["cancelled"] for d in phase_done(text, phase)]
+    if not done:
+        raise ValueError(f"{aiperf_log}: no `Phase {phase or '<phase>'} complete` line; "
+                         f"the AIPerf run did not finish that phase")
+    return sum(done)
+
+
+def failures(records, pd, logs=(), aiperf_log=None, phase="profiling", window=None):
     """KV transfer failures, cancelled requests and empty replies, each an int or None.
 
-    `kv_transfer` is the distinct request ids of the failure lines of each
-    decode log, summed over logs (a request reaches one decode server); None
-    when aggregated or with no decode log. `cancelled` sums the phase's
-    `Phase <phase> complete` lines of the AIPerf log; None with no log.
+    `kv_transfer` is the distinct request ids of the KV_FAILED lines over every
+    server log given, prefill and decode: a request's producer and consumer, and
+    each TP rank, log the same id, so it counts once. `logs` holds one iterable
+    of (t, line) per log, t the line's Unix seconds on this host's clock or None;
+    with `window` (lo, hi) a line counts only when t lies in it, without one
+    every line counts (logs that cover the run alone). None when aggregated or
+    with no log. `cancelled` is `cancelled(aiperf_log)`; None with no log.
     `empty_replies` counts the phase's records AIPerf failed with
     `InvalidInferenceResultError`.
     """
     kv = None
-    if pd and decode_logs:
-        kv = 0
-        for path in decode_logs:
-            ids = set()
-            with open(path, errors="replace") as f:
-                for line in f:
+    if pd and logs:
+        ids = set()
+        for lines in logs:
+            for t, line in lines:
+                if window is None or (t is not None and window[0] <= t <= window[1]):
                     m = KV_FAILED.search(line)
                     if m:
-                        ids.add(m[1] or m[2])
-            kv += len(ids)
-    cancelled = None
-    if aiperf_log:
-        text = Path(aiperf_log).read_text(errors="replace")
-        done = [d["cancelled"] for d in phase_done(text, phase)]
-        if not done:
-            raise ValueError(f"{aiperf_log}: no `Phase {phase or '<phase>'} complete` line; "
-                             f"the AIPerf run did not finish that phase")
-        cancelled = sum(done)
+                        ids.add(m[m.lastindex])
+        kv = len(ids)
     empty = sum(1 for r in phase_rows(records, phase)
                 if (r.get("error") or {}).get("type") == "InvalidInferenceResultError")
-    return {"kv_transfer": kv, "cancelled": cancelled, "empty_replies": empty}
+    return {"kv_transfer": kv, "cancelled": cancelled(aiperf_log, phase) if aiperf_log else None,
+            "empty_replies": empty}
 
 
 def roles(panels):
@@ -351,7 +370,7 @@ def main(argv=None):
     ap.add_argument("--chunked-transfer", action="store_true",
                     help="PD prefill uses Mooncake chunked transfer: routing excludes prefill TTFT")
     ap.add_argument("--decode-log", type=Path, action="append", default=[],
-                    help="a PD decode server's log covering this run alone (repeatable)")
+                    help="a PD server's log, prefill or decode, covering this run alone (repeatable)")
     ap.add_argument("--aiperf-log", type=Path, help="AIPerf's <artifact dir>/logs/aiperf.log")
     args = ap.parse_args(argv)
     phase = None if args.phase == "all" else args.phase
@@ -368,7 +387,7 @@ def main(argv=None):
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     pd = roles({p["id"] for p in report["panels"]})[2]
-    e2e["failures"] = failures(records, pd, args.decode_log, args.aiperf_log, phase)
+    e2e["failures"] = failures(records, pd, [untimed(p) for p in args.decode_log], args.aiperf_log, phase)
     rel = f"{args.out.name}/{timeline.name}"
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
            "l2_handoff": l2_handoff(report, span),

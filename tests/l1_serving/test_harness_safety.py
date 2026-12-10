@@ -309,7 +309,8 @@ def test_the_recording_commands_import_the_stdlib_only(env, tmp_path):
             "from hostview import pointsum, runsrc\n"
             f"rc = cli.main(['plan', {str(spec)!r}])\n"
             "assert not [m for m, v in sys.modules.items() if v and m.startswith(('perfetto', 'hostview.trace'))]\n"
-            f"ours = {{'hostview', 'aiperf_log', 'atomprof', *{sorted(p.stem for p in (SRC / 'runtime').glob('*.py'))!r}}}\n"
+            f"ours = {{'hostview', 'aiperf_log', 'atomprof', 'l1_timeline', "
+            f"*{sorted(p.stem for p in (SRC / 'runtime').glob('*.py'))!r}}}\n"
             "extra = sorted({m.split('.')[0] for m in set(sys.modules) - before} - set(sys.stdlib_module_names) - ours)\n"
             "assert not extra, f'not stdlib: {extra}'\n"
             "sys.exit(rc)\n")

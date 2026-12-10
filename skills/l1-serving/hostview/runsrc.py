@@ -10,8 +10,8 @@ and spans dirs, clock offsets and the coverage of each input family. Its manifes
 offsets at the start and the end), the nodes (one pid namespace each: host, tag ``P`` / ``D<i>`` / ``S<i>`` / ``R``,
 GPU set and its source, spans dir), the servers, router and services (role, node, snapshot ``launch/<name>.json``,
 log locator), the load node, the observers and the phase (its status and log slices). A recording explains one AIPerf
-phase: its summary is computed by ``pointsum`` from the AIPerf dir ``aiperf/`` and the log slices
-``logs/<server>.log``; the ``point`` the readers take labels it and names no directory. Node telemetry is
+phase: its summary is computed by ``pointsum`` (L1's window and failure counts) from the AIPerf dir ``aiperf/`` and
+the log slices ``logs/<server>.log``; the ``point`` the readers take labels it and names no directory. Node telemetry is
 ``telemetry/<kind>-<host>.csv``, the scrape ``telemetry/scrape.jsonl[.gz]`` with ``targets.json``, the collectors
 ``nodes/<node>/``. Absent inputs are None / empty, never an exception.
 
@@ -242,14 +242,14 @@ class SkillRun:
         return self._points[point]
 
     def window(self, point: str) -> tuple[float, float]:
-        """window_ns (the AIPerf host's clock) on the reference clock; the profiling phase's range when the point
-        has no successful record. ValueError without either."""
+        """window_s (the AIPerf host's clock) on the reference clock; the profiling phase's range when the point
+        has no profiling record. ValueError without either."""
         pj = self.point(point)
-        w = pj.get("window_ns") or (pj.get("phase_ns") or {}).get("profiling")
+        w = pj.get("window_s") or [t / 1e9 for t in (pj.get("phase_ns") or {}).get("profiling") or []]
         if not w:
             raise ValueError(f"point {point}: no window ({pj.get('records_status') or 'no AIPerf records'})")
         sh = self.shift(self.load_host())
-        return w[0] / 1e9 - sh, w[1] / 1e9 - sh
+        return w[0] - sh, w[1] - sh
 
     def point_args(self, point: str) -> dict:
         """The 'profiling window' slice args: the phase summary's measured fields (absent ones left out, their
