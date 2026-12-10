@@ -67,16 +67,27 @@ FROM s, atom_window w
 WHERE s.ts_next IS NOT NULL AND s.f IS NOT NULL AND s.sps IS NOT NULL
 ORDER BY s.node, s.stage, s.ts;
 
--- One row: the binding stage (most GPU time per new token: its GPU s of atom_stage_fr over the head's new tokens of
--- the window's feed intervals), A (its F = 1 rate at the window's mix), the measured computed tok/s and their ratio.
+-- Per PP stage over the window: atom_stage_fr's F, R, X = 1 - F - R, GPU s, steps and GPU ms/step, the GPU us per
+-- new token (the head's new tokens of the window's feed intervals) and its F = 1 rate at the window's mix. R and X
+-- are NULL when no interval carries the upstream-wait part (not measured, never 0).
+CREATE PERFETTO TABLE atom_cap_stage(
+  stage LONG, window_s DOUBLE, f DOUBLE, r DOUBLE, x DOUBLE, gpu_s DOUBLE, steps DOUBLE, ms_step DOUBLE,
+  tok DOUBLE, us_tok DOUBLE, rate_f1 DOUBLE
+) AS
+WITH h AS (SELECT sum(tok_per_s * dt) AS tok FROM atom_v_feed_iv)
+SELECT s.stage, s.window_s, s.f, s.r, s.x, s.gpu_s, s.steps, s.ms_step, h.tok,
+  iif(h.tok > 0, 1e6 * s.gpu_s / h.tok, NULL) AS us_tok, iif(s.gpu_s > 0, h.tok / s.gpu_s, NULL) AS rate_f1
+FROM atom_stage_fr s, h WHERE s.f IS NOT NULL
+ORDER BY s.stage;
+
+-- One row: the binding stage (most GPU time per new token), A, the measured computed tok/s and their ratio.
 CREATE PERFETTO TABLE atom_cap_a(
   binding_stage LONG, window_s DOUBLE, measured_tok_s DOUBLE, a_tok_s DOUBLE, measured_over_a DOUBLE, us_tok DOUBLE,
   f DOUBLE, r DOUBLE, x DOUBLE
 ) AS
-WITH h AS (SELECT sum(tok_per_s * dt) AS tok FROM atom_v_feed_iv)
-SELECT s.stage AS binding_stage, s.window_s, h.tok / s.window_s AS measured_tok_s, h.tok / s.gpu_s AS a_tok_s,
-  s.f AS measured_over_a, iif(h.tok > 0, 1e6 * s.gpu_s / h.tok, NULL) AS us_tok, s.f, s.r, s.x
-FROM atom_stage_fr s, h WHERE s.gpu_s > 0 AND h.tok IS NOT NULL ORDER BY us_tok DESC LIMIT 1;
+SELECT stage AS binding_stage, window_s, tok / window_s AS measured_tok_s, rate_f1 AS a_tok_s,
+  tok / window_s / rate_f1 AS measured_over_a, us_tok, f, r, x
+FROM atom_cap_stage WHERE rate_f1 IS NOT NULL ORDER BY us_tok DESC LIMIT 1;
 
 -- Per PP stage: GPU ms/step = a + b x tok/step + c x ctx/step over the ok 30 s intervals of
 -- atom.stagefit (unweighted least squares, the head's composition of the same interval, no

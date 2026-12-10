@@ -754,7 +754,7 @@ def _decode(tp, v: Verdict) -> None:
         r["fwd_ms"] = 1000 * r["fwd_share"] / r["fwds_per_s"] if r["fwd_share"] is not None and r["fwds_per_s"] else None
         r["N"] = r["rows_per_s"] / r["batches_per_s"] if r["rows_per_s"] is not None and r["batches_per_s"] else None
     tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
-    beta = _rows(tp, "SELECT beta_ms_per_row FROM atom_decode_slope(0, 64)")[0]["beta_ms_per_row"]
+    beta = _rows(tp, "SELECT beta_ms_per_row FROM atom_decode_slope")[0]["beta_ms_per_row"]
     busy: dict[str, list[float]] = {}
     for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'D*' OR node GLOB 'S*'"):
         busy.setdefault(r["node"], []).append(r["busy_pct"])
@@ -885,8 +885,6 @@ def _ttft(tp, v: Verdict) -> None:
     t = _rows(tp, "SELECT * FROM atom_ttft_split")[0]
     miss = [k for k, x in (("the producer's queue time (atom:request_queue_time_seconds of the prefill server)",
                             t["producer_queue_s"]),
-                           ("the producer's running and finished requests (atom:requests_running, "
-                            "atom:requests_finished_total)", t["producer_running_s"]),
                            ("the decode queue time (atom:request_queue_time_seconds of a decode server)", t["decode_queue_s"]),
                            ("client TTFT (request slices: " + (_cov_status(v, "records") or "none in the window") + ")",
                             t["client_mean_s"])) if x is None]
@@ -903,6 +901,8 @@ def _ttft(tp, v: Verdict) -> None:
     tot = sum(x for x in seg.values() if x is not None)
     client = t["client_mean_s"]
     un = {k: f"not measured (no decode steps: {v.why.get('decode')})" for k, x in seg.items() if x is None}
+    if t["producer_running_s"] is None:
+        un[PR] = "not measured (no atom:requests_running or atom:requests_finished_total of the prefill server)"
     if t["pd_transfer_s"] is None:
         un["P->D transfer"] = ("not measured (no atom:pd_kv_transfer_seconds of a decode server): inside the decode "
                                "queue segment")
@@ -2155,7 +2155,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         un = t.get("unmeasured") or {}
         # an unsplit P->D transfer stays inside the decode queue: the closure is whole without it
         gap = [k for k in un if k != "P->D transfer"]
-        ok = (abs(t["closure"]) <= TH["ttft_closure"] and pq <= pr) if not gap else (False if pq > pr else None)
+        ok = (abs(t["closure"]) <= TH["ttft_closure"] and pq <= pr) if not gap else (False if pr is not None and pq > pr else None)
         C(Criterion("S6", "TTFT", round(t["closure"], 4), t6, ok,
                     "atom_ttft_split (" + ("the tracepoint chains' means" if t["source"] == "tracepoints"
                                           else "queue times, Little") + "; the phase's requests)", "D",

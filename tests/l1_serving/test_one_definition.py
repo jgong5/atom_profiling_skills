@@ -470,6 +470,18 @@ def _fit_trace(path: Path) -> str:
     return str(path)
 
 
+def test_one_definition_capacity_b1_names_a_missing_upstream_wait(tmp_path, tp_bin):
+    """A stage with no upstream-wait part: B1 says R is not measured, not that the full feed is short."""
+    from hostview import capacity, query
+
+    tp = query._tp(_fit_trace(tmp_path / "fit.pftrace"))
+    try:
+        b1 = capacity.ledger(tp, None)["B1"]
+    finally:
+        tp.close()
+    assert b1 == {"measured": False, "why": "R_0 (upstream wait) not measured: no upstream-wait part, X unknown"}
+
+
 @pytest.mark.parametrize("cut", [0.5, 0.999])
 def test_one_definition_capacity_card_reads_the_fit_row(tmp_path, tp_bin, monkeypatch, cut):
     """The card's 30 s pass-time fit is POOR past the fit_r2 row: not at 0.5, and at 0.999 over a fit that
@@ -573,11 +585,13 @@ def test_one_definition_stage_f_is_one_view(tmp_path, tp_bin):
             tp.query(f"INCLUDE PERFETTO MODULE atom.{m}")
         card = {r["stage"]: (r["compute"], r["upstream_wait"]) for r in query._rows(tp, "SELECT * FROM atom_pp_stage")}
         cap = query._rows(tp, "SELECT binding_stage, f, r FROM atom_cap_a")[0]
+        cap_st = {r["stage"]: (r["f"], r["r"]) for r in query._rows(tp, "SELECT * FROM atom_cap_stage")}
         starved = query._rows(tp, "SELECT p_starved FROM atom_agentx_summary")[0]["p_starved"]
     finally:
         tp.close()
     assert card == {0: (pytest.approx(0.6), pytest.approx(0.1)), 1: (pytest.approx(f1), pytest.approx(0.05))}
     assert (cap["binding_stage"], cap["f"], cap["r"]) == (1, pytest.approx(f1), pytest.approx(0.05))
+    assert cap_st == card
     assert starved == pytest.approx(1 - f1)
 
 
@@ -719,6 +733,12 @@ def test_one_definition_the_closed_loop_reads_the_ttft_split(tmp_path, tp_bin):
     assert split["source"] == "little"
     for r in (split, loop):
         assert (r["producer_queue_s"], r["producer_running_s"], r["store_park_s"]) == (pytest.approx(0.5), None, 0.0)
+    # the verdict keeps the split's measured segments and leaves S6 not judged
+    from hostview import verdict
+
+    v = verdict.build(trace)
+    assert (v.ttft["segments"][verdict.PQ], v.ttft["segments"][verdict.PR]) == (pytest.approx(0.5), None)
+    assert next(c for c in v.criteria if c.id == "S6").passed is None
 
 
 def _decode_trace(path: Path, forward: bool, lo: int = 64, step: int = 4) -> str:
@@ -754,7 +774,7 @@ def test_one_definition_capacity_reads_the_decode_slope(tmp_path, tp_bin):
     trace = _decode_trace(tmp_path / "dec.pftrace", forward=True)
     dm = _decode_model(trace)
     assert dm["slope_ms_per_row"] == pytest.approx(0.05) == verdict.build(trace).decode[0]["beta_ms_per_row"]
-    assert dm["slope_source"] == "TP rank 0's forward"
+    assert dm["slope_source"] == "TP rank 0's forward" and dm["r_batch_step"] == pytest.approx(1.0)
 
 
 def test_one_definition_capacity_falls_back_to_the_wall_slope(tmp_path, tp_bin):

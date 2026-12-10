@@ -2278,10 +2278,10 @@ one number two meanings. Low confidence (below).
 card, verdict, capacity and compare: stage F and R over each stage's own
 measured intervals (`stages.sql: atom_stage_fr`, replacing
 `verdict._producer`'s sums, `capacity.sql: atom_cap_stage` and
-`pp.sql: atom_pp_stage`'s own); the decode slope
-`decode_bins.sql: atom_decode_slope`, which capacity's upper-batch fit
-reads through a start-share parameter and the verdict with a 64-row
-floor (a min-batch parameter); the TTFT split
+`pp.sql: atom_pp_stage`'s own; `atom_cap_stage` reads it); the decode
+slope `decode_bins.sql: atom_decode_slope_from`, which capacity's
+upper-batch fit reads through a start-share parameter and the verdict
+through `atom_decode_slope` (its 64-row floor); the TTFT split
 `tp_summary.sql: atom_ttft_split` (the tracepoint chain when present, else
 Little's law over the queue counters, over the phase's requests); the
 degraded hand-off minutes `agentx.sql: atom_agentx_degraded_minute` beside
