@@ -2,9 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""AIPerf's log lines, read by the L1 serving and sysprof skills (stdlib only). L1 imports this file by path;
-sysprof ships a byte-identical copy, ``skills/sysprof/src/atom/sysprof/aiperf_log.py``, so its src tree stands alone
-(a sysprof test keeps the two equal: change both).
+"""AIPerf's log lines, read by the L1 serving skill and its host view (stdlib only); both import this file by path.
 
 AIPerf writes each record twice: to ``logs/aiperf.log`` in its artifact dir as ``YYYY-mm-dd HH:MM:SS.mmm -
 <logger> - <LEVEL> - <message>``, and to the console, which callers tee, as ``HH:MM:SS.mmm <LEVEL> <message>

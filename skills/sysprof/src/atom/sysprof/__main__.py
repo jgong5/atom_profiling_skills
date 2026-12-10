@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2026 ATOM Project Contributors
-
-import sys
-
-from atom.sysprof.cli import main
-
-sys.exit(main())

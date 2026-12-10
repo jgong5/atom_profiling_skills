@@ -1,0 +1,359 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""SQL views on a synthetic trace: the inline reply wait of ATOM main's call_func (class rule 22,
+the PP head replay's reply state), sends in a runner (atom.pdsend on any role; their queue and write
+from the ROCm/ATOM#4348 tracepoints when the trace has them, else not measured, in the pd-send
+views, the card's P->D rows and the hold) and the card's span-target rows."""
+
+import pytest
+
+S, MS = 1_000_000_000, 1_000_000
+T0 = 1_800_000_000 * S
+PASSES, SENDS = 400, 100
+QUEUE_MS, STUCK_QUEUE_MS = 2, 30  # tracepoint queue (pd.submit -> pd.exec) of a send, of the stuck one
+NEEDS = "not measured: needs ROCm/ATOM#4348 tracepoints or ROCm/ATOM#4369 pd_send_phase_seconds"
+
+
+def _targets(sp, role: str, process: str, absent: list[tuple[str, str, str]], unused: int) -> dict:
+    """The exporter's instant args for one process: span_target_summary of a drain header with 40
+    armed targets, the absent (label, module, qualname) ones and `unused` in a module never imported."""
+    missing = [{"fid": 100 + i, "module": m, "qualname": q, "label": lb, "why": "not found in its module"}
+               for i, (lb, m, q) in enumerate(absent)]
+    missing += [{"fid": 200 + i, "module": "atom.y", "qualname": f"Y.u{i}", "label": f"u{i}", "why": "module not imported"}
+                for i in range(unused)]
+    meta = {"targets": [{"fid": i, "label": f"t{i}"} for i in range(40)], "missing": missing, "missing_n": len(missing)}
+    return {"process": process, "role": role, **sp.load("hostview.export.process").span_target_summary(meta)}
+
+
+def _notes(w, listener: int, sender: int, j: int, t: int, dur: int, queue_ms: int) -> None:
+    """One send's tracepoints as the exporter writes them (category tp): pd.submit on the listener queue_ms
+    before the send, pd.exec as its worker starts it (inside pd.xfer), pd.done (ok) as it ends."""
+    def note(track, ts, name, kind, b):
+        w.instant(track, ts, name, {"tp": kind, "a": 5000 + j, "b": b, "instance": 77}, category="tp")
+
+    note(listener, t - queue_ms * MS, "pd.submit", 8, 8)
+    note(sender, t + MS // 10, "pd.exec", 9, 8)
+    note(sender, t + dur - MS // 10, "pd.done", 10, 1)
+
+
+def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
+    """A PP head (a pass every 20 ms: a forward RPC waiting 7 ms for its reply, then a connector RPC
+    that does not wait) and a stage-0 runner sending P->D from a worker thread; split_reply: the
+    wait is its own dispatch.reply_wait span (an older catalog), else inline in dispatch.rpc; tp: the
+    sends' tracepoints too."""
+    writer = sp.load("hostview.trace.writer")
+    w = writer.TraceWriter(str(path))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    head_name, runner_name = "N0 · EngineCore_PP0 (head)", "N0 · TP0 (stage 0)"
+    head = w.process(1000, head_name, ["node=N0", "role=pp_head", "title=ATOM::EngineCore_PP0", "pid=1000", "stage=0"], 10)
+    hm = w.thread(head, 1000, 1000, "MainThread")
+    for i in range(PASSES):
+        t = T0 + S // 10 + i * 20 * MS
+        w.slice(hm, t, 10 * MS, "head.step")
+        w.slice(hm, t + MS, 8 * MS, "dispatch.rpc", {"cpu_ms": 1.0, "offcpu_ms": 7.0, "wait": 1})
+        w.slice(hm, t + MS, MS // 2, "dispatch.rpc_encode")
+        w.slice(hm, t + 3 * MS // 2, MS // 2, "dispatch.rpc_enqueue")
+        if split_reply:
+            w.slice(hm, t + 2 * MS, 7 * MS, "dispatch.reply_wait")
+        w.slice(hm, t + 9 * MS + MS // 5, 3 * MS // 10, "dispatch.rpc", {"cpu_ms": 0.3, "offcpu_ms": 0.0, "wait": 0})
+    runner = w.process(1001, runner_name, ["node=N0", "role=runner", "title=ATOM::TP0", "pid=1001", "stage=0", "rank=0"], 40)
+    w.thread(runner, 1001, 1001, "MainThread")
+    sender = w.thread(runner, 1001, 1002, "pd-send-worker_0")
+    listener = w.thread(runner, 1001, 1003, "mooncake-listener")
+    for j in range(SENDS):
+        t = T0 + S // 10 + j * 50 * MS
+        w.slice(sender, t, 4 * MS, "pd.xfer", {"cpu_ms": 1.0, "offcpu_ms": 3.0})
+        w.slice(sender, t + MS // 10, 35 * MS // 10, "pd.staged")
+        w.slice(sender, t + MS // 5, 3 * MS, "pd.slot")
+        w.slice(sender, t + 3 * MS // 10, MS, "pd.build")
+        w.slice(sender, t + 3 * MS // 2, 3 * MS // 2, "pd.rdma", {"cpu_ms": 0.5, "offcpu_ms": 1.0})
+        if tp:
+            _notes(w, listener, sender, j, t, 4 * MS, QUEUE_MS)
+    # one stuck send (>= 50 ms, >= 5x the p90): a stall event, its queue wait not measured in a runner
+    stuck = T0 + S // 10 + SENDS * 50 * MS
+    w.slice(sender, stuck, 80 * MS, "pd.xfer", {"cpu_ms": 1.0, "offcpu_ms": 79.0})
+    if tp:
+        _notes(w, listener, sender, SENDS, stuck, 80 * MS, STUCK_QUEUE_MS)
+    w.instant(lane, T0, "sysprof.span targets",
+              _targets(sp, "pp_head", head_name, [("x.a", "atom.x", "X.a"), ("x.b", "atom.x", "X.b")], 6))
+    w.instant(lane, T0, "sysprof.span targets", _targets(sp, "runner", runner_name, [], 12))
+    w.close()
+    return str(path)
+
+
+@pytest.fixture(params=[False, True], ids=["inline_reply", "split_reply"])
+def views(request, sp, tp_bin, tmp_path):
+    cli = sp.load("hostview.cli")
+    tp = cli._tp(_trace(sp, tmp_path / "t.pftrace", request.param))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        yield request.param, lambda sql: cli._rows(tp, sql)
+    finally:
+        tp.close()
+
+
+def test_reply_wait_inside_call_func(views):
+    split, q = views
+    assert q("SELECT class FROM _atom_name_class WHERE name = 'dispatch.rpc'")[0]["class"] == (
+        "host" if split else "compute_wait")
+    head = q("SELECT compute_wait, host FROM atom_loop_split WHERE role = 'pp_head'")[0]
+    assert head["compute_wait"] == pytest.approx(PASSES * 7 * MS / (10 * S), rel=1e-6)  # the wait span, or rule 22
+    reply = q("SELECT count(*) AS n, sum(dur) AS d FROM _atom_hr_hreply")[0]
+    assert (reply["n"], reply["d"]) == (PASSES, PASSES * 7 * MS)  # the waiting RPCs only (arg wait)
+    stand_in = q("SELECT count(*) AS n FROM _atom_hr_hs WHERE name = 'dispatch.rpc (reply wait)'")[0]["n"]
+    assert stand_in == (0 if split else PASSES)
+    dispatch = q("SELECT value FROM atom_card WHERE item = 'head: dispatch (下发) share'")
+    # the wait is no dispatch work: 33% of the window in dispatch.rpc is 5% once its reply wait is out
+    assert [r["value"][:20] for r in dispatch] == (["dispatch* spans 33% "] if split else [])
+
+
+def test_pdsend_reads_a_runners_sends(views):
+    _split, q = views
+    s = q("SELECT role, sends, workers, queue_mean_ms FROM atom_pd_send_summary")
+    assert s == [{"role": "runner", "sends": SENDS + 1, "workers": 1, "queue_mean_ms": None}]
+    steps = {r["step"] for r in q("SELECT step FROM atom_pd_xfer_steps")}
+    assert {"pd.staged", "pd.slot", "pd.build", "pd.rdma", "pd.xfer (untimed)"} <= steps
+    assert q("SELECT sends, pd_send_processes FROM atom_pd_detail_inputs")[0] == {"sends": SENDS + 1, "pd_send_processes": 1}
+    row = q("SELECT item, value FROM atom_card WHERE section = 'pd-send (spans)' AND ord = 1400")[0]
+    assert row["item"] == "TP0 (stage 0) (sends in the runner)"
+    runner = f"{NEEDS} (sends in the runner: no listener span)"
+    assert f" · queue wait {runner} · 1 workers" in row["value"] and " · write " not in row["value"]
+    assert q("SELECT queue_source, write_mean_ms, queue_status FROM atom_pd_send_summary") == [
+        {"queue_source": None, "write_mean_ms": None, "queue_status": runner}]
+    # no silent zero for the queue in the deep dive, its stall rows and finding 43 either
+    detail = {r["item"]: r for r in q("SELECT item, value, note FROM atom_card WHERE section = 'pd-send detail'")}
+    assert detail["TP0 (stage 0): send wall"]["note"].endswith(f"; queue wait {runner}")
+    stalls = [r["value"] for k, r in detail.items() if k.startswith("stall at +")]
+    per_send = "queue wait not measured (no queue on these sends: needs ROCm/ATOM#4348 tracepoints)"
+    assert len(stalls) == 1 and f": {per_send}; cause: " in stalls[0]
+    f43 = q("SELECT value FROM atom_card WHERE section = 'finding' AND ord = 43")
+    assert len(f43) == 1 and f"; {per_send}; likely cause: " in f43[0]["value"]
+    assert q("SELECT status, reason FROM atom_hold_status WHERE part = 'hand-off steps (spans)'") == [
+        {"status": "not measured", "reason": "sends run in the runner (ATOM_PD_SEND_PROCESS=0): no listener or report spans there"}]
+    # the card's P->D section and the hold say why, never a 0
+    pd = q("SELECT item, value, note FROM atom_card WHERE section = 'P->D send'")
+    assert pd == [{"item": "queue / write per send", "value": "not measured",
+                   "note": f"{NEEDS}; atom:pd_send_phase_seconds not in the trace"}]
+    hold = {r["ord"]: r for r in q("SELECT ord, part, ms, source, note FROM atom_hold_split WHERE node = 'N0'")}
+    no_rel = "not measured (sends run in the runner (ATOM_PD_SEND_PROCESS=0): no pd.listen.release span there)"
+    assert sorted(hold) == [10, 11, 23] and hold[11]["ms"] is None
+    assert hold[11]["note"] == f"{NEEDS} ({SENDS + 1} sends, none with a queue wait)"
+    assert hold[10]["note"] == hold[23]["note"] == no_rel and hold[10]["ms"] is hold[23]["ms"] is None
+    card = {r["item"]: r for r in q("SELECT item, value, note FROM atom_card WHERE section = 'hand-off hold'")}
+    assert card["B  write request -> send done (each send, all stages)"]["value"] == "not measured"
+
+
+@pytest.fixture
+def tp_views(sp, tp_bin, tmp_path):
+    cli = sp.load("hostview.cli")
+    tp = cli._tp(_trace(sp, tmp_path / "t.pftrace", False, tp=True))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        yield lambda sql: cli._rows(tp, sql)
+    finally:
+        tp.close()
+
+
+def test_a_runners_sends_take_queue_and_write_from_the_tracepoints(tp_views):
+    q = tp_views
+    x = q("SELECT queue_source, count(*) AS n, min(queue_ms) AS lo, max(queue_ms) AS hi, max(write_ms) AS w "
+          "FROM atom_pd_xfer GROUP BY queue_source")
+    assert x == [{"queue_source": "tracepoints", "n": SENDS + 1, "lo": pytest.approx(QUEUE_MS + 0.1),
+                  "hi": pytest.approx(STUCK_QUEUE_MS + 0.1), "w": pytest.approx(79.8)}]
+    (s,) = q("SELECT * FROM atom_pd_send_summary")
+    queue = (SENDS * QUEUE_MS + STUCK_QUEUE_MS) / (SENDS + 1) + 0.1  # 2.38
+    write = (SENDS * 3.8 + 79.8) / (SENDS + 1)  # exec -> done less no ready wait, 4.55
+    assert (s["queue_source"], s["queued_sends"]) == ("tracepoints", SENDS + 1)
+    assert s["queue_mean_ms"] == pytest.approx(queue) and s["queue_p90_ms"] == pytest.approx(QUEUE_MS + 0.1)
+    assert s["write_mean_ms"] == pytest.approx(write) and s["write_p90_ms"] == pytest.approx(3.8)
+    assert s["queue_status"] == "present (ROCm/ATOM#4348 tracepoints: pd.submit -> pd.exec, atom_pd_send_exact)"
+    row = q("SELECT value, note FROM atom_card WHERE section = 'pd-send (spans)' AND ord = 1400")[0]
+    assert " · queue wait 2.4 ms (p90 2.1) (tracepoints) · write 4.6 ms (p90 3.8, tracepoints) · " in row["value"]
+    assert row["note"].endswith("; queue present (ROCm/ATOM#4348 tracepoints: pd.submit -> pd.exec, atom_pd_send_exact)")
+    detail = {r["item"]: r for r in q("SELECT item, value, note FROM atom_card WHERE section = 'pd-send detail'")}
+    vs = (SENDS * (QUEUE_MS + 0.1) + STUCK_QUEUE_MS + 0.1) / (SENDS * 4 + 80)  # 0.50
+    assert detail["TP0 (stage 0): send wall"]["note"].endswith(f"; queue wait {vs:.2f}x the send wall (tracepoints)")
+    stalls = [r["value"] for k, r in detail.items() if k.startswith("stall at +")]
+    assert len(stalls) == 1 and "queue max 30 ms, 0 sends queued >= 100 ms" in stalls[0]
+    # the card's P->D section: each stage's sends from the tracepoints, the engine's phases being absent
+    pd = q("SELECT item, value, note FROM atom_card WHERE section = 'P->D send'")
+    assert [(r["item"], r["value"]) for r in pd] == [("N0 stage 0", "queue 2 ms · write 4.6 ms (tracepoints, mean per send)")]
+    assert pd[0]["note"].startswith(f"{SENDS + 1} sends ({SENDS + 1} paired, 0 failed); queue = pd.submit -> pd.exec")
+    assert not q("SELECT 1 FROM atom_card WHERE section = 'finding' AND ord = 41")  # finding 53 judges the exact queue
+    # the hold's B: the tracepoints' queue + the pd.xfer wall, per send
+    (b,) = q("SELECT ms, source, note FROM atom_hold_split WHERE node = 'N0' AND ord = 11")
+    assert b["ms"] == pytest.approx((SENDS * (QUEUE_MS + 4) + STUCK_QUEUE_MS + 80) / (SENDS + 1) + 0.1)
+    assert b["source"] == "spans + ROCm/ATOM#4348 tracepoints (queue), profiling window"
+    assert b["note"] == "pd.xfer queue + write per send (M); the last of a request's sends is later"
+
+
+def test_card_span_target_rows(views):
+    _split, q = views
+    rows = {r["item"]: r for r in q("SELECT item, value, note FROM atom_card WHERE section = 'span targets (hook)'")}
+    head, runner = rows["pp_head (1 process)"], rows["runner (1 process)"]
+    assert head["value"] == "8 of 48 missing: 2 absent from this ATOM build, 6 in modules never imported"
+    assert head["note"].startswith("not expected: the catalog does not match this ATOM build")
+    assert head["note"].endswith("x.a (atom.x:X.a), x.b (atom.x:X.b)")
+    assert runner["value"] == "12 of 52 missing: 0 absent from this ATOM build, 12 in modules never imported"
+    assert runner["note"] == "expected on this ATOM build"
+
+
+def _loads_trace(sp, path) -> str:
+    """A stage-1 runner that starts Store loads (kv.start_load spans), and nothing else."""
+    writer = sp.load("hostview.trace.writer")
+    w = writer.TraceWriter(str(path))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    runner = w.process(1001, "N0 · TP0 (stage 1)", ["node=N0", "role=runner", "title=ATOM::TP0", "pid=1001", "stage=1", "rank=0"], 40)
+    th = w.thread(runner, 1001, 1003, "load-ahead")
+    for j in range(5):
+        w.slice(th, T0 + S + j * 100 * MS, MS, "kv.start_load")
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("overlay", [False, True], ids=["no_overlay", "overlay"])
+def test_overlay_rows_say_when_no_overlay_names_them(sp, tp_bin, tmp_path, monkeypatch, overlay):
+    """The rows a site's overlay names (the thread sending Store loads ahead) print 'not measured (no overlay on this
+    engine build)' without one, and read 'measured' with one."""
+    if overlay:
+        pkg = tmp_path / "ov" / "atom_overlay"
+        pkg.mkdir(parents=True)
+        (pkg / "patterns.sql").write_text(
+            "CREATE PERFETTO TABLE atom_overlay_pattern(module STRING, kind STRING, pattern STRING) AS\n"
+            "SELECT 'storeload' AS module, 'ahead thread' AS kind, '*-ahead' AS pattern;\n")
+        monkeypatch.setenv("ATOM_SYSPROF_OVERLAY", str(tmp_path / "ov"))
+    else:
+        monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
+    cli = sp.load("hostview.cli")
+    tp = cli._tp(_loads_trace(sp, tmp_path / "loads.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        st = cli._rows(tp, "SELECT part, status, reason FROM atom_storeload_status WHERE part GLOB '*(overlay)'")
+        card = cli._rows(tp, "SELECT value, note FROM atom_card WHERE section = 'Store load' AND item = 'loads sent ahead (overlay)'")
+        lag = cli._rows(tp, "SELECT DISTINCT part FROM _atom_sl_lag WHERE part GLOB 'publish -> start*'")
+    finally:
+        tp.close()
+    if overlay:
+        assert st == [{"part": "loads sent ahead (overlay)", "status": "measured", "reason": None}] and card == []
+        assert lag == [{"part": "publish -> start (sent ahead)"}]
+        return
+    why = ("no overlay on this engine build: no atom_overlay_pattern (storeload, ahead thread) names the thread that "
+           "sends loads ahead (ATOM main sends them with the batch metadata), so publish -> start is not split")
+    assert st == [{"part": "loads sent ahead (overlay)", "status": "not measured", "reason": why}]
+    assert card == [{"value": "not measured", "note": why}]
+
+
+def _deployment_trace(sp, path) -> str:
+    """Node S0-a with two aggregated servers (keys S0-a/srv0, S0-a/srv1) and node P-b with a decode keyed P-b/d0,
+    each node with its KFD and node memory processes; coverage: no prefill server, no Store."""
+    writer, cov = sp.load("hostview.trace.writer"), sp.load("hostview.coverage")
+    w = writer.TraceWriter(str(path))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    for k, node in enumerate(("S0-a", "P-b")):
+        kfd = w.process(100 + k, f"{node} · kfd", [f"node={node}"], 10 + k)
+        w.slice(w.track(kfd, "kfd telemetry"), T0, 10 * S, "kfd sampler")
+        mem = w.process(200 + k, f"{node} · node memory (kernel)", [f"node={node}"], 20 + k)
+        w.counter(w.counter_track(mem, "compaction stalls/s", "1/s"), T0, 0.0)
+    for k, key in enumerate(("S0-a/srv0", "S0-a/srv1", "P-b/d0")):
+        up = w.process(300 + k, f"{key} · decode engine (engine metrics)", [f"node={key}"], 30 + k)
+        w.counter(w.counter_track(up, "decode steps/s", "1/s"), T0, 10.0)
+    cov.write(w, lane, T0, {"pp-stage": "not applicable: no prefill server in the deployment",
+                            "store lookups srv0": "not applicable: no Store in the deployment"})
+    w.close()
+    return str(path)
+
+
+def test_health_and_the_card_read_the_deployments_nodes(sp, tp_bin, tmp_path):
+    """KFD and node memory are a node's: a server key <node>/<server> is its node's, and an aggregated node (S<i>) is
+    read too. The card's producer, hand-off and Store sections read not applicable where the deployment has none."""
+    cli = sp.load("hostview.cli")
+    tp = cli._tp(_deployment_trace(sp, tmp_path / "d.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.health")
+        rec = cli._rows(tp, "SELECT node, kfd, kfd_sampled_s, memory FROM atom_health_recorded ORDER BY node")
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        card = cli._rows(tp, "SELECT section, item, value, note FROM atom_card WHERE section IN ('capacity', "
+                             "'hand-off hold', 'PP head (replay)', 'Store load')")
+    finally:
+        tp.close()
+    assert rec == [{"node": "P-b", "kfd": 1, "kfd_sampled_s": 10.0, "memory": 1},
+                   {"node": "S0-a", "kfd": 1, "kfd_sampled_s": 10.0, "memory": 1}]
+    assert {r["section"] for r in card} == {"capacity", "hand-off hold", "PP head (replay)", "Store load"}
+    for r in card:
+        want = "no Store in the deployment" if r["section"] == "Store load" else "no prefill server in the deployment"
+        assert (r["value"], r["note"]) == ("not applicable", f"not applicable: {want}"), r
+
+
+def test_the_hold_names_the_absent_gauge_when_requests_finish(sp, tp_bin, tmp_path):
+    """A producer whose scheduler finishes requests but exports neither the deferred-free gauge nor its legs: the
+    hold reads not measured naming both metrics, never 'no finished requests'."""
+    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    w = writer.TraceWriter(str(tmp_path / "h.pftrace"))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    tr = w.counter_track(w.process(100, "P-b · scheduler (engine metrics)", ["node=P-b"], 10), "requests finished/s")
+    for k in range(-1, 12):
+        w.counter(tr, T0 + k * S, 20.0)
+    w.close()
+    tp = cli._tp(str(tmp_path / "h.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.hold")
+        (row,) = cli._rows(tp, "SELECT status, reason FROM atom_hold_status "
+                               "WHERE part = 'hold per finished request (engine metrics)'")
+    finally:
+        tp.close()
+    assert row == {"status": "not measured", "reason": "no requests_deferred_free gauge (atom:requests_deferred_free) "
+                   "and no deferred free held leg=* tracks (atom:requests_deferred_free_seconds_total, "
+                   "ROCm/ATOM#4369 (open))"}
+
+
+def test_router_health_burst_seconds_need_a_run_queue(sp, tp_bin, tmp_path):
+    """No run-queue series (no sched CSV): the router / client health row's run-queue burst seconds read n/a, not 0."""
+    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    w = writer.TraceWriter(str(tmp_path / "r.pftrace"))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    tr = w.counter_track(w.process(100, "P-b · router / client health", ["node=P-b"], 10), "requests started/s")
+    for k in range(10):
+        w.counter(tr, T0 + k * S, 5.0)
+    w.close()
+    tp = cli._tp(str(tmp_path / "r.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        (row,) = cli._rows(tp, "SELECT note FROM atom_card WHERE section = 'router / client health' AND item GLOB 'window (*'")
+    finally:
+        tp.close()
+    assert "run-queue max router / API server / client n/a / n/a / n/a ms (n/a burst s)" in row["note"]
+
+
+def test_the_hold_names_an_absent_finished_rate(sp, tp_bin, tmp_path):
+    """A scheduler with the deferred-free gauge but no requests finished/s track: the hold names the absent metric,
+    never 'no finished requests in the window'."""
+    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    w = writer.TraceWriter(str(tmp_path / "f.pftrace"))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    tr = w.counter_track(w.process(100, "P-b · scheduler (engine metrics)", ["node=P-b"], 10), "requests_deferred_free")
+    for k in range(-1, 12):
+        w.counter(tr, T0 + k * S, 3.0)
+    w.close()
+    tp = cli._tp(str(tmp_path / "f.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.hold")
+        (row,) = cli._rows(tp, "SELECT status, reason FROM atom_hold_status "
+                               "WHERE part = 'hold per finished request (engine metrics)'")
+    finally:
+        tp.close()
+    assert row == {"status": "not measured",
+                   "reason": "no requests finished/s track (atom:requests_finished_total absent from the scrape)"}
