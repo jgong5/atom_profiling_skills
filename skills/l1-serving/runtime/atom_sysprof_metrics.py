@@ -51,10 +51,11 @@ if _runtime not in sys.path:
 
 import daemon  # noqa: E402
 
-KEEP_VERSION = "atom.sysprof.keep/1"
+KEEP_VERSION = "atom.sysprof.keep/2"
 KINDS = ("atom", "router", "mooncake")
 PREFIXES = {"atom": ("atom:", "mesh_"), "router": ("atom:", "mesh_"), "mooncake": ("master_",)}
-BUCKET_FAMILIES = ("atom:pd_send_phase_seconds", "atom:pd_kv_transfer_seconds", "atom:request_queue_time_seconds")
+BUCKET_FAMILIES = ("atom:pd_send_phase_seconds", "atom:pd_kv_transfer_seconds", "atom:request_queue_time_seconds",
+                   "atom:time_to_first_token_seconds", "atom:inter_token_latency_seconds", "mesh_router_ttft_seconds")
 SAMPLE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+-?\d+)?\s*")
 NAME = re.compile(r"[\w.:-]+")
 MAX_BYTES = 64 << 20
