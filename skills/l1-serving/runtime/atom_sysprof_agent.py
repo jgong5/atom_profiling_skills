@@ -61,6 +61,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 RUNTIME = Path(os.path.abspath(__file__)).parent
 MARKER = "ATOM_SYSPROF_RUN"  # the run marker in every launched process's environ, for teardown
@@ -1210,51 +1211,100 @@ def cmd_stop_run(a) -> dict:
 
 
 # -- observers and the collector -------------------------------------------------------------------------------
+class Observer(NamedTuple):
+    """One out-of-process recorder, a script beside the agent. scope: where it runs -- "host" (each host, or each
+    node when node telemetry runs per container), "load" (the load node), "node" (each server node) or "collector"
+    (started by the collector, its options added to the collector's); spans_only: it runs in span mode only;
+    option: the agent option that asks for it; argv, stop file and log (or the dir of its per-process logs): from the
+    agent's options, which the recorder fills from the spec."""
+
+    name: str
+    script: str
+    scope: str
+    spans_only: bool
+    option: str
+    argv: Callable[[argparse.Namespace], list[str]]
+    stop_file: Callable[[argparse.Namespace], Path]
+    log: Callable[[argparse.Namespace], Path]
+
+
+def node_dir(a) -> Path:
+    return a.run / "sysprof" / check_name(a.node, "node")
+
+
+def node_argv(a) -> list[str]:
+    return ["--out", str(a.run / "telemetry"), "--host", a.host, "--proc", str(a.proc), "--sys", str(a.sys),
+            *(["--title-prefix", a.title_prefix] if a.title_prefix else []),
+            *(["--watch", a.watch] if a.watch else []), *(["--no-gpuclk"] if a.no_gpuclk else [])]
+
+
+def scrape_argv(a) -> list[str]:
+    if not a.target:
+        raise Fail("observers-start --scrape: --target name=url")
+    return ["--out", str(a.run / "telemetry" / "scrape.jsonl"), "--interval", str(a.interval),
+            *(x for t in a.target for x in ("--target", t)), *(["--mooncake"] if a.mooncake else [])]
+
+
+def collector_argv(a) -> list[str]:
+    return ["--out", str(node_dir(a)), "--spans-dir", str(a.spans_dir or node_dir(a) / "spans"),
+            "--cpu-period", str(a.cpu_period), "--max-austin", str(a.max_austin), "--stop-timeout", str(a.stop_timeout),
+            *(["--rates", a.rates] if a.rates else []), *(["--duration", str(a.duration)] if a.duration else []),
+            *(["--host", a.host] if a.host else [])]
+
+
+def collector_log(a) -> Path:
+    return a.run / "points" / check_name(a.point, "point") / f"collect-{a.node}.log" if a.point else (
+        node_dir(a) / "collect.log")
+
+
+OBSERVERS = (
+    Observer("node", "atom_sysprof_node.py", "host", False, "node_sampler", node_argv,
+             stop_file=lambda a: a.run / "telemetry" / f"STOP-node-{a.host}",
+             log=lambda a: a.run / "telemetry" / f"node-{a.host}.log"),
+    Observer("scrape", "atom_sysprof_metrics.py", "load", False, "scrape", scrape_argv,
+             stop_file=lambda a: a.run / "telemetry" / "STOP-scrape", log=lambda a: a.run / "telemetry" / "scrape.log"),
+    Observer("collector", "atom_sysprof_collector.py", "node", False, "node", collector_argv,
+             stop_file=lambda a: node_dir(a) / "STOP", log=collector_log),
+    Observer("austin", "austin_tap.py", "collector", True, "austin",
+             lambda a: ["--austin", a.austin, "--tap", str(RUNTIME / "austin_tap.py")],
+             stop_file=lambda a: node_dir(a) / "STOP", log=lambda a: node_dir(a) / "samples"),
+)
+OBSERVER = {o.name: o for o in OBSERVERS}
+
+
 def observers_path(a) -> Path:
     return a.run / "agent" / f"observers-{check_name(a.host, 'host')}.json"
 
 
+def clear_stop_file(stop_file: Path) -> None:
+    try:
+        stop_file.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise Fail(f"cannot remove the last {stop_file} ({e.strerror or e}): written by another identity?") from None
+
+
 def cmd_observers_start(a) -> dict:
     P = Proc(a.proc)
-    tel = a.run / "telemetry"
     rec_path = observers_path(a)
     rec = load(rec_path) or {}
-    started = {}
-    plan = []
-    if a.node_sampler:
-        argv = ["--out", str(tel), "--stop-file", str(tel / f"STOP-node-{a.host}"), "--host", a.host]
-        argv += ["--title-prefix", a.title_prefix] if a.title_prefix else []
-        argv += ["--watch", a.watch] if a.watch else []
-        argv += ["--no-gpuclk"] if a.no_gpuclk else []
-        plan.append(("node", "atom_sysprof_node.py", argv, tel / f"STOP-node-{a.host}", tel / f"node-{a.host}.log"))
-    if a.scrape:
-        if not (a.targets or a.target):
-            raise Fail("observers-start --scrape: --targets FILE or --target name=url")
-        argv = ["--out", str(tel / "scrape.jsonl"), "--stop-file", str(tel / "STOP-scrape"),
-                "--interval", str(a.interval)]
-        argv += ["--targets", str(a.targets)] if a.targets else []
-        for t in a.target:
-            argv += ["--target", t]
-        argv += ["--mooncake"] if a.mooncake else []
-        plan.append(("scrape", "atom_sysprof_metrics.py", argv, tel / "STOP-scrape", tel / "scrape.log"))
+    plan = [o for o in OBSERVERS if o.scope in ("host", "load") and getattr(a, o.option)]
     if not plan:
         raise Fail("observers-start: --node-sampler and/or --scrape")
-    for kind, script, argv, stop_file, log in plan:
-        old = rec.get(kind)
+    argvs = [o.argv(a) for o in plan]  # each refusal before anything starts
+    started = {}
+    for o, argv in zip(plan, argvs):
+        old = rec.get(o.name)
         if old and ours(old, P) and P.alive(old["pid"], old["start_ticks"]):
-            raise Fail(f"the {kind} observer of {a.host} already runs: pid {old['pid']}")
-        if not (RUNTIME / script).is_file():
-            raise Fail(f"no {script} beside the agent ({RUNTIME})")
-        try:
-            stop_file.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            raise Fail(f"cannot remove {stop_file} ({e.strerror or e}): written by another identity?") from None
-        duration = ["--duration", str(a.duration)] if a.duration else []
-        got = spawn([sys.executable, "-I", str(RUNTIME / script), *argv, *duration], log, P)
+            raise Fail(f"the {o.name} observer of {a.host} already runs: pid {old['pid']}")
+        if not (RUNTIME / o.script).is_file():
+            raise Fail(f"no {o.script} beside the agent ({RUNTIME})")
+        stop_file = o.stop_file(a)
+        clear_stop_file(stop_file)
+        got = spawn([sys.executable, "-I", str(RUNTIME / o.script), *argv, "--stop-file", str(stop_file)], o.log(a), P)
         rc = exited_at_once(got.pop("_popen"), a.settle)
-        started[kind] = {**got, "stop_file": str(stop_file), **({"exited": rc} if rc is not None else {})}
+        started[o.name] = {**got, "stop_file": str(stop_file), **({"exited": rc} if rc is not None else {})}
     rec.update(started)
     save_record(rec_path, rec)
     out = {"host": a.host, "started": started}
@@ -1278,7 +1328,7 @@ def cmd_observers_stop(a) -> dict:
     P = Proc(a.proc)
     rec = load(observers_path(a)) or {}
     out, ok = {}, True
-    for kind in ("scrape", "node"):
+    for kind in [o.name for o in reversed(OBSERVERS) if o.scope in ("host", "load")]:
         r = rec.get(kind)
         if not r:
             continue
@@ -1323,7 +1373,8 @@ def snapshot_live(d: dict | None, watch: dict, path: str, t0: float, stale: floa
 
 def cmd_collect_start(a) -> dict:
     P = Proc(a.proc)
-    nd = a.run / "sysprof" / check_name(a.node, "node")
+    col, aus = OBSERVER["collector"], OBSERVER["austin"]
+    nd = node_dir(a)
     nd.mkdir(parents=True, exist_ok=True)
     rec_path = collect_path(a)
     old = load(rec_path)
@@ -1334,21 +1385,11 @@ def cmd_collect_start(a) -> dict:
         raise Fail(f"{nd}/collector.json says running with a fresh snapshot: another collector writes there")
     if not a.spans_dir:
         (nd / "spans").mkdir(exist_ok=True)
-    stop_file = nd / "STOP"
-    try:
-        stop_file.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        raise Fail(f"cannot remove the last {stop_file} ({e.strerror or e}): written by another identity?") from None
-    argv = [sys.executable, "-I", str(RUNTIME / "atom_sysprof_collector.py"), "--out", str(nd),
-            "--spans-dir", str(a.spans_dir or nd / "spans"), "--stop-file", str(stop_file),
-            "--cpu-period", str(a.cpu_period), "--max-austin", str(a.max_austin), "--stop-timeout", str(a.stop_timeout)]
-    argv += ["--rates", a.rates] if a.rates else []
-    argv += ["--duration", str(a.duration)] if a.duration else []
-    argv += ["--host", a.host] if a.host else []
+    stop_file = col.stop_file(a)
+    clear_stop_file(stop_file)
+    argv = [sys.executable, "-I", str(RUNTIME / col.script), *col.argv(a), "--stop-file", str(stop_file)]
     austin = {"status": "not configured"}
-    if a.austin:
+    if getattr(a, aus.option):
         try:
             r = subprocess.run([a.austin, "-V"], capture_output=True, text=True, timeout=10, check=False)
             text = (r.stdout + r.stderr).strip().splitlines()
@@ -1357,10 +1398,10 @@ def cmd_collect_start(a) -> dict:
         except (OSError, subprocess.TimeoutExpired) as e:
             austin = {"status": f"failed: {getattr(e, 'strerror', None) or e}"}
         if austin["status"] == "on":
-            argv += ["--austin", a.austin, "--tap", str(RUNTIME / "austin_tap.py")]
+            argv += aus.argv(a)
     if austin["status"] != "on":  # no stacks: spans and /proc only
         austin["text"] = f"not measured: no stack samples (austin {austin['status']})"
-    log = a.run / "points" / check_name(a.point, "point") / f"collect-{a.node}.log" if a.point else nd / "collect.log"
+    log = col.log(a)
     rec = spawn(argv, log, P)
     rc = exited_at_once(rec.pop("_popen"), a.settle)
     rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file), spans_dir=str(a.spans_dir or nd / "spans"),
@@ -1374,10 +1415,10 @@ def cmd_collect_start(a) -> dict:
 
 def cmd_collect_stop(a) -> dict:
     P = Proc(a.proc)
-    nd = a.run / "sysprof" / check_name(a.node, "node")
+    nd = node_dir(a)
     rec = load(collect_path(a))
     mine = rec if rec and ours(rec, P) else None
-    err = touch(nd / "STOP")
+    err = touch(OBSERVER["collector"].stop_file(a))
     how = ["STOP"] if err is None else [f"STOP not written ({err})"]
     if err is not None and mine and P.alive(mine["pid"], mine["start_ticks"]) and kill(mine["pid"], signal.SIGTERM):
         how.append("SIGTERM")
@@ -1617,14 +1658,12 @@ def parser() -> argparse.ArgumentParser:
         p[name].add_argument("--host", help="the spec's host name (telemetry file names)")
     p["observers-start"].add_argument("--node-sampler", action="store_true")
     p["observers-start"].add_argument("--scrape", action="store_true")
-    p["observers-start"].add_argument("--targets", help="scraper targets file")
     p["observers-start"].add_argument("--target", action="append", default=[], help="name=url[,kind=..]")
     p["observers-start"].add_argument("--interval", type=float, default=10.0)
     p["observers-start"].add_argument("--mooncake", action="store_true")
     p["observers-start"].add_argument("--title-prefix")
     p["observers-start"].add_argument("--watch")
     p["observers-start"].add_argument("--no-gpuclk", action="store_true")
-    p["observers-start"].add_argument("--duration", type=float, default=0.0)
     for name in ("observers-start", "collect-start"):
         p[name].add_argument("--settle", type=float, default=0.5, help="s to see an immediate exit")
     p["observers-stop"].add_argument("--timeout", type=float, default=120.0)

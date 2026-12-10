@@ -87,6 +87,7 @@ DEFAULT_WATCH = r"atom\.entrypoints|atomesh|aiperf"
 KFD_TICK_S = 30.0
 VRAM_STEP_MIB, VRAM_EVERY_S = 64, 30.0
 STATUS_EVERY_S = 30.0
+EVERY_S = 1.0  # the tick
 BUSY_PCT, ROW_PCT, ROW_RUNQ_MS = 5.0, 1.0, 1.0
 CMDLINE_MAX = 4096
 HOST_PID_NS = 0xEFFFFFFC  # PROC_PID_INIT_INO: the host's (initial) pid namespace
@@ -413,7 +414,7 @@ def start_gpuclk(a: argparse.Namespace) -> tuple[subprocess.Popen | None, object
         return None, f"not started: no {g.name} beside this file"
     # it stops on the same stop file, or when this pid is gone (watched in our own /proc)
     argv = [sys.executable, "-I", str(g), str(a.out), str(a.stop_file), "--with-pid", str(os.getpid()),
-            "--every", str(a.every), "--sys", str(a.sys), "--proc", "/proc", "--host", a.host]
+            "--every", str(EVERY_S), "--sys", str(a.sys), "--proc", "/proc", "--host", a.host]
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return p, {"pid": p.pid}
 
@@ -459,14 +460,14 @@ class Account:
 def run(a: argparse.Namespace) -> int:
     status_path = a.out / f"sampler-{a.host}.json"
     info: dict = {"schema": SCHEMA, "host": a.host, "pid": os.getpid(), "argv": sys.argv,
-                  "python": sys.version.split()[0], "proc": str(a.proc), "sys": str(a.sys), "every_s": a.every,
+                  "python": sys.version.split()[0], "proc": str(a.proc), "sys": str(a.sys), "every_s": EVERY_S,
                   "watch": {"title_prefix": a.title_prefix, "regex": a.watch}, "status": "running",
                   "start_epoch": round(time.time(), 3), **identity()}
     info.update(daemon.lower_priority(idle=False))
     got = daemon.stop_signals()
     s = Sampler(a.out, a.host, a.proc, a.sys, a.title_prefix, a.watch or None)
     s.open()
-    acct = Account(a.every)
+    acct = Account(EVERY_S)
     child, info["gpuclk"] = start_gpuclk(a)
 
     def status(**final) -> None:
@@ -475,15 +476,13 @@ def run(a: argparse.Namespace) -> int:
         daemon.write_json(status_path, info)
 
     reason = None
-    t_start = due = next_status = time.monotonic()
+    due = next_status = time.monotonic()
     try:
         while True:
             if got:
                 reason = f"signal {got[0]}"
             elif daemon.stop_file_seen(a.stop_file):
                 reason = "stop-file"
-            elif a.duration and time.monotonic() - t_start >= a.duration:
-                reason = "duration"
             if reason:
                 break
             m0, c0 = time.monotonic(), time.process_time()
@@ -492,7 +491,7 @@ def run(a: argparse.Namespace) -> int:
             if m0 >= next_status:
                 status()
                 next_status = m0 + STATUS_EVERY_S
-            due = daemon.next_due(due, a.every)
+            due = daemon.next_due(due, EVERY_S)
             time.sleep(max(due - time.monotonic(), 0.0))
     except Exception:  # noqa: BLE001 - the status file keeps why
         info["traceback"] = traceback.format_exc()
@@ -511,18 +510,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True, help="the run's telemetry dir")
     ap.add_argument("--stop-file", type=Path, required=True, help="stops when this file exists")
     ap.add_argument("--host", default=socket.gethostname(), help="<host> in the file names (the spec's host name)")
-    ap.add_argument("--every", type=float, default=1.0, help="tick, s")
     ap.add_argument("--title-prefix", default=os.environ.get("ATOM_PROCESS_NAME_PREFIX") or "ATOM",
                     help="ATOM's process-title prefix (ATOM_PROCESS_NAME_PREFIX)")
     ap.add_argument("--watch", default=DEFAULT_WATCH,
                     help=f"regex on comm or command line of other watched processes ('' = none; default {DEFAULT_WATCH})")
     ap.add_argument("--no-gpuclk", action="store_true", help="do not start gpuclk_sampler.py")
-    ap.add_argument("--duration", type=float, default=0.0, help="stop after this many s (0 = no limit)")
     ap.add_argument("--proc", type=Path, default=Path("/proc"))
     ap.add_argument("--sys", type=Path, default=Path("/sys"))
     a = ap.parse_args(argv)
-    if a.every <= 0 or not re.fullmatch(r"[\w.-]+", a.host):
-        ap.error("--every must be > 0 and --host a plain name ([A-Za-z0-9_.-])")
+    if not re.fullmatch(r"[\w.-]+", a.host):
+        ap.error("--host must be a plain name ([A-Za-z0-9_.-])")
     try:
         re.compile(a.watch)
     except re.error as e:

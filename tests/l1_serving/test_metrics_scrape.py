@@ -87,22 +87,20 @@ def test_keep_list_per_kind():
     assert metrics.parse(MASTER_TEXT, "mooncake") == {"master_allocated_bytes": 1e9}
 
 
-def test_targets_formats_and_refusals(tmp_path):
-    f = tmp_path / "t.json"
-    f.write_text(json.dumps({"prefill": {"url": "http://10.0.0.1:8000", "node": "P", "host": "A", "role": "prefill"},
-                             "router": {"url": "http://10.0.0.1:29000/metrics", "kind": "router"}}))
-    t = metrics.load_targets(f, ["decode0=http://10.0.0.2:8000/,node=D0,role=decode"])
+def test_targets_formats_and_refusals():
+    t = metrics.load_targets(["prefill=http://10.0.0.1:8000,node=P,host=A,role=prefill",
+                              "router=http://10.0.0.1:29000/metrics,kind=router",
+                              "decode0=http://10.0.0.2:8000/,node=D0,role=decode"])
     assert t["prefill"] == {"url": "http://10.0.0.1:8000/metrics", "kind": "atom", "node": "P", "host": "A",
                             "role": "prefill"}
     assert t["router"]["url"] == "http://10.0.0.1:29000/metrics" and t["router"]["kind"] == "router"
     assert (t["decode0"]["url"], t["decode0"]["node"], t["decode0"]["host"]) == ("http://10.0.0.2:8000/metrics",
                                                                                  "D0", None)
-    f.write_text(json.dumps([{"name": "store0", "url": "http://10.0.0.1:9003/metrics", "kind": "mooncake"}]))
-    assert metrics.load_targets(f, [])["store0"]["kind"] == "mooncake"
+    assert metrics.load_targets(["store0=http://10.0.0.1:9003/metrics,kind=mooncake"])["store0"]["kind"] == "mooncake"
     for bad in (["x=http://h:1,kind=prometheus"], ["x=ftp://h/metrics"], ["x y=http://h:1"],
                 ["x=http://h:1", "x=http://h:2"], ["x="]):
-        with pytest.raises((ValueError, TypeError)):
-            metrics.load_targets(None, bad)
+        with pytest.raises(ValueError):
+            metrics.load_targets(bad)
 
 
 @pytest.fixture
@@ -144,12 +142,11 @@ def server():
 
 def scraper(tmp_path, targets, *extra, stop_after=None, term_after=None):
     tel = tmp_path / "telemetry"
-    tel.mkdir(exist_ok=True)
-    (tel / "targets.json").write_text(json.dumps(targets))
+    specs = [x for name, d in targets.items()
+             for x in ("--target", ",".join([f"{name}={d['url']}", *(f"{k}={v}" for k, v in d.items() if k != "url")]))]
     rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
     argv = [sys.executable, "-I", str(rt / "atom_sysprof_metrics.py"), "--out", str(tel / "scrape.jsonl"),
-            "--stop-file", str(tmp_path / "STOP"), "--targets", str(tel / "targets.json"), "--interval", "0.3",
-            "--timeout", "2", *extra]
+            "--stop-file", str(tmp_path / "STOP"), *specs, "--interval", "0.3", *extra]
     t0 = time.time()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if stop_after is not None:
@@ -202,8 +199,8 @@ def test_sigterm_then_restart_with_mooncake_appends_a_member(tmp_path, server):
     rc, err, tel, _ = scraper(tmp_path, targets, term_after=1.0)
     assert rc == 0 and "stop (signal SIGTERM)" in err, err
     first = read_records(tel)
-    rc, err, tel, _ = scraper(tmp_path, targets, "--mooncake", "--duration", "0.8")
-    assert rc == 0 and "stop (duration)" in err, err
+    rc, err, tel, _ = scraper(tmp_path, targets, "--mooncake", stop_after=0.8)
+    assert rc == 0 and "stop (stop-file)" in err, err
     recs = read_records(tel)  # both gzip members
     assert recs[: len(first)] == first and len(recs) > len(first)
     store = [r for r in recs if r["target"] == "store0"]
@@ -211,21 +208,11 @@ def test_sigterm_then_restart_with_mooncake_appends_a_member(tmp_path, server):
     assert all(r["target"] != "store0" for r in first)
 
 
-def test_no_gzip_keeps_jsonl(tmp_path, server):
-    targets, _hits = server
-    rc, err, tel, _ = scraper(tmp_path, {"prefill": targets["prefill"]}, "--no-gzip", "--duration", "0.7")
-    assert rc == 0, err
-    assert not (tel / "scrape.jsonl.gz").exists()
-    lines = (tel / "scrape.jsonl").read_text().splitlines()
-    assert lines and all(json.loads(x)["target"] == "prefill" for x in lines)
-
-
 def test_refusals(tmp_path):
-    rc, err, tel, _ = scraper(tmp_path, {"store0": {"url": "http://127.0.0.1:1/metrics", "kind": "mooncake"}},
-                              "--duration", "0.5")
+    rc, err, tel, _ = scraper(tmp_path, {"store0": {"url": "http://127.0.0.1:1/metrics", "kind": "mooncake"}})
     assert rc == 2 and "no target to scrape" in err
     assert json.loads((tel / "targets.json").read_text())["store0"]["scraped"] is False
     rc, err, _tel, _ = scraper(tmp_path, {"x": {"url": "http://127.0.0.1:1", "kind": "prometheus"}})
     assert rc == 2 and "kind 'prometheus'" in err
-    rc, err, _tel, _ = scraper(tmp_path, {}, "--duration", "0.5")
-    assert rc == 2 and "give --targets or --target" in err
+    rc, err, _tel, _ = scraper(tmp_path, {})
+    assert rc == 2 and "give --target" in err

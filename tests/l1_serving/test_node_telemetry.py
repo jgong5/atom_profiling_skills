@@ -4,6 +4,7 @@
 
 """runtime/atom_sysprof_node.py on fake /proc and /sys trees: every stream, the KFD rule, the CLI."""
 
+import contextlib
 import csv
 import datetime as dt
 import importlib.util
@@ -353,7 +354,7 @@ def run_cli(tmp_path, fake, *extra, stop_after=None, term_after=None):
     out, stop = tmp_path / "out", tmp_path / "STOP"
     rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"))
     argv = [sys.executable, "-I", str(rt / "atom_sysprof_node.py"), "--out", str(out), "--stop-file", str(stop),
-            "--host", "h1", "--proc", str(fake.proc), "--sys", str(fake.sys), "--every", "0.5", *extra]
+            "--host", "h1", "--proc", str(fake.proc), "--sys", str(fake.sys), *extra]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if stop_after is not None:
         time.sleep(stop_after)
@@ -369,7 +370,7 @@ def test_cli_stop_file_with_gpuclk_child(tmp_path, fake):
     fake.gpu("card0", "0000:03:00.0", busy=40, vram=1 << 30, hwmon=True)
     fake.process(700, "ATOM::TP0", "ATOM::TP0", ticks=1)
     fake.kfd(700, 1111, evicted_ms=0, vram=1 << 30)
-    rc, err, out, st = run_cli(tmp_path, fake, stop_after=2.5)
+    rc, err, out, st = run_cli(tmp_path, fake, stop_after=3.5)
     assert rc == 0, err
     assert (st["status"], st["stop_reason"], st["schema"]) == ("stopped", "stop-file", "atom.sysprof.node/1")
     assert st["ticks"] >= 3 and st["rows"]["gpu"] >= 3 and st["max_rss_mib"] > 0
@@ -390,7 +391,42 @@ def test_cli_sigterm_and_no_gpuclk(tmp_path, fake):
 
 
 def test_cli_refuses_bad_arguments(tmp_path, fake):
-    for extra in (["--watch", "("], ["--host", "a/b"], ["--every", "0"]):
+    for extra in (["--watch", "("], ["--host", "a/b"]):
         p = subprocess.run([sys.executable, "-I", str(RUNTIME / "atom_sysprof_node.py"), "--out", str(tmp_path / "o"),
                             "--stop-file", str(tmp_path / "S"), *extra], capture_output=True, text=True, timeout=30, check=False)
         assert p.returncode == 2, extra
+
+
+def test_the_spec_sysfs_and_procfs_reach_the_node_sampler(tmp_path, fake):
+    import tomllib
+
+    import harness_fixture as hf
+    from hostview.harness import driver, spec
+
+    fake.gpu("card0", "0000:03:00.0", busy=40, vram=1 << 30, hwmon=True)
+    fake.process(700, "ATOM::TP0", "ATOM::TP0", ticks=1)
+    fake.kfd(700, 1111, evicted_ms=0, vram=1 << 30)
+    d = hf.fast("observe", tmp_path / "runs", {"aiperf": [sys.executable]}, record={"scrape": False, "gpuclk": True},
+                hosts=[{"name": "h1", "exec": [], "python": sys.executable, "procfs": str(fake.proc),
+                        "sysfs": str(fake.sys)}])
+    s = spec.resolve(spec.parse(tomllib.loads(spec.dump(d))), "20260101T000000Z")
+    dr = driver.Driver(s, Path(s["run"]["dir"]))
+    dr.create("given", "test")
+    dr.runtime()
+    dr.observers()
+    tel = dr.root / "telemetry"
+    started = json.loads((dr.root / "agent" / "observers-h1.json").read_text())["node"]
+    try:
+        time.sleep(2.5)
+        Path(started["stop_file"]).touch()  # observers-stop would look for its pid in the fake procfs
+        end = time.monotonic() + 30
+        while json.loads((tel / "sampler-h1.json").read_text())["status"] == "running" and time.monotonic() < end:
+            time.sleep(0.2)
+        st = json.loads((tel / "sampler-h1.json").read_text())
+        assert (st["status"], st["proc"], st["sys"]) == ("stopped", str(fake.proc), str(fake.sys))
+        assert st["gpus"] == ["0000:03:00.0"] and st["errors"] == {}
+        assert {r["pid"] for r in rows(tel, "procinfo")} == {"700"}  # no process of this host's /proc
+        assert {r["gpu"] for r in rows(tel, "gpuclk")} == {"0000:03:00.0"}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(started["pid"], signal.SIGKILL)

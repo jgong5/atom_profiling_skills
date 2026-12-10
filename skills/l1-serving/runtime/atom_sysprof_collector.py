@@ -54,11 +54,11 @@ second or so, possibly a torn last line or record):
                      seen, when its ticks or name change (preceded by its last
                      unchanged sample), and for every thread at stop: the deltas
                      between consecutive rows of a tid are exact. A thread unchanged
-                     for HOT_IDLE reads is read every --cold-every periods only
+                     for HOT_IDLE reads is read every COLD_EVERY periods only
                      (pd-send ~2,200 threads, TP ~4,500).
   proc/<key>.csv     "# clk_tck=N", then epoch,ticks,threads,rss_kb (whole process)
   events.jsonl       discover / skip / austin start, exit, retry / proc exit / stop
-  collector.json     self-accounting, rewritten every --snapshot-period, every
+  collector.json     self-accounting, rewritten every SNAPSHOT_S, every
                      STOPPING_SNAPSHOT_S while stopping ("stop_epoch" set) and at
                      the end ("status": "running" | "stopped")
 """
@@ -105,6 +105,10 @@ TITLE_ROLES = (  # (pattern on the title, role, what its number is)
 )
 THREAD_COLS = "epoch,tid,comm,ticks,cpu_ns,runq_ns,slices"  # the last three: schedstat
 HOT_IDLE = 5  # unchanged reads before a thread drops to the cold rotation
+COLD_EVERY = 30  # a cold thread is read every this many periods
+AUSTIN_ATTEMPTS = 3  # austin starts per process when one wrote no sample
+MAX_FDS = 16384  # /proc stat fds kept open
+SNAPSHOT_S = 10.0  # collector.json rewritten this often
 LIST_EVERY_S = 10.0  # /proc/<pid>/task relisted at least this often,
 LIST_GAP_S = 2.0  # and on a thread count change, at most this often
 TAP_GRACE_S = 10.0  # a tap still running this long after its target exited gets SIGINT
@@ -480,7 +484,7 @@ class Collector:
                 soft = hard
             except (OSError, ValueError):
                 pass
-        self.budget[0] = max(0, min(self.a.max_fds, soft - 512))
+        self.budget[0] = max(0, min(MAX_FDS, soft - 512))
         self.sched["fd_budget"] = self.budget[0]
 
     def _open_outputs(self) -> None:
@@ -679,7 +683,7 @@ class Collector:
                             tap_cpu_s=(p.austin.get("tap_cpu_s") or 0) + end.get("tap_cpu_s", 0),
                             mojo_bytes=size, ran_s=round(mono - p.tap_started, 3))
             no_samples = size <= FAILED_MOJO_BYTES
-            if no_samples and p.alive and not self.stopping and p.austin["attempts"] < self.a.austin_attempts:
+            if no_samples and p.alive and not self.stopping and p.austin["attempts"] < AUSTIN_ATTEMPTS:
                 p.austin["status"] = "retry"
                 p.not_before = mono + 5.0 * p.austin["attempts"]
                 self.pending.append(key)
@@ -696,7 +700,7 @@ class Collector:
         self.counters["cpu_rounds"] += 1
         for key, p in list(self.active.items()):
             try:
-                alive = p.sample(now, mono, self.a.cold_every, full)
+                alive = p.sample(now, mono, COLD_EVERY, full)
             except (OSError, ValueError, IndexError) as e:
                 self.error(f"cpu sample: {e!r}", key=key)
                 alive = False
@@ -734,7 +738,7 @@ class Collector:
             "sched": self.sched, "spans_dir": self.spans_dir,
             "config": {"rates_hz": self.rates, "max_austin": self.a.max_austin,
                        "austin_args": list(AUSTIN_ARGS), "cpu_period_s": self.a.cpu_period,
-                       "cold_every": self.a.cold_every, "hot_idle": HOT_IDLE, "clk_tck": CLK,
+                       "cold_every": COLD_EVERY, "hot_idle": HOT_IDLE, "clk_tck": CLK,
                        "austin": self.a.austin, "tap": self.a.tap, "duration_s": self.a.duration,
                        "stop_file": self.a.stop_file},
             "counters": self.counters, "pending_austin": list(self.pending),
@@ -775,7 +779,7 @@ class Collector:
         period = self.a.cpu_period
         mono = time.monotonic()
         next_disc = next_cpu = mono
-        next_snap = mono + self.a.snapshot_period
+        next_snap = mono + SNAPSHOT_S
         while True:
             mono, now = time.monotonic(), time.time()
             self.stop_reason = self._stop_reason(mono)
@@ -794,7 +798,7 @@ class Collector:
             self.schedule_austin(now, mono)
             if mono >= next_snap:
                 self.snapshot()
-                next_snap = mono + self.a.snapshot_period
+                next_snap = mono + SNAPSHOT_S
             wait = min(next_disc, next_cpu, next_snap, mono + 0.5) - time.monotonic()
             if wait > 0 and select.select([rfd], [], [], wait)[0]:
                 try:
@@ -860,16 +864,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-file", help="stop when this path exists")
     ap.add_argument("--duration", type=float, default=0.0, help="stop after this many s (0 = never)")
     ap.add_argument("--max-austin", type=int, default=32, help="austin processes at once")
-    ap.add_argument("--austin-attempts", type=int, default=3, help="starts per process when one wrote no sample")
-    ap.add_argument("--cold-every", type=int, default=30, help="an idle thread is read every N periods")
-    ap.add_argument("--max-fds", type=int, default=16384, help="/proc stat fds kept open")
-    ap.add_argument("--snapshot-period", type=float, default=10.0, help="s between collector.json rewrites")
     ap.add_argument("--stop-timeout", type=float, default=20.0,
                     help="s from the stop to the final collector.json (stuck taps SIGKILLed before)")
     ap.add_argument("--host", help="host name in drain file names (default: this host)")
     a = ap.parse_args(argv)
-    if a.cpu_period <= 0 or a.cold_every < 1 or a.max_austin < 0 or a.stop_timeout <= 0:
-        ap.error("--cpu-period > 0, --cold-every >= 1, --max-austin >= 0, --stop-timeout > 0")
+    if a.cpu_period <= 0 or a.max_austin < 0 or a.stop_timeout <= 0:
+        ap.error("--cpu-period > 0, --max-austin >= 0, --stop-timeout > 0")
     os.makedirs(a.out, exist_ok=True)
     return Collector(a).run()
 

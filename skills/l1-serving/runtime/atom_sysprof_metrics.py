@@ -5,8 +5,8 @@
 """atom_sysprof_metrics.py: the deployment's /metrics endpoints, one record per target per round, until a stop file or SIGTERM.
 
     python3 -I <skill-dir>/runtime/atom_sysprof_metrics.py --out <run>/telemetry/scrape.jsonl --stop-file <path> \\
-        (--targets <file> | --target <name>=<url>[,kind=atom|router|mooncake][,node=..][,host=..][,role=..] ...) \\
-        [--interval 10] [--timeout 5] [--mooncake] [--no-gzip]
+        --target <name>=<url>[,kind=atom|router|mooncake][,node=..][,host=..][,role=..] ... \\
+        [--interval 10] [--mooncake]
 
 Runs on the load node, SCHED_IDLE + nice 19, HTTP GET only (no proxy), stdlib only, Python >= 3.10. Every
 --interval s (10: the readers' intervals assume it) it fetches each target once, one after another, and
@@ -18,7 +18,7 @@ writes one JSON line per target (epochs in s):
         a fetch that failed: a target down is never a series absent
 
 At stop the file is gzipped to <out>.gz (a gzip member appended when one exists; readers take .jsonl and
-.jsonl.gz), unless --no-gzip. targets.json beside --out: target -> {url, node, host, role, kind, keep,
+.jsonl.gz). targets.json beside --out: target -> {url, node, host, role, kind, keep,
 scraped[, note]}; keep is the keep-list version (KEEP_VERSION), so a reader can tell a series this
 build does not export from one the scraper did not keep.
 
@@ -26,7 +26,7 @@ Kinds: atom (a server's url + /metrics), router (the router's --prometheus-port)
 master's /metrics, a third-party process of the deployment: off unless --mooncake). Keep-list, from what
 sysprof reads: every series of the kind's PREFIXES (counters, gauges, _sum, _count) except histogram
 buckets, summary quantiles and _created; buckets only of BUCKET_FAMILIES (window quantiles). A url with
-no path gets /metrics. --targets: {name: {url, kind, node, host, role}} (targets.json) or [{name, url, ...}].
+no path gets /metrics. A fetch times out after FETCH_TIMEOUT_S.
 """
 
 from __future__ import annotations
@@ -59,6 +59,7 @@ SAMPLE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+-?\d+)?\s
 NAME = re.compile(r"[\w.:-]+")
 MAX_BYTES = 64 << 20
 MISS_LOG = (1, 10, 100, 1000)
+FETCH_TIMEOUT_S = 5.0
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # cluster endpoints: never via a proxy
 
 
@@ -93,12 +94,10 @@ def parse(text: str, kind: str) -> dict[str, float]:
     return out
 
 
-def target(name, d: dict) -> dict:
+def target(name: str, d: dict) -> dict:
     """One target, checked: {url (with /metrics), kind, node, host, role}."""
-    if not isinstance(name, str) or not NAME.fullmatch(name):
+    if not NAME.fullmatch(name):
         raise ValueError(f"target name {name!r}: letters, digits and _.:- only")
-    if not isinstance(d, dict) or not isinstance(d.get("url"), str):
-        raise TypeError(f"target {name}: not an object with a url")
     kind = d.get("kind") or "atom"
     if kind not in KINDS:
         raise ValueError(f"target {name}: kind {kind!r} is not one of {', '.join(KINDS)}")
@@ -110,20 +109,14 @@ def target(name, d: dict) -> dict:
     return {"url": url, "kind": kind, "node": d.get("node"), "host": d.get("host"), "role": d.get("role")}
 
 
-def load_targets(path: Path | None, specs: list[str]) -> dict[str, dict]:
-    raw: list[tuple] = []
-    if path is not None:
-        data = json.loads(path.read_text())
-        raw += list(data.items()) if isinstance(data, dict) else [(d.get("name"), d) for d in data]
+def load_targets(specs: list[str]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
     for spec in specs:  # name=<url>[,key=value...]
         first, *rest = spec.split(",")
         name, _, url = first.partition("=")
-        raw.append((name, {"url": url, **dict(kv.partition("=")[::2] for kv in rest)}))
-    out: dict[str, dict] = {}
-    for name, d in raw:
         if name in out:
             raise ValueError(f"target {name}: given twice")
-        out[name] = target(name, d)
+        out[name] = target(name, {"url": url, **dict(kv.partition("=")[::2] for kv in rest)})
     return out
 
 
@@ -181,20 +174,18 @@ def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
     sched = ", ".join(f"{k} {v}" for k, v in daemon.lower_priority().items())
     log(f"start: {len(active)} targets ({kinds}), every {a.interval:g} s, {sched}, pid {os.getpid()}")
     ok, errors, streak = dict.fromkeys(active, 0), dict.fromkeys(active, 0), dict.fromkeys(active, 0)
-    rounds, why, t_start = 0, "", time.monotonic()
-    due = t_start
+    rounds, why = 0, ""
+    due = time.monotonic()
     with open(a.out, "a") as out:
         while True:
             if got:
                 why = f"signal {got[0]}"
             elif daemon.stop_file_seen(a.stop_file):
                 why = "stop-file"
-            elif a.duration and time.monotonic() - t_start >= a.duration:
-                why = "duration"
             if why:
                 break
             for name, tg in active.items():
-                rec = fetch(name, tg, a.timeout)
+                rec = fetch(name, tg, FETCH_TIMEOUT_S)
                 out.write(json.dumps(rec, separators=(",", ":")) + "\n")
                 if "error" in rec:
                     errors[name] += 1
@@ -212,7 +203,7 @@ def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
                 time.sleep(min(0.25, max(due - time.monotonic(), 0.0)))
                 if daemon.stop_file_seen(a.stop_file):
                     break
-    done = "kept as .jsonl (--no-gzip)" if a.no_gzip else gzip_into(a.out)
+    done = gzip_into(a.out)
     per = ", ".join(f"{n} {ok[n]} ok / {errors[n]} failed" for n in active)
     log(f"stop ({why}): {rounds} rounds; {per}; {done}")
     return 0
@@ -222,22 +213,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=Path, required=True, help="the JSONL file (<run>/telemetry/scrape.jsonl)")
     ap.add_argument("--stop-file", type=Path, required=True, help="stops when this file exists")
-    ap.add_argument("--targets", type=Path, help="targets file (targets.json map or a list)")
     ap.add_argument("--target", action="append", default=[], help="<name>=<url>[,kind=..][,node=..][,host=..][,role=..]")
     ap.add_argument("--interval", type=float, default=10.0, help="s between rounds (default 10)")
-    ap.add_argument("--timeout", type=float, default=5.0, help="s per fetch")
     ap.add_argument("--mooncake", action="store_true", help="scrape targets of kind mooncake (off by default)")
-    ap.add_argument("--no-gzip", action="store_true", help="leave the .jsonl uncompressed at stop")
-    ap.add_argument("--duration", type=float, default=0.0, help="stop after this many s (0 = no limit)")
     a = ap.parse_args(argv)
-    if a.interval < 0.1 or a.timeout <= 0:
-        ap.error("--interval must be >= 0.1 and --timeout > 0")
+    if a.interval < 0.1:
+        ap.error("--interval must be >= 0.1")
     try:
-        targets = load_targets(a.targets, a.target)
-    except (OSError, ValueError, TypeError, AttributeError) as e:
+        targets = load_targets(a.target)
+    except ValueError as e:
         ap.error(str(e))
     if not targets:
-        ap.error("give --targets or --target")
+        ap.error("give --target")
     return run(a, targets)
 
 
