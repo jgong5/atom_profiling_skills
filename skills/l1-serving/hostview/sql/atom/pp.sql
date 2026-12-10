@@ -8,9 +8,11 @@
 -- ledgers. "busy" = compute + upstream wait, which is NOT compute. Without the
 -- pp-stage family (atom:pp_stage_*, ROCm/ATOM#4369) a stage may
 -- carry only the device timer's busy share (busy_upper: an upper bound of compute,
--- compute / upstream_wait / idle NULL). pd-send ms/send mixes ok and failed sends.
+-- compute / upstream_wait / idle NULL). The device parts are atom_stage_fr's.
+-- pd-send ms/send mixes ok and failed sends.
 
 INCLUDE PERFETTO MODULE atom.base;
+INCLUDE PERFETTO MODULE atom.stages;
 
 CREATE PERFETTO TABLE atom_pp_stage(
   stage LONG, compute DOUBLE, upstream_wait DOUBLE, idle DOUBLE, busy DOUBLE,
@@ -23,13 +25,7 @@ WITH m AS (
     track, mean
   FROM atom_proc_counter_mean WHERE role GLOB 'PP stage * (engine metrics)'
 )
-SELECT stage,
-  max(CASE WHEN track = 'device: compute share' THEN mean END) AS compute,
-  max(CASE WHEN track = 'device: upstream wait share' THEN mean END) AS upstream_wait,
-  1 - max(CASE WHEN track = 'device: compute share' THEN mean END)
-    - max(CASE WHEN track = 'device: upstream wait share' THEN mean END) AS idle,
-  max(CASE WHEN track = 'device: compute share' THEN mean END)
-    + max(CASE WHEN track = 'device: upstream wait share' THEN mean END) AS busy,
+SELECT stage, fr.f AS compute, fr.r AS upstream_wait, fr.x AS idle, fr.f + fr.r AS busy,
   max(CASE WHEN track = 'host: prepare share' THEN mean END) AS host_prepare,
   max(CASE WHEN track = 'host: launch share' THEN mean END) AS host_launch,
   max(CASE WHEN track = 'host: send share' THEN mean END) AS host_send,
@@ -37,15 +33,11 @@ SELECT stage,
   max(CASE WHEN track = 'pd-send queue ms/send' THEN mean END) AS pd_queue_ms,
   max(CASE WHEN track = 'pd-send write ms/send' THEN mean END) AS pd_write_ms,
   max(CASE WHEN track = 'pd-send notify ms/send' THEN mean END) AS pd_notify_ms,
-  max(CASE WHEN track = 'pd-send sends/s' THEN mean END) AS pd_sends_per_s,
-  coalesce(max(CASE WHEN track = 'device: compute share' THEN mean END)
-             + max(CASE WHEN track = 'device: upstream wait share' THEN mean END),
-           max(CASE WHEN track = 'device: busy share (compute + upstream wait)' THEN mean END)) AS busy_upper,
+  max(CASE WHEN track = 'pd-send sends/s' THEN mean END) AS pd_sends_per_s, fr.busy_upper,
   max(CASE WHEN track = 'steps/s' THEN mean END) AS steps_per_s
-FROM m GROUP BY stage ORDER BY stage;
+FROM m LEFT JOIN atom_stage_fr fr USING (stage) GROUP BY stage ORDER BY stage;
 
--- Per PP stage: steps, GPU time per step (ratio of means: compute share /
--- steps, the kit's point.md number; the per-interval track's mean is biased),
+-- Per PP stage: steps, GPU time per step (atom_stage_fr's),
 -- and a downstream stage EngineCore loop's split of its wall time (loop_*
 -- parts sum to 1; NULL on stage 0, whose loop is the head). post: after the
 -- send (the last stage: drafting, sampling, outputs; on NCCL it holds the device
@@ -62,9 +54,7 @@ WITH m AS (
     track, mean
   FROM atom_proc_counter_mean WHERE role GLOB 'PP stage * (engine metrics)'
 )
-SELECT stage,
-  max(iif(track = 'steps/s', mean, NULL)) AS steps_per_s,
-  1000 * max(iif(track = 'device: compute share', mean, NULL)) / max(iif(track = 'steps/s', mean, NULL)) AS gpu_ms_per_step,
+SELECT stage, max(iif(track = 'steps/s', mean, NULL)) AS steps_per_s, fr.ms_step AS gpu_ms_per_step,
   max(iif(track = 'loop: rpc share', mean, NULL)) AS loop_rpc,
   max(iif(track = 'loop: idle share', mean, NULL)) AS loop_idle,
   max(iif(track = 'loop: meta share', mean, NULL)) AS loop_meta,
@@ -77,4 +67,4 @@ SELECT stage,
   max(iif(track = 'host: post share', mean, NULL)) AS host_post,
   max(iif(track = 'reporter: out_wait share', mean, NULL)) AS reporter_out_wait,
   max(iif(track = 'reporter: ack_wait share', mean, NULL)) AS reporter_ack_wait
-FROM m GROUP BY stage ORDER BY stage;
+FROM m LEFT JOIN atom_stage_fr fr USING (stage) GROUP BY stage ORDER BY stage;

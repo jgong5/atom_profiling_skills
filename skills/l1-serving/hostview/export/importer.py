@@ -84,7 +84,7 @@ _FORWARD_STEPS = next(t for t in ENGINE_TRACKS if t.coverage == "forward-steps")
 _PASS = re.compile(r"Scheduled prefill batch: \d+ reqs, (\d+) new tokens")
 _LOOKUPS = re.compile(r"\[OFFLOAD-LOOKUP-STATS\] lookups=(\d+) uneven_lookups=(\d+) stranded_objects=(\d+)")
 KFD_TICK_GAP_S = 45.0  # tick lines further apart: the sampler stopped between them (it writes one every 30 s)
-_SMALL_PASS = 16320  # new tokens; a pass below it left the default 16,384 budget unfilled
+SMALL_PASS_SHORT = 64  # new tokens: a pass more than this short of the token budget left it unfilled
 _USER_HZ = 100  # /proc/<pid>/stat start time unit when the collector does not say (clk_tck)
 _STAGE_GPU_MIB = 256  # a stage process's GPU: where it holds >= this much VRAM (a context alone is ~2 MiB)
 # gpuclk-<host>.csv column -> (track name, unit); the node's tracks are "gpu<i> <name> (<pci>)"
@@ -1555,7 +1555,8 @@ class RunImporter:
 
     def _passes_from_log(self, up: int, s) -> None:
         """'Scheduled prefill batch' lines per scrape interval (log seconds int(a)+1 .. int(b)), at its start a: passes
-        and the share under 16,320 new tokens (a pass that did not fill the 16,384 budget)."""
+        and the share of small passes, under the prefill server's token budget (launchfacts.resolve) less
+        SMALL_PASS_SHORT (16,320 new tokens at ATOM's default 16,384)."""
         by_sec: dict[int, list[int]] = defaultdict(list)
         for t, line in self._log_lines("prefill", "Scheduled prefill batch"):
             g = _PASS.search(line)
@@ -1564,13 +1565,16 @@ class RunImporter:
         if not by_sec:
             self.sources["prefill passes"] = "absent (no 'Scheduled prefill batch' lines)"
             return
+        snap = self.src.launch("prefill") or {}
+        cut = launchfacts.resolve([str(x) for x in snap.get("argv") or []],
+                                  snap.get("atom_root"))["max_num_batched_tokens"]["value"] - SMALL_PASS_SHORT
         n_tr = self.w.counter_track(up, "prefill passes per interval (server.log)", "passes")
-        s_tr = self.w.counter_track(up, f"prefill small-pass share (< {_SMALL_PASS:,} new tok)", "fraction of passes")
+        s_tr = self.w.counter_track(up, f"prefill small-pass share (< {cut:,} new tok)", "fraction of passes")
         for (ta, _), (tb, _) in itertools.pairwise(s):
             toks = [x for sec in range(int(ta) + 1, int(tb) + 1) for x in by_sec.get(sec, [])]
             self.w.counter(n_tr, _ns(ta), len(toks))
             if toks:
-                self.w.counter(s_tr, _ns(ta), round(sum(x < _SMALL_PASS for x in toks) / len(toks), 4))
+                self.w.counter(s_tr, _ns(ta), round(sum(x < cut for x in toks) / len(toks), 4))
         self.sources["prefill passes"] = f"prefill log 'Scheduled prefill batch' ({sum(map(len, by_sec.values()))} passes)"
 
     def _log_lines(self, server: str, marker: str):

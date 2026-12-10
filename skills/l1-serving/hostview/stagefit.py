@@ -15,7 +15,7 @@ each interval over the mean of the reference intervals within +-400 tok/step and
 +-40K ctx/step, the run's own intervals left out. The intercept a is a step's
 fixed cost: a pass that is not full pays it for the tokens it did not carry,
 (passes - tok/budget) * a, budget = the run's tokens per step (verdict's P3 step, else
-``token_budget``, else 16,384; in the output). When the trace has the gpuclk sampler, each stage
+``token_budget``; in the output). When the trace has the gpuclk sampler, each stage
 carries its running sclk: a ratio its clock explains (sclk_ref / sclk_run) is
 the node's clock, one it does not is the kernel path.
 
@@ -33,7 +33,6 @@ from pathlib import Path
 import launchfacts
 from hostview.query import _rows, _tp
 
-FULL_STEP_TOK = 16384.0  # tokens per step when the run dir does not say (older builds)
 BINDING_SHARE = 0.97  # binding stages: reference mean ms/step >= this x the heaviest stage's
 MATCH_DTOK, MATCH_DCTX, MATCH_MIN = 400.0, 40000.0, 3  # the matched check's window and its minimum matches
 
@@ -42,26 +41,18 @@ def _include(tp) -> None:
     tp.query("INCLUDE PERFETTO MODULE atom.stagefit")
 
 
-MNBT_DEFAULT = 16384.0  # ATOM main's --max-num-batched-tokens default (engine/arg_utils.py)
-
-
-def token_budget(run: str | None) -> tuple[float | None, str]:
-    """The producer's tokens per step (--max-num-batched-tokens) from its launch snapshot's argv; a full argv without
-    the flag is ATOM main's default. (None, "") when nothing says. verdict.py's P3 reads it the same way."""
+def token_budget(run: str | None) -> tuple[float, str]:
+    """The producer's tokens per step (max_num_batched_tokens) and its source: launchfacts.resolve on its launch
+    snapshot (argv, then the servers' ATOM tree, then ATOM's default), as the importer's launch facts."""
     from hostview.runsrc import open_run
 
     try:
         src = open_run(run) if run else None
     except (OSError, ValueError):
-        return None, ""
-    snap = src.launch("prefill") if src else None
-    argv = [str(x) for x in (snap or {}).get("argv") or []]
-    v = launchfacts.parse("max_num_batched_tokens", launchfacts.option(argv, ("--max-num-batched-tokens",)))
-    if v is not None:
-        return float(v), snap["source"]
-    if argv:
-        return MNBT_DEFAULT, f"ATOM main's default (no --max-num-batched-tokens in {snap['source']})"
-    return None, ""
+        src = None
+    snap = (src.launch("prefill") if src else None) or {}
+    fact = launchfacts.resolve([str(x) for x in snap.get("argv") or []], snap.get("atom_root"))["max_num_batched_tokens"]
+    return float(fact["value"]), fact["source"]
 
 
 def identity(tp) -> dict:
@@ -161,7 +152,7 @@ def fit_reference(traces: list[str], labels: list[str] | None = None) -> dict:
         v = [r["sclk_active"].get(str(s)) for r in runs]
         sclk_ref[str(s)] = statistics.fmean(v) if all(x is not None for x in v) else None
     # the largest token budget of the reference runs: verdict's ceiling extrapolates past it
-    step = max(token_budget(r["run"])[0] or FULL_STEP_TOK for r in runs)
+    step = max(token_budget(r["run"])[0] for r in runs)
     return {
         "version": 1, "interval_s": 30.0, "full_step_tok": step, "stages": stages, "binding_stages": binding,
         "runs": runs, "fit": fit, "sclk_ref": sclk_ref,
@@ -211,7 +202,7 @@ def ratio(tp, ref: dict, budget: tuple[float, str] | None = None) -> dict:
     """The run's measured / reference ms/step at its own composition, per stage and for the binding
     stages (median, IQR, n), the model-free matched ratio, and each stage's partial-step fixed cost
     (share of wall: sum over intervals of max(0, passes - tok/budget) x a / window). budget: the caller's
-    (tokens, source), as verdict's P3 step; else ``token_budget``, else 16,384; kept as full_step_tok / _source."""
+    (tokens, source), as verdict's P3 step; else ``token_budget``; kept as full_step_tok / _source."""
     own = identity(tp)
     ivs = intervals(tp)
     out = {"label": own["label"], "node": own["node"], "skipped": None}
@@ -227,8 +218,6 @@ def ratio(tp, ref: dict, budget: tuple[float, str] | None = None) -> dict:
     sclk = _sclk(tp)
     T = sum(x["dt"] for x in ivs)
     step, step_src = budget or token_budget(own["run"])
-    if not step:
-        step, step_src = FULL_STEP_TOK, f"default {FULL_STEP_TOK:,.0f}"
     short = sum(max(0.0, x["passes"] - x["tok"] / step) for x in ivs)
     per = []
     for s in stages:

@@ -3,11 +3,14 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """One definition: every counter value holds from its ts to the next, as Perfetto draws it (the importer's rates
-at their interval's start, the views read the interval after a stamp), and every cut-off is one row of
-``atom.thresholds: atom_threshold`` that the card's findings and the verdict both read."""
+at their interval's start, the views read the interval after a stamp), every cut-off is one row of
+``atom.thresholds: atom_threshold`` that the card's findings and the verdict both read, and each fact the card,
+the verdict and the capacity ledger share is one SQL view: stage F and R, the degraded minutes, the fed interval,
+the TTFT split."""
 
 import gzip
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -304,3 +307,178 @@ def test_one_definition_card_and_verdict_flag_the_same_gpu_active_share(tmp_path
     assert v.producer["device_not_compute"] == ([0] if flagged else [])
     assert [r["item"] for r in card] == [
         "PP stage device time is not compute (GPU idle inside the forward)" if flagged else "PP stage paced by its device (GPU)"]
+
+
+# -- one view per fact -----------------------------------------------------------------------------
+def _engine_trace(path: Path, tracks: dict[str, dict[str, list]], requests=()) -> str:
+    """A 600 s window with engine-metric processes ('P-h1 · <role> (engine metrics)': {track: (ts s, value) points})
+    and client request slices (ts s, dur s, args)."""
+    from hostview.trace.writer import TraceWriter
+
+    t0 = 1_800_000_000 * S
+    w = TraceWriter(str(path))
+    w.clock_identity(t0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), t0, 600 * S, "profiling window", {})
+    for i, (proc, tr) in enumerate(tracks.items()):
+        up = w.process(100 + i, proc, [f"node={proc.split(' · ')[0]}"], 10 + i)
+        for name, pts in tr.items():
+            ct = w.counter_track(up, name, "")
+            for ts, v in pts:
+                w.counter(ct, t0 + int(ts * S), v)
+    lane = w.track(w.process(3, "client · requests (aiperf, one lane per in-flight slot)", ["role=client"], 3), "slot")
+    for ts, dur, args in requests:
+        w.slice(lane, t0 + int(ts * S), int(dur * S), "request", args)
+    w.close()
+    return str(path)
+
+
+def _every(a: int, b: int, v) -> list:
+    """(ts s, value) every 10 s for rounds a..b."""
+    return [(10.0 * k, v(k) if callable(v) else v) for k in range(a, b + 1)]
+
+
+def test_one_definition_stage_f_is_one_view(tmp_path, tp_bin):
+    """Stage 1 computes 0.5, then 0.9 from 300 s, misses its last scrape and has no upstream wait after 290 s: its F
+    and R over its own measured intervals are what the verdict, the card's stage table, the capacity ledger and the
+    hand-off summary read (the verdict divided by stage 0's time, the card's table took the window mean)."""
+    from hostview import query, verdict
+
+    pp = {0: {"device: compute share": _every(-1, 61, 0.6), "device: upstream wait share": _every(-1, 61, 0.1),
+              "steps/s": _every(-1, 61, 10.0)},
+          1: {"device: compute share": _every(-1, 59, lambda k: 0.5 if k < 30 else 0.9),
+              "device: upstream wait share": _every(-1, 29, 0.05), "steps/s": _every(-1, 59, 10.0)}}
+    tracks = {f"P-h1 · PP stage {st} (engine metrics)": tr for st, tr in pp.items()}
+    tracks["P-h1 · scheduler (engine metrics)"] = {"prefill computed tok/s": _every(-1, 61, 1000.0),
+                                                   "prefill passes/s": _every(-1, 61, 1.0)}
+    trace = _engine_trace(tmp_path / "fr.pftrace", tracks)
+    f1 = (0.5 * 300 + 0.9 * 290) / 590
+    v = verdict.build(trace)
+    assert {s["stage"]: (s["F"], s["R"]) for s in v.producer["stages"]} == {
+        0: (pytest.approx(0.6), pytest.approx(0.1)), 1: (pytest.approx(f1), pytest.approx(0.05))}
+    tp = query._tp(trace)
+    try:
+        for m in ("pp", "capacity"):
+            tp.query(f"INCLUDE PERFETTO MODULE atom.{m}")
+        card = {r["stage"]: (r["compute"], r["upstream_wait"]) for r in query._rows(tp, "SELECT * FROM atom_pp_stage")}
+        cap = query._rows(tp, "SELECT binding_stage, f, r FROM atom_cap_a")[0]
+        starved = query._rows(tp, "SELECT p_starved FROM atom_agentx_summary")[0]["p_starved"]
+    finally:
+        tp.close()
+    assert card == {0: (pytest.approx(0.6), pytest.approx(0.1)), 1: (pytest.approx(f1), pytest.approx(0.05))}
+    assert (cap["binding_stage"], cap["f"], cap["r"]) == (1, pytest.approx(f1), pytest.approx(0.05))
+    assert starved == pytest.approx(1 - f1)
+
+
+def test_one_definition_s3_counts_the_views_degraded_minutes(tmp_path, tp_bin, monkeypatch):
+    """S3 counts the minutes atom_agentx_degraded_minute marks: with every measured minute marked, the trace whose
+    legs never cross the rule fails S3 on them."""
+    import synth_trace
+    from hostview import verdict
+
+    real = verdict._tp
+
+    class TP:  # the run's trace processor, its degraded-minute view read as 'every measured minute degraded'
+        def __init__(self, path):
+            self.tp = real(path)
+
+        def query(self, sql):
+            return self.tp.query(sql.replace("SELECT bin, degraded FROM", "SELECT bin, degraded IS NOT NULL AS degraded FROM"))
+
+        def close(self):
+            self.tp.close()
+
+    trace = synth_trace.build(tmp_path / "t.pftrace", pd_send=True, gate=True, pools=2)
+    assert next(c for c in verdict.build(trace).criteria if c.id == "S3").passed is True
+    monkeypatch.setattr(verdict, "_tp", TP)
+    s3 = next(c for c in verdict.build(trace).criteria if c.id == "S3")
+    assert s3.passed is False and re.search(r"degraded (\d+) of \1 min", s3.note), s3.note
+
+
+def test_one_definition_capacity_and_verdict_read_one_fed_interval(tmp_path, tp_bin, monkeypatch):
+    """The producer has >= 50 requests waiting every other scrape, its passes fill the budget and its stages wait
+    upstream 0.5% of the time: the capacity ledger's B1 is fed over the verdict's full-feed (floor) intervals, not
+    over every interval with a low upstream wait."""
+    from hostview import capacity, verdict
+    from hostview.export.run import export_run
+
+    orig = sf._scrape
+
+    def scrape(k, t):
+        out = orig(k, t)
+        out["prefill"]["atom:requests_waiting"] = 60 * (k % 2)
+        for st in ("0", "1"):
+            out["prefill"][f'atom:pp_stage_seconds_total{{pp_rank="{st}",part="gpu_recv_wait"}}'] = 0.05 * k
+        return out
+
+    monkeypatch.setattr(sf, "_scrape", scrape)
+    monkeypatch.setattr(sf, "PREFILL_LOG", [x for x in sf.PREFILL_LOG if "Scheduled prefill batch" not in x[1]] + [
+        (t, "Scheduled prefill batch: 2 reqs, 16384 new tokens (done: [1], new: [2])") for t in sf._seconds(sf.TA, sf.TB, 7.0)])
+    # a poor pass-time fit on every stage: the ledger reaches B1 without C or B2
+    monkeypatch.setattr(capacity, "_fifo_fit", lambda st, *a: {s: {"r2": 0.0, "a_ms": 1.0, "b_us": 1.0, "c_ns": 0.0} for s in st})
+    run = sf.build(tmp_path / "runs", pr=True)
+    trace = str(tmp_path / "run.pftrace")
+    export_run(str(run), trace, point=sf.POINT, agg_jobs=1)
+    v = verdict.build(trace)
+    fed, floor = v.capacity["B1"]["fed"], v.producer["full_feed"]
+    assert fed["seconds"] == pytest.approx(floor["seconds"]) and floor["time"] < 0.6
+    # the token budget is the launch facts' (ATOM's default here), never the full feed's 4,000 tok/pass
+    assert v.producer["full_step_tok"] == v.capacity["inputs"]["budget_tok"] == 16384
+
+
+def test_one_definition_the_ttft_split_reads_the_phases_requests(tmp_path, tp_bin):
+    """Requests that ended in the window with a TTFT, successful: the verdict's split and the hand-off summary read
+    the same client mean and producer queue (the verdict took the requests started in the window, failed ones too;
+    the summary averaged a request without a TTFT as 0)."""
+    from hostview import query, verdict
+
+    tracks = {"P-h1 · scheduler (engine metrics)": {
+        "request queue seconds/s": _every(-1, 61, 1.5), "requests queued/s": _every(-1, 61, 3.0),
+        "requests_running": _every(-1, 61, 6.0), "requests finished/s": _every(-1, 61, 3.0)},
+        "D0-h2 · decode engine (engine metrics)": {"request queue seconds/s": _every(-1, 61, 0.3),
+                                                    "requests queued/s": _every(-1, 61, 3.0)}}
+    reqs = [(-5, 10, {"ttft_ms": 1000.0}), (100, 10, {"ttft_ms": 3000.0}), (200, 10, {"ttft_ms": 5000.0, "error": 1}),
+            (300, 10, {"ttft_ms": 0.0}), (595, 10, {"ttft_ms": 500.0})]
+    trace = _engine_trace(tmp_path / "ttft.pftrace", tracks, reqs)
+    v = verdict.build(trace)
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.agentx")
+        s = query._rows(tp, "SELECT ttft_mean_s, p_queue_s FROM atom_agentx_summary")[0]
+    finally:
+        tp.close()
+    assert (v.ttft["requests"], v.ttft["client_mean_s"], s["ttft_mean_s"]) == (2, pytest.approx(2.0), pytest.approx(2.0))
+    assert v.ttft["segments"]["producer queue (incl. Store-load waits)"] == pytest.approx(0.5) == s["p_queue_s"]
+
+
+def test_one_definition_capacity_reads_the_decode_slope(tmp_path, tp_bin):
+    """A decode whose forward grows 0.05 ms a row and its wall 0.07 (the gap grows too): the capacity ledger's
+    decode model takes the run's forward slope (atom_decode_slope), as the verdict's D3 does, not its own wall fit."""
+    from hostview import capacity, query, verdict
+
+    n = {k: 64 + 4 * (k % 16) for k in range(-1, 62)}
+    sps = {k: 1000 / (12 + 0.07 * n[k]) for k in n}
+    tr = {"decode steps/s": sps, "gpu forwards/s (tp_rank 0)": sps, "decode batches/s (dp_rank 0)": sps,
+          "gpu forward share (tp_rank 0)": {k: (10 + 0.05 * n[k]) * sps[k] / 1000 for k in n},
+          "decode batch rows/s (dp_rank 0)": {k: n[k] * sps[k] for k in n}}
+    trace = _engine_trace(tmp_path / "dec.pftrace", {"D0-h2 · decode engine (engine metrics)": {
+        name: [(10.0 * k, x) for k, x in pts.items()] for name, pts in tr.items()}})
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.verdict")
+        dm = capacity._decode_model(tp)
+    finally:
+        tp.close()
+    assert dm["slope_ms_per_row"] == pytest.approx(0.05) == verdict.build(trace).decode[0]["beta_ms_per_row"]
+
+
+def test_one_definition_the_small_pass_cut_follows_the_token_budget():
+    """A producer launched with an 8,192-token budget: a pass under 8,128 new tokens is small."""
+    from types import SimpleNamespace
+
+    w = _W()
+    imp = _importer(w)
+    imp.sources = {}
+    imp.src = SimpleNamespace(launch=lambda name: {"argv": ["--max-num-batched-tokens", "8192"]})
+    imp._log_lines = lambda server, marker: [(1.5, f"Scheduled prefill batch: 1 reqs, {x} new tokens") for x in (8000, 8192)]
+    imp._passes_from_log(1, [(0.0, {}), (10.0, {})])
+    assert w.pts["prefill small-pass share (< 8,128 new tok)"] == [(0, 0.5)]

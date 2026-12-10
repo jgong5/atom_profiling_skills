@@ -14,10 +14,12 @@
 -- atom_agentx_summary, per PP stage atom_agentx_pdsend_stage. Sessions: atom_agentx_turn, atom_agentx_gap_buckets,
 -- atom_agentx_session; slow decode nodes: atom_agentx_decode_node_gap.
 -- Detector: atom_agentx_rule, atom_agentx_collapse_minute,
--- atom_agentx_collapse, atom_agentx_chain.
+-- atom_agentx_collapse, atom_agentx_chain; degraded minutes: atom_agentx_degraded_minute.
 
 INCLUDE PERFETTO MODULE atom.base;
 INCLUDE PERFETTO MODULE atom.requests;
+INCLUDE PERFETTO MODULE atom.stages;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- pd-send workers per sender pool: the tree's DEFAULT_SHARDED_STAGING_WORKERS
 -- (kv_transfer/disaggregation/types.py) when num_worker_threads is not set. A
@@ -357,19 +359,18 @@ mp AS (SELECT metric, part, sum(v) AS v FROM pm GROUP BY metric, part),
 m AS (SELECT metric, sum(v) AS v FROM mp GROUP BY metric),
 st AS (
   SELECT CAST(part AS INT) AS stage,
-    max(iif(metric = 'stage_compute', v, NULL)) AS compute,
     1000 * max(iif(metric = 'pd_queue_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS q,
     1000 * max(iif(metric = 'pd_write_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS wr,
     (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL)))
       / (atom_agentx_pd_send_workers() * coalesce(max(iif(metric = 'pd_pools', v, NULL)), 1)) AS u
-  FROM mp WHERE metric IN ('stage_compute', 'pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'pd_pools') GROUP BY part
+  FROM mp WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'pd_pools') GROUP BY part
 ),
 dn AS (
   SELECT part, max(iif(metric = 'd_retained', v, NULL)) / max(iif(metric = 'd_evicted', v, NULL)) AS ret
   FROM mp WHERE metric IN ('d_retained', 'd_evicted') GROUP BY part
 ),
 req AS (
-  SELECT count(*) AS n, avg(a.dur) / 1e9 AS lat, avg(a.ttft_ms) / 1000.0 AS ttft
+  SELECT count(*) AS n, avg(a.dur) / 1e9 AS lat
   FROM atom_request_ok a, w WHERE a.ts + a.dur >= w.wts AND a.ts + a.dur < w.wte
 ),
 g AS (SELECT part, v FROM mp WHERE metric = 'gate'),
@@ -377,7 +378,8 @@ mv(k, v) AS (SELECT metric, v FROM m)
 SELECT w.ws AS window_s,
   (SELECT EXTRACT_ARG(arg_set_id, 'debug.tok_s_gpu') FROM slice WHERE name = 'profiling window' LIMIT 1) AS tok_s_gpu,
   req.n AS requests, req.n / w.ws AS finished_per_s, (SELECT v FROM mv WHERE k = 'inflight') AS inflight,
-  req.n / w.ws * req.lat AS inflight_little, req.lat AS latency_mean_s, req.ttft AS ttft_mean_s,
+  req.n / w.ws * req.lat AS inflight_little, req.lat AS latency_mean_s,
+  (SELECT client_mean_s FROM atom_ttft_split) AS ttft_mean_s,
   (SELECT v FROM mv WHERE k = 'd_cached') / (SELECT v FROM mv WHERE k = 'd_prompt') AS d_hit,
   iif(EXISTS (SELECT 1 FROM process WHERE name GLOB 'P-* · *'), (SELECT v FROM mv WHERE k = 'd_rx') * w.ws / req.n, NULL)
     AS pd_gb_per_req,
@@ -393,10 +395,10 @@ SELECT w.ws AS window_s,
   (SELECT v FROM mv WHERE k = 'p_computed') AS p_computed_tok_s,
   (SELECT v FROM mv WHERE k = 'p_hbm') / (SELECT v FROM mv WHERE k = 'p_prompt') AS p_hbm_share,
   (SELECT v FROM mv WHERE k = 'p_store') / (SELECT v FROM mv WHERE k = 'p_prompt') AS p_store_share,
-  (SELECT v FROM mv WHERE k = 'p_queue_l') / (SELECT v FROM mv WHERE k = 'p_queued') AS p_queue_s,
-  1 - (SELECT max(compute) FROM st) AS p_starved,
+  (SELECT producer_queue_s FROM atom_ttft_split) AS p_queue_s,
+  1 - (SELECT max(f) FROM atom_stage_fr) AS p_starved,
   (SELECT v FROM mv WHERE k = 'd_running') AS d_running, (SELECT v FROM mv WHERE k = 'd_waiting_kv') AS d_waiting_kv,
-  (SELECT v FROM mv WHERE k = 'd_xfer_l') / (SELECT v FROM mv WHERE k = 'd_xfers') AS d_xfer_s,
+  (SELECT pd_transfer_s FROM atom_ttft_split) AS d_xfer_s,
   (SELECT v FROM mv WHERE k = 'd_retained') / (SELECT v FROM mv WHERE k = 'd_evicted') AS d_retention_s,
   (SELECT min(ret) FROM dn) AS d_retention_min_s,
   (SELECT v FROM mp WHERE metric = 'r_decode' AND part = 'relocate') / (SELECT v FROM mv WHERE k = 'r_decode') AS r_relocate_share
@@ -592,6 +594,15 @@ FROM atom_agentx_collapse_minute c, atom_agentx_rule r
 WHERE c.wrong_way AND c.run_len >= r.run_min
   AND NOT EXISTS (SELECT 1 FROM atom_agentx_collapse_minute p WHERE p.bin = c.bin - 1 AND p.wrong_way)
 ORDER BY c.bin LIMIT 1;
+
+-- Degraded hand-off minutes (the verdict's S3): the decode holds under degraded_minutes.hit of the prefix while the
+-- worst stage's pd-send queue exceeds degraded_minutes.queue_x x stage 0's write (atom.thresholds); NULL (not
+-- measured) in a minute without both the prefix hit and the queue.
+CREATE PERFETTO TABLE atom_agentx_degraded_minute(bin LONG, degraded BOOL) AS
+SELECT bin, iif(d_hit IS NULL OR pd_queue_ms_max IS NULL, NULL,
+  d_hit < atom_th('degraded_minutes.hit')
+  AND coalesce(pd_queue_ms_max > atom_th('degraded_minutes.queue_x') * nullif(pd0_write_ms, 0), 0)) AS degraded
+FROM atom_agentx_collapse_minute ORDER BY bin;
 
 -- Per leg: the minutes it was measured in and, when never, its own input's coverage status (records; the decode
 -- servers' scrapes, never another target's; pd-send-phase, ROCm/ATOM#4369 (open)), else what it lacks.

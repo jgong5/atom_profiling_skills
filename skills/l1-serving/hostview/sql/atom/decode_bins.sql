@@ -52,12 +52,16 @@ SELECT i.*,
   8 * CAST(n / 8 AS INT) AS cell_lo
 FROM i ORDER BY node, ts;
 
--- The run's forward-vs-N slope (ms per row): least squares of TP rank 0's
--- forward on N over every decode's intervals with N >= 64 (verdict.py's beta).
-CREATE PERFETTO TABLE atom_decode_slope(beta_ms_per_row DOUBLE, intervals LONG) AS
-WITH p AS (
-  SELECT n, fwd_ms, avg(n) OVER () AS mx, avg(fwd_ms) OVER () AS my
-  FROM atom_decode_iv_n WHERE n >= 64 AND fwd_ms IS NOT NULL
+-- The run's decode slope, forward ms per row: least squares of TP rank 0's forward on N over every decode's
+-- intervals with N >= 64 and N >= start_share x the node's mean N (step-weighted). The verdict reads it from 0;
+-- the capacity ledger's upper-batch fit from its start share, the range its decode bound extrapolates from.
+CREATE PERFETTO FUNCTION atom_decode_slope(start_share DOUBLE)
+RETURNS TABLE(beta_ms_per_row DOUBLE, intervals LONG) AS
+WITH m AS (SELECT node, sum(n * steps) / sum(steps) AS n0 FROM atom_decode_iv_n WHERE n IS NOT NULL GROUP BY node),
+p AS (
+  SELECT i.n, i.fwd_ms, avg(i.n) OVER () AS mx, avg(i.fwd_ms) OVER () AS my
+  FROM atom_decode_iv_n i JOIN m USING (node)
+  WHERE i.n >= 64 AND i.n >= $start_share * m.n0 AND i.fwd_ms IS NOT NULL
 )
 SELECT iif(count(*) > 2 AND sum((n - mx) * (n - mx)) > 0, sum((n - mx) * (fwd_ms - my)) / sum((n - mx) * (n - mx)), NULL)
   AS beta_ms_per_row, count(*) AS intervals

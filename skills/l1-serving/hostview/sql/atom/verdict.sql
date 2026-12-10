@@ -9,8 +9,8 @@
 -- start stamp, and a gauge at an interval's end is its sample at the next scrape. Producer: per PP stage F (device compute
 -- share), R (device upstream wait share), steps/s; feed (the scheduler's own
 -- scrape stamps, so it stands without PP stage metrics): computed tok/s,
--- passes/s, requests waiting at the end, the share of passes under 16,320 new
--- tokens (the producer's log), and the gate summary starting nearest the
+-- passes/s, requests waiting at the end, the share of small passes (the producer's
+-- log; the importer cuts them from the token budget), and the gate summary starting nearest the
 -- interval's start (within 6 s, the earlier on a tie) with its closed seconds per gate: an 'Engine 000' log line,
 -- else the interval's delta of atom:prefill_admission_gate_seconds_total (the
 -- importer's closed-share track x the interval). An interval with neither is

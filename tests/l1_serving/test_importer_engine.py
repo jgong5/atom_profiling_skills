@@ -86,6 +86,7 @@ def test_storeload_dense_format_has_no_made_up_split(tmp_path):
 
 
 def test_capacity_inputs_through_the_run_source(tmp_path):
+    import launchfacts
     from hostview import capacity, stagefit
 
     run = sf.build(tmp_path / "runs")
@@ -96,8 +97,7 @@ def test_capacity_inputs_through_the_run_source(tmp_path):
     assert src == f"the prefill log 'Scheduled prefill batch' ({len(want)} passes in the imported range)"
     inflight, why = capacity._env_inflight(str(run), 2, sf.POINT)
     assert inflight == 4 and why.startswith("no ATOM_PP_MAX_INFLIGHT in launch/prefill.json (ATOM main's default 0)")
-    assert stagefit.token_budget(str(run)) == (
-        16384.0, "ATOM main's default (no --max-num-batched-tokens in launch/prefill.json)")
+    assert stagefit.token_budget(str(run)) == (16384.0, launchfacts.FALLBACK_SOURCE)  # no flag, no atom-root read
 
 
 def test_decode_config_from_a_launch_snapshot(tmp_path):

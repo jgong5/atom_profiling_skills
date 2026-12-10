@@ -15,14 +15,35 @@
 -- thread CPU keeps only its off-CPU time as the wait; its CPU time is host.
 -- Device time is not in the spans: on the HIP IPC path a stage's host never
 -- waits for its own GPU, so host spans cannot say which stage paces the
--- pipeline. The engine counters (atom.pp) carry device compute; atom_pp_pacing
+-- pipeline. The engine counters carry device compute (atom_stage_fr); atom_pp_pacing
 -- judges pacing only with them. Every view is empty on a trace without these roles.
 
 INCLUDE PERFETTO MODULE atom.classes;
 INCLUDE PERFETTO MODULE atom.cpuprof;
 INCLUDE PERFETTO MODULE atom.gpu;
-INCLUDE PERFETTO MODULE atom.pp;
 INCLUDE PERFETTO MODULE atom.thresholds;
+INCLUDE PERFETTO MODULE atom.verdict;
+
+-- Per PP stage over its own measured scrape intervals in the window (atom_v_stage_iv): F (device compute share),
+-- R (upstream wait share, over the intervals that carry it; NULL when none does), X = 1 - F - R, GPU seconds,
+-- steps and GPU ms per step. A stage whose engine names only the device timer's busy share (the pp-stage
+-- interim, atom_v_stage_busy_iv) has f NULL and busy_upper, an upper bound of F; else busy_upper = F + R.
+-- The card, the verdict, the capacity ledger and compare read stage F and R here only.
+CREATE PERFETTO TABLE atom_stage_fr(
+  stage LONG, window_s DOUBLE, f DOUBLE, r DOUBLE, x DOUBLE, busy_upper DOUBLE, gpu_s DOUBLE, steps DOUBLE,
+  steps_per_s DOUBLE, ms_step DOUBLE
+) AS
+WITH s AS (
+  SELECT stage, sum(dt) AS T, sum(f * dt) AS g, sum(r * dt) / sum(iif(r IS NULL, NULL, dt)) AS r,
+    sum(steps_per_s * dt) AS n, NULL AS bu
+  FROM atom_v_stage_iv GROUP BY stage
+  UNION ALL
+  SELECT stage, sum(dt), NULL, NULL, sum(steps_per_s * dt), sum(busy_upper * dt) / sum(dt)
+  FROM atom_v_stage_busy_iv WHERE stage NOT IN (SELECT stage FROM atom_v_stage_iv) GROUP BY stage
+)
+SELECT stage, T AS window_s, g / T AS f, r, 1 - g / T - r AS x, coalesce(g / T + r, bu) AS busy_upper, g AS gpu_s,
+  n AS steps, n / T AS steps_per_s, iif(n > 0, 1e3 * g / n, NULL) AS ms_step
+FROM s ORDER BY stage;
 
 -- Each loop process's loop thread: its MainThread (where every role's loop
 -- runs), else the thread with the most top-level span time.
@@ -146,15 +167,15 @@ SELECT * FROM atom_loop_split WHERE role IN ('pp_head_engine', 'pp_stage_engine'
 -- The pacing judgement's input: per stage, host own work (spans) and device
 -- compute (engine metrics), each a share of the window; demand = the larger.
 CREATE PERFETTO TABLE _atom_pp_demand(stage LONG, own_share DOUBLE, device_compute DOUBLE, demand DOUBLE) AS
-WITH st AS (SELECT stage FROM atom_pp_stage_split UNION SELECT stage FROM atom_pp_stage WHERE compute IS NOT NULL),
+WITH st AS (SELECT stage FROM atom_pp_stage_split UNION SELECT stage FROM atom_stage_fr WHERE f IS NOT NULL),
 own AS (
   SELECT stage, host + other_wait + gc + step_untracked AS own_share FROM (
     SELECT *, row_number() OVER (PARTITION BY stage ORDER BY role = 'model_worker' DESC, rank, role) AS rn
     FROM atom_pp_stage_split) WHERE rn = 1
 )
-SELECT st.stage, own.own_share, d.compute AS device_compute,
-  max(coalesce(own.own_share, 0), coalesce(d.compute, 0)) AS demand
-FROM st LEFT JOIN own USING (stage) LEFT JOIN atom_pp_stage d USING (stage);
+SELECT st.stage, own.own_share, d.f AS device_compute,
+  max(coalesce(own.own_share, 0), coalesce(d.f, 0)) AS demand
+FROM st LEFT JOIN own USING (stage) LEFT JOIN atom_stage_fr d USING (stage);
 
 -- Per PP stage, how active its GPU was (atom.gpu: rocm-smi busy %, else the gpuclk
 -- running share; the most active GPU of the stage): the check on device compute, which
@@ -209,11 +230,11 @@ s AS (
 SELECT s.stage, s.source, s.process, s.steps, s.step_mean_ms, s.own_share,
   s.own_share * (SELECT dur FROM atom_window) / 1e6 / nullif(s.steps, 0) AS own_ms_per_step,
   s.upstream_wait, s.downstream_wait,
-  d.compute AS device_compute, l.gpu_ms_per_step AS device_ms_per_step,
+  d.f AS device_compute, d.ms_step AS device_ms_per_step,
   s.own_share = (SELECT max(own_share) FROM s) AND (SELECT count(*) FROM s) > 1 AS most_host,
   iif(EXISTS (SELECT 1 FROM _atom_pp_pace),
       coalesce((SELECT p.stage FROM _atom_pp_pace p WHERE p.pacer IN ('host', 'device')) = s.stage, 0), NULL) AS paces
-FROM s LEFT JOIN atom_pp_stage d USING (stage) LEFT JOIN atom_pp_stage_loop l USING (stage)
+FROM s LEFT JOIN atom_stage_fr d USING (stage)
 ORDER BY s.stage;
 
 -- Which resource paces the PP pipeline (one row; none on a trace without

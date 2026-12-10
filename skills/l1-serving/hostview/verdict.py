@@ -51,7 +51,6 @@ VERDICT_VERSION = 6  # the page's rules: bump when a criterion or the role rule 
 
 TH = thresholds()  # every cut-off below and in the criteria (sql/atom/thresholds.sql: atom_threshold)
 CEILING_FULL_S = TH["ceiling_full_feed_s"]  # full-feed seconds the run's own ceiling needs; else the stage fit, else none (M-CEIL)
-FULL_STEP_TOK = float(launchfacts.FALLBACK["max_num_batched_tokens"])  # ATOM's default token budget
 M_CEIL = "not measured: no producer ceiling (no full-feed intervals and no stage fit; give --ceiling or a stage reference)"
 AVOIDABLE_OK = TH["avoidable_compute"]  # P8: avoidable compute (draft window rebuild + big prefix losses) per computed token
 ACCOUNT_OK = TH["account_unexplained"]  # S2: unexplained, and E-only / n.a. buckets, each at most this share of the limiting GPU's wall
@@ -61,8 +60,6 @@ HEAD_SHARE_OK = TH["head_share"]  # P10: head share, points of the stage-0 GPU's
 HEAD_GIL_OFF = TH["head_gil_off_cpu"]  # P11: the head main thread busy but off CPU, share of its samples ...
 HEAD_GIL_EXCESS = TH["head_gil_off_cpu.excess"]  # ... with another head thread on CPU this much above the base rate
 HEAD_BLOCKS_OK = TH["head_blocks"]  # P12: block accounting (allocate, publish, free) share of the head main thread's wall
-DEGRADED_HIT = TH["degraded_minutes.hit"]  # a 'degraded' hand-off minute: decode holds under this share of the prefix ...
-DEGRADED_QUEUE_X = TH["degraded_minutes.queue_x"]  # ... while the worst pd-send queue exceeds this x the stage-0 write
 DEGRADED_OK = TH["degraded_minutes"]  # S3 fails when degraded minutes exceed this share of the window
 HELD_OK = TH["held_ok"]  # D7: decode prefix held when retention suffices; a labelled default (HELD_OK_SOURCE), --held-ok
 HELD_OK_SOURCE = "calibrated on one workload, not derived"
@@ -298,6 +295,13 @@ def _f_upper_text(v: Verdict) -> str:
             f"the wait for the upstream stage), an upper bound of F; R not measured ({_engine_why(v, 'pp-stage')})")
 
 
+def _token_budget(v: Verdict) -> tuple[float, str]:
+    """A full step: the producer's token budget, its launch facts (launchfacts.resolve, whose last source is ATOM's
+    default)."""
+    fact = ((v.launch.get(v.prefill_node) or {}).get("facts") or launchfacts.resolve([], None))["max_num_batched_tokens"]
+    return float(fact["value"]), fact["source"]
+
+
 def _producer(tp, v: Verdict) -> None:
     st = _rows(tp, "SELECT * FROM atom_v_stage_iv")
     upper = False
@@ -320,12 +324,12 @@ def _producer(tp, v: Verdict) -> None:
             f["seg_ledger"] = "gate unmeasured" if f["seg_ledger"] == "gate none" else f["seg_ledger"]
     stages = sorted({r["stage"] for r in st})
     by = {s: [r for r in st if r["stage"] == s] for s in stages}
-    T = sum(r["dt"] for r in by[stages[0]])
-    F = {s: sum(r["f"] * r["dt"] for r in by[s]) / T for s in stages}
+    tp.query("INCLUDE PERFETTO MODULE atom.stages")
+    fr = {r["stage"]: r for r in _rows(tp, "SELECT * FROM atom_stage_fr")}
+    F = {s: fr[s]["busy_upper" if upper else "f"] for s in stages}
     # R (upstream wait) None when no interval carries it: I and side work then have no R to take off
-    R = {s: sum(r["r"] * r["dt"] for r in by[s]) / T if all(r["r"] is not None for r in by[s]) else _tw(by[s], "r")
-         for s in stages}
-    SPS = {s: sum(r["steps_per_s"] * r["dt"] for r in by[s]) / T for s in stages}
+    R = {s: fr[s]["r"] for s in stages}
+    SPS = {s: fr[s]["steps_per_s"] for s in stages}
     ms = {s: F[s] / SPS[s] * 1000 for s in stages}
     busy = {r["gpu_index"]: r["busy_pct"] for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'P-*'")}
     busy_src = "GPU rank in PCI order = stage (D)"
@@ -344,6 +348,7 @@ def _producer(tp, v: Verdict) -> None:
     idle = [] if upper else sorted(s for s in stages if busy.get(s) is not None and busy[s] / 100 < BUSY_VS_F * F[s])
     used = [s for s in stages if s not in idle] or stages
     b = max(stages, key=lambda s: F[s])  # the stage that paces the pipeline, flagged (V2) or not
+    T = fr[b]["window_s"]
     mean_f = sum(F[s] for s in used) / len(used)
     bal = sum(ms[s] for s in used) / len(used)
     tok = {ts: (f["tok_per_s"] or 0.0) * f["dt"] for ts, f in feed.items()}
@@ -369,14 +374,7 @@ def _producer(tp, v: Verdict) -> None:
                 d[g][0] += f[g] * r["dt"]
                 d[g][1] += r["dt"]
     floor = segs.get("floor")
-    # a full step is the producer's token budget: its launch facts, else the full feed's, else ATOM's
-    fact = ((v.launch.get(v.prefill_node) or {}).get("facts") or {}).get("max_num_batched_tokens")
-    step, step_src = ((float(fact["value"]), fact["source"]) if fact and fact["source"] != launchfacts.FALLBACK_SOURCE
-                      else (None, ""))
-    if not step and floor and floor["passes"]:
-        step, step_src = floor["tok"] / floor["passes"], "full-feed tok/pass"
-    if not step:
-        step, step_src = FULL_STEP_TOK, f"{launchfacts.FALLBACK_SOURCE}: {FULL_STEP_TOK:,.0f}"
+    step, step_src = _token_budget(v)
     # passes beyond full steps on the binding stage: x the run's own per-pass fixed cost (_p3_fit) = P3
     excess = sum(max(0.0, passes.get(r["ts"], 0.0) - tok.get(r["ts"], 0.0) / step) for r in by[b])
     tok_s = sum(tok.values()) / T
@@ -543,7 +541,7 @@ def _ceiling(v: Verdict, given: float | None, ref: dict | None) -> None:
     p, sf = v.producer, v.stagefit
     cap = _capacity_c(v)
     ff = p.get("full_feed") if p else None
-    step = (p.get("full_step_tok") if p else None) or FULL_STEP_TOK
+    step = p["full_step_tok"] if p else _token_budget(v)[0]
     full = None
     if ff and ff["F"] > 0:
         full = {"tok_s": ff["tok_s"] / ff["F"], "rate": ff["tok_s"], "F": ff["F"], "seconds": ff["seconds"],
@@ -754,13 +752,8 @@ def _decode(tp, v: Verdict) -> None:
         r["steps"] = r["steps_per_s"] * r["dt"]
         r["fwd_ms"] = 1000 * r["fwd_share"] / r["fwds_per_s"] if r["fwd_share"] is not None and r["fwds_per_s"] else None
         r["N"] = r["rows_per_s"] / r["batches_per_s"] if r["rows_per_s"] is not None and r["batches_per_s"] else None
-    pts = [(r["N"], r["fwd_ms"]) for r in rows if r["N"] and r["N"] >= 64 and r["fwd_ms"]]
-    beta = None
-    if len(pts) > 2:
-        mx = sum(p[0] for p in pts) / len(pts)
-        my = sum(p[1] for p in pts) / len(pts)
-        sxx = sum((p[0] - mx) ** 2 for p in pts)
-        beta = sum((p[0] - mx) * (p[1] - my) for p in pts) / sxx if sxx else None
+    tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
+    beta = _rows(tp, "SELECT beta_ms_per_row FROM atom_decode_slope(0)")[0]["beta_ms_per_row"]
     busy: dict[str, list[float]] = {}
     for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'D*' OR node GLOB 'S*'"):
         busy.setdefault(r["node"], []).append(r["busy_pct"])
@@ -818,7 +811,8 @@ def _decode_hold(tp, v: Verdict) -> dict:
         ses = _rows(tp, "SELECT * FROM atom_agentx_session")
         col = _rows(tp, "SELECT * FROM atom_agentx_collapse")
         cst = _rows(tp, "SELECT state, why FROM atom_agentx_collapse_status")
-        cmin = _rows(tp, "SELECT bin, d_hit, pd_queue_ms_max, pd0_write_ms FROM atom_agentx_collapse_minute")
+        cmin = _rows(tp, "SELECT bin, d_hit, pd_queue_ms_max FROM atom_agentx_collapse_minute")
+        dmin = _rows(tp, "SELECT bin, degraded FROM atom_agentx_degraded_minute")
         summ = _rows(tp, "SELECT * FROM atom_agentx_summary")
         pds = _rows(tp, "SELECT * FROM atom_agentx_pdsend_stage WHERE sends_per_s > 0")
         legs = _rows(tp, "SELECT substr(track, length('deferred free held leg=') + 1) AS leg, mean FROM atom_proc_counter_mean "
@@ -834,11 +828,9 @@ def _decode_hold(tp, v: Verdict) -> dict:
     out = {"nodes": {}, "session": ses[0] if ses else {}, "collapse": col[0] if col else None,
            "collapse_state": cst[0] if cst else None, "summary": summ[0] if summ else {},
            "pdsend": pds, "legs": {r["leg"]: r["mean"] for r in legs if r["mean"] is not None}}
-    # degraded minutes: the decode holds under half the prefix while pd-send queues > 3x its write; a minute
-    # without both signals is not measured, and with no measured minute the share is None (not 0)
-    meas = [r for r in cmin if r["d_hit"] is not None and r["pd_queue_ms_max"] is not None]
-    deg = [r["bin"] for r in meas if r["d_hit"] < DEGRADED_HIT
-           and r["pd_queue_ms_max"] > DEGRADED_QUEUE_X * (r["pd0_write_ms"] or float("inf"))]
+    # degraded minutes (atom_agentx_degraded_minute); with no measured minute the share is None (not 0)
+    meas = [r for r in dmin if r["degraded"] is not None]
+    deg = [r["bin"] for r in meas if r["degraded"]]
     out["degraded"] = {"minutes": len(deg), "window_minutes": len(cmin), "measured_minutes": len(meas),
                        "share": len(deg) / len(cmin) if meas else None, "first": deg[0] if deg else None,
                        "missing": [s for s, k in (("decode prefix hit (no atom:prefix_cache_cached_tokens_total over "
@@ -881,53 +873,36 @@ def _quantiles(tp) -> dict[str, dict[str, float]]:
 
 # -- TTFT -----------------------------------------------------------------------------------
 def _ttft(tp, v: Verdict) -> None:
-    """Mean TTFT by segment from window means (ratios of means): producer queue (request_queue_time, which counts
-    a request parked on a Store load: its share by Little, parked / finished per s, E), producer running = prefill
-    (Little: running / finished per s), decode queue
-    (request_queue_time, from its arrival to its first schedule) of which the P->D transfer
-    (pd_kv_transfer), one decode step; their sum against the client's mean TTFT."""
-    m = {(r["role"], r["node"], r["track"]): r["mean"] for r in _rows(
-        tp, "SELECT role, node, track, mean FROM atom_proc_counter_mean WHERE role IN "
-            "('scheduler (engine metrics)', 'decode engine (engine metrics)')")}
-
-    def get(role: str, track: str) -> list[float]:
-        return [x for (r, _, t), x in m.items() if r == role and t == track and x is not None]
-
-    sch = "scheduler (engine metrics)"
-    dec = "decode engine (engine metrics)"
-    pq_s, pq_n = sum(get(sch, "request queue seconds/s")), sum(get(sch, "requests queued/s"))
-    run, fin = sum(get(sch, "requests_running")), sum(get(sch, "requests finished/s"))
-    dq_s, dq_n = sum(get(dec, "request queue seconds/s")), sum(get(dec, "requests queued/s"))
-    x_l, x_n = sum(get(dec, "P->D kv transfers in flight")), sum(get(dec, "P->D kv transfers/s"))
-    cl = _rows(tp, "SELECT avg(EXTRACT_ARG(s.arg_set_id, 'debug.ttft_ms')) / 1000.0 AS ttft, count(*) AS n "
-                   "FROM slice s, atom_window w WHERE s.name = 'request' AND s.ts >= w.ts AND s.ts + s.dur <= w.ts_end "
-                   "AND EXTRACT_ARG(s.arg_set_id, 'debug.ttft_ms') > 0")
+    """Mean TTFT by segment over the phase's requests (atom_ttft_split: producer queue, producer running = prefill,
+    decode queue of which the P->D transfer, the Store-load park inside the queue) and one decode step; their sum
+    against the client's mean TTFT."""
     if v.aggregated:
         v.why["ttft"] = "not applicable: aggregated server: the split is the P/D path's (producer queue, P->D transfer)"
         return
-    miss = [k for k, ok in (("the producer's queue time (atom:request_queue_time_seconds of the prefill server)", pq_n),
-                            ("the producer's finished requests (atom:requests_finished_total)", fin),
-                            ("the decode queue time (atom:request_queue_time_seconds of a decode server)", dq_n),
-                            ("client TTFT (request slices: " + (_cov_status(v, "records") or "none in the window") + ")",
-                             cl and cl[0]["ttft"])) if not ok]
+    tp.query("INCLUDE PERFETTO MODULE atom.requests")
+    t = _rows(tp, "SELECT * FROM atom_ttft_split")[0]
+    miss = [k for k, x in (("the producer's queue time (atom:request_queue_time_seconds of the prefill server)",
+                            t["producer_queue_s"]),
+                           ("the producer's finished requests (atom:requests_finished_total)", t["producer_running_s"]),
+                           ("the decode queue time (atom:request_queue_time_seconds of a decode server)", t["decode_queue_s"]),
+                           ("client TTFT (request slices: " + (_cov_status(v, "records") or "none in the window") + ")",
+                            t["client_mean_s"])) if x is None]
     if miss:
         v.why["ttft"] = "not measured: " + "; ".join(miss) + " not in the trace"
         v.notes.append(f"TTFT split: {v.why['ttft']}")
         return
     step = sum(d["wall_ms"] for d in v.decode) / len(v.decode) / 1000 if v.decode else None  # None: no decode steps
     # no P->D transfer series: the transfer stays inside the decode queue segment, unsplit (never a 0 s transfer)
-    seg = {PQ: pq_s / pq_n, PR: run / fin,
-           "decode queue excl. P->D transfer": dq_s / dq_n - (x_l / x_n if x_n else 0.0),
-           "P->D transfer": x_l / x_n if x_n else None, "first decode step": step}
+    seg = {PQ: t["producer_queue_s"], PR: t["producer_running_s"], "decode queue excl. P->D transfer": t["decode_queue_s"],
+           "P->D transfer": t["pd_transfer_s"], "first decode step": step}
     tot = sum(x for x in seg.values() if x is not None)
-    client = cl[0]["ttft"]
-    parked = sum(get(sch, "requests_parked_kv_load"))
+    client = t["client_mean_s"]
     un = {k: f"not measured (no decode steps: {v.why.get('decode')})" for k, x in seg.items() if x is None}
-    if not x_n:
+    if t["pd_transfer_s"] is None:
         un["P->D transfer"] = ("not measured (no atom:pd_kv_transfer_seconds of a decode server): inside the decode "
                                "queue segment")
-    v.ttft = {"client_mean_s": client, "requests": cl[0]["n"], "segments": seg, "sum_s": tot, "closure": tot / client - 1,
-              "store_load_wait_s_E": parked / fin if parked else None, "unmeasured": un}
+    v.ttft = {"client_mean_s": client, "requests": t["requests"], "segments": seg, "sum_s": tot, "closure": tot / client - 1,
+              "store_load_wait_s_E": t["store_park_s"], "unmeasured": un}
 
 
 # -- tracepoints ----------------------------------------------------------------------------
@@ -2148,7 +2123,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                     "; ".join(x for x in (
                         f"collapse from minute {col['start_minute']} for {col['run_minutes']} min" if col else "",
                         (f"degraded {dg['minutes']} of {dg['window_minutes']} min ({dsh:.0%}; from minute {dg['first']}): "
-                         f"decode prefix held < {DEGRADED_HIT} and pd-send queue > {DEGRADED_QUEUE_X:g}x write") if dsh else "",
+                         f"decode prefix held < {TH['degraded_minutes.hit']} and pd-send queue > {TH['degraded_minutes.queue_x']:g}x write") if dsh else "",
                         (f"not judged: {', '.join(miss) or 'the degraded-minute signals'} not measured in any minute"
                          if dsh is None and not col else ""),
                         f"not judged: {'; '.join(nj)}" if nj and dsh is not None else "") if x)))
@@ -2177,7 +2152,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         gap = [k for k in un if k != "P->D transfer"]
         ok = (abs(t["closure"]) <= TH["ttft_closure"] and pq <= pr) if not gap else (False if pq > pr else None)
         C(Criterion("S6", "TTFT", round(t["closure"], 4), t6, ok,
-                    "atom_proc_counter_mean (queue times, Little), request slices", "D",
+                    "atom_ttft_split (queue times, Little; the phase's requests)", "D",
                     f"client {t['client_mean_s']:.2f} s = " + " + ".join(f"{k} {x:.2f}" if x is not None else f"{k} {un[k]}"
                                                                      for k, x in sg.items())
                     + f" = {t['sum_s']:.2f} s ({t['closure']:+.1%})"
@@ -2185,7 +2160,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                        if t.get("store_load_wait_s_E") else "")
                     + (f"; not judged: {', '.join(gap)} not measured" if gap and ok is None else "")))
     else:
-        C(Criterion("S6", "TTFT", None, t6, None, "atom_proc_counter_mean, request slices", "n/a",
+        C(Criterion("S6", "TTFT", None, t6, None, "atom_ttft_split", "n/a",
                     v.why.get("ttft", "")))
     _client_errors(v, pj, C)
     t8 = "every node samples GPU clocks / power"
