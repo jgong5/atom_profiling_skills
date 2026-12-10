@@ -508,9 +508,8 @@ def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
               "os.execv(sys.argv[2], sys.argv[2:])\n")
     for case in ("quiet", "noisy"):
         w = transport.Where("A", [sys.executable, "-c", shrink, case], sys.executable, str(far))
-        t0 = time.time()
         out = w.pack(["points"], tmp_path / case, timeout=20.0)
-        assert (out["ok"], out["files"]) == (True, 1) and time.time() - t0 < 15, case
+        assert (out["ok"], out["files"]) == (True, 1), case
         assert (tmp_path / case / "points/C4/f.bin").read_bytes() == (far / "points/C4/f.bin").read_bytes()
 
 

@@ -9,7 +9,7 @@ The skill names no ssh or docker: a prefix is whatever the user's site uses (``[
 hands the argv to a remote shell and a docker one does not, so every argv item is checked against SAFE_ARG and any
 other value (a server argv, a URL with a query, a regex) goes to the agent as one JSON object on stdin. Before the run
 dir exists (plan, check, init), the agent runs from stdin (``python3 -I -``), its options on the argv; nothing is
-written on the far side. The clock offset keeps D9's method: one session, a stamp loop, the smallest-RTT stamp of ten.
+written on the far side. The clock offset uses one session, a stamp loop, and the smallest-RTT stamp of ten.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ class Where:
         return out
 
     def clock(self, timeout: float = 60.0) -> dict:
-        """This place's clock minus the driver's: the stamp loop through the prefix (D9), a clock_offset row."""
+        """This place's clock minus the driver's: the stamp loop through the prefix, a clock_offset row."""
         if self.local:
             return {"host": self.label, "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"}
         session = subprocess.Popen(self.argv("stamp-loop"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
