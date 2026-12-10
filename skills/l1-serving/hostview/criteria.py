@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from hostview import coverage as cov
+from hostview.query import thresholds
 
 FLAGS = ("kernel", "structural", "validity")  # never decides; listed apart (a topology lever); a confound, never a lever
 NEEDS = (*cov.FAMILY_KEY, "spans")
@@ -296,5 +297,5 @@ CRITERIA: tuple[Row, ...] = (
     Row("C", "C", "demand", "client", None, ("records",), lever="raise C (a concurrency sweep)", gain=_c,
         instead_of="S9"),
     Row("S9", "S", "system", "spare", "spare_share", ("pp-stage", "forward-steps"), ("structural",),
-        lever="topology (P:D ratio)", gain=_s9, unmade_target="<= 0.15"),
+        lever="topology (P:D ratio)", gain=_s9, unmade_target=f"<= {thresholds()['spare_share']:g}"),
 )
