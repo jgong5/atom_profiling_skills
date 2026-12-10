@@ -27,12 +27,12 @@ def role_from_labels(labels: list[str]) -> str:
     return ""
 
 
-def fill_stage_rank(by_pid: dict[int, ProcRec], ppid: dict[int, int]) -> None:
+def fill_stage_rank(recs: dict, parent_of: dict) -> None:
     """Role, stage and rank from the title where the record lacks them, a role's own stage (the PP head's),
     then a process without a stage takes its parent's (a worker its engine's, a sender its worker's); each
-    stage keeps where it came from (``stage_source``). ``by_pid`` and ``ppid`` (pid -> parent pid) are in
-    one pid namespace."""
-    for r in by_pid.values():
+    stage keeps where it came from (``stage_source``). ``recs`` and ``parent_of`` (key -> its parent's key) share
+    one key space: host pids, or a node dir's record keys."""
+    for r in recs.values():
         if r.stage is not None and not r.stage_source:
             r.stage_source = "record"
         m = match_title(r.title or "")
@@ -44,16 +44,16 @@ def fill_stage_rank(by_pid: dict[int, ProcRec], ppid: dict[int, int]) -> None:
         if r.stage is None and ROLES.get(r.role, {}).get("stage") is not None:
             r.stage, r.stage_source = ROLES[r.role]["stage"], "role"
 
-    def stage(pid: int, depth: int) -> int | None:
-        r, parent = by_pid[pid], ppid.get(pid)
-        if r.stage is None and parent in by_pid and parent != pid and depth < 8:
+    def stage(key, depth: int) -> int | None:
+        r, parent = recs[key], parent_of.get(key)
+        if r.stage is None and parent in recs and parent != key and depth < 8:
             r.stage = stage(parent, depth + 1)
             if r.stage is not None:
-                r.stage_source = f"parent ({by_pid[parent].stage_source})"
+                r.stage_source = f"parent ({recs[parent].stage_source})"
         return r.stage
 
-    for pid in by_pid:
-        stage(pid, 0)
+    for key in recs:
+        stage(key, 0)
 
 
 def label(r: ProcRec) -> str:
