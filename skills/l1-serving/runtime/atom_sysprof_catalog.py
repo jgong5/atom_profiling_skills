@@ -303,50 +303,47 @@ ENGINE_CORE: tuple[tuple[str, str, str, str], ...] = (
 #   triggers  the first one a process runs arms the role; () = unhooked
 #   spans     the catalog above; records: ring records (a power of two; the drainer empties the ring
 #             once a second)
-#   titles    (pattern on the process title or command line, the field its group is): the collector
-#             and the exporter name a process by the first row whose pattern matches
+#   titles    patterns on the process title or command line, their named groups the process's fields
+#             (stage, rank, dp, port): the collector and the exporter name a process by the first row
+#             whose pattern matches
 #   stage     the stage a process of the role has by definition (the PP head's 0)
 #   prefix    the span-name prefix only this role records: names a process without a role record
 #   rate      the collector's austin rate, Hz (0 = none)
-#   label     display formats, the first whose fields are all known ({stage} {rank} {port} {pid})
+#   label     display formats, the first whose fields are all known ({stage} {rank} {dp} {port} {pid})
 #   order     sibling order inside a node (+ stage, + 10 x stage + rank for a ranked process)
-_TITLE_TP = r"(?:^|::)(?:DP\d+)?TP(\d+)(?!\d)"
+_TITLE_TP = r"(?:^|::)(?:DP(?P<dp>\d+))?TP(?P<rank>\d+)(?!\d)"
 ROLES: dict[str, dict] = {
     "pp_head_engine": {"triggers": ((_PPE, "PPEngineCoreProc._head_busy_loop"),), "spans": PP_HEAD,
-                       "records": 1 << 22, "titles": ((r"EngineCore_PP(0)(?!\d)", "stage"),), "stage": 0,
+                       "records": 1 << 22, "titles": (r"EngineCore_PP(?P<stage>0)(?!\d)",), "stage": 0,
                        "prefix": "head.", "rate": 100, "label": ("EngineCore_PP{stage} (head)",), "order": 10},
     "pp_stage_engine": {"triggers": ((_PPE, "PPEngineCoreProc._downstream_busy_loop"),), "spans": PP_STAGE,
-                        "records": 1 << 18, "titles": ((r"EngineCore_PP(\d+)", "stage"),), "prefix": "stage.",
+                        "records": 1 << 18, "titles": (r"EngineCore_PP(?P<stage>\d+)",), "prefix": "stage.",
                         "rate": 20, "label": ("EngineCore_PP{stage}", "EngineCore_PP?"), "order": 10},
     "model_worker": {"triggers": ((_AP, "AsyncIOProc.busy_loop"),), "spans": RUNNER, "records": 1 << 20,
-                     "titles": ((_TITLE_TP, "rank"),), "prefix": "runner.", "rate": 20,
-                     "label": ("TP{rank} (stage {stage})", "TP{rank}", "TP?"), "order": 40},
+                     "titles": (_TITLE_TP,), "prefix": "runner.", "rate": 20,
+                     "label": ("TP{rank} (stage {stage})", "DP{dp}TP{rank}", "TP{rank}", "TP?"), "order": 40},
     "kv_sender": {"triggers": ((_SP, "child_main"),), "spans": PD_SEND, "records": 1 << 21,
-                  "titles": ((r"pd-send-pp(\d+)", "stage"),), "prefix": "pd.", "rate": 5,
+                  "titles": (r"pd-send-pp(?P<stage>\d+)",), "prefix": "pd.", "rate": 5,
                   "label": ("pd-send pp{stage}", "pd-send"), "order": 140},
     "engine": {"triggers": ((_EC, "EngineCore.busy_loop"), (_EC, "DPEngineCoreProc.busy_loop")),
-               "spans": ENGINE_CORE, "records": 1 << 20, "titles": ((r"(?:^|::)EngineCore(?:_DP\d+)?(?!\w)", None),),
-               "prefix": "ec.", "rate": 50, "label": ("EngineCore",), "order": 10},
-    "api": {"triggers": (), "spans": (), "titles": ((r"openai_server", None),), "label": ("API server",), "order": 5},
-    "router": {"triggers": (), "spans": (), "titles": ((r"(?:^|/)atomesh(?:\s|$)", None),),
+               "spans": ENGINE_CORE, "records": 1 << 20, "titles": (r"(?:^|::)EngineCore(?:_DP(?P<dp>\d+))?(?!\w)",),
+               "prefix": "ec.", "rate": 50, "label": ("EngineCore_DP{dp}", "EngineCore"), "order": 10},
+    "api": {"triggers": (), "spans": (), "titles": (r"openai_server",), "label": ("API server",), "order": 5},
+    "router": {"triggers": (), "spans": (), "titles": (r"(?:^|/)atomesh(?:\s|$)",),
                "label": ("router (atomesh)",), "order": 150},
-    "store_master": {"triggers": (), "spans": (), "titles": ((r"(?:^|/)mooncake_master(?:\s.*?--rpc_port=(\d+)|\s|$)", "port"),),
+    "store_master": {"triggers": (), "spans": (), "titles": (r"(?:^|/)mooncake_master(?:\s.*?--rpc_port=(?P<port>\d+)|\s|$)",),
                      "label": ("Store master :{port}", "Store master :{pid}"), "order": 160},
-    "store_client": {"triggers": (), "spans": (), "titles": ((r"(?:^|/)mooncake_client(?:\s.*?--port=(\d+)|\s|$)", "port"),),
+    "store_client": {"triggers": (), "spans": (), "titles": (r"(?:^|/)mooncake_client(?:\s.*?--port=(?P<port>\d+)|\s|$)",),
                      "label": ("Store client :{port}", "Store client :{pid}"), "order": 170},
 }
 
 
 def match_title(title: str) -> dict:
-    """The first row whose title pattern matches ``title``: {"role": ..., and its group's field as an int}; {}."""
+    """The first row whose title pattern matches ``title``: {"role": ..., and its named groups' fields as ints}; {}."""
     for role, r in ROLES.items():
-        for pat, what in r.get("titles", ()):
-            m = re.search(pat, title or "")
-            if m:
-                out: dict = {"role": role}
-                if what and m.group(1) is not None:
-                    out[what] = int(m.group(1))
-                return out
+        for pat in r.get("titles", ()):
+            if m := re.search(pat, title or ""):
+                return {"role": role, **{k: int(v) for k, v in m.groupdict().items() if v is not None}}
     return {}
 
 

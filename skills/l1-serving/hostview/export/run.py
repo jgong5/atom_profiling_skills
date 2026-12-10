@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``export-run``: a run directory -> one Perfetto trace (contract section 3).
+"""``export-run``: a run directory -> one Perfetto trace.
 
 RUN is a recording, ``<run_dir>/host``. With ``--point`` (the phase's label):
 everything the run importer writes (``export.importer``: engine scrape, node

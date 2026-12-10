@@ -2,11 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Process names and labels (contract section 4), from the catalog's ROLES rows.
+"""Process names and labels, from the catalog's ROLES rows.
 
 Name ``"<node> · <label>"``, the label from the role's row: ``EngineCore_PP0 (head)``,
-``EngineCore_PP3``, ``TP0 (stage 3)``, ``pd-send pp3``, ``EngineCore``, ``TP5``. Labels
-``node= role= title= pid= host=`` and ``stage= rank=`` when known. The SQL (``atom.procs``)
+``EngineCore_PP3``, ``TP0 (stage 3)``, ``pd-send pp3``, ``EngineCore``, ``EngineCore_DP1``, ``TP5``,
+``DP1TP0``. Labels ``node= role= title= pid= host=`` and ``stage= stage_source= rank=`` when known. The SQL (``atom.procs``)
 reads role / stage / rank back from the labels.
 """
 
@@ -29,21 +29,27 @@ def role_from_labels(labels: list[str]) -> str:
 
 def fill_stage_rank(by_pid: dict[int, ProcRec], ppid: dict[int, int]) -> None:
     """Role, stage and rank from the title where the record lacks them, a role's own stage (the PP head's),
-    then a process without a stage takes its parent's (a worker its engine's, a sender its worker's).
-    ``by_pid`` and ``ppid`` (pid -> parent pid) are in one pid namespace."""
+    then a process without a stage takes its parent's (a worker its engine's, a sender its worker's); each
+    stage keeps where it came from (``stage_source``). ``by_pid`` and ``ppid`` (pid -> parent pid) are in
+    one pid namespace."""
     for r in by_pid.values():
+        if r.stage is not None and not r.stage_source:
+            r.stage_source = "record"
         m = match_title(r.title or "")
         r.role = r.role or m.get("role", "")
         if m.get("role") == r.role:
-            r.stage = m.get("stage") if r.stage is None else r.stage
+            if r.stage is None and m.get("stage") is not None:
+                r.stage, r.stage_source = m["stage"], "title"
             r.rank = m.get("rank") if r.rank is None else r.rank
-        if r.stage is None:
-            r.stage = ROLES.get(r.role, {}).get("stage")
+        if r.stage is None and ROLES.get(r.role, {}).get("stage") is not None:
+            r.stage, r.stage_source = ROLES[r.role]["stage"], "role"
 
     def stage(pid: int, depth: int) -> int | None:
         r, parent = by_pid[pid], ppid.get(pid)
         if r.stage is None and parent in by_pid and parent != pid and depth < 8:
             r.stage = stage(parent, depth + 1)
+            if r.stage is not None:
+                r.stage_source = f"parent ({by_pid[parent].stage_source})"
         return r.stage
 
     for pid in by_pid:
@@ -62,7 +68,7 @@ def label(r: ProcRec) -> str:
 def labels(r: ProcRec, node_tag: str) -> list[str]:
     out = [f"node={node_tag}", f"role={r.role or 'unknown'}", f"title={r.title}", f"pid={r.pid}", f"host={r.host}"]
     if r.stage is not None:
-        out.append(f"stage={r.stage}")
+        out += [f"stage={r.stage}", f"stage_source={r.stage_source}"]
     if r.rank is not None:
         out.append(f"rank={r.rank}")
     if r.key != str(r.pid):

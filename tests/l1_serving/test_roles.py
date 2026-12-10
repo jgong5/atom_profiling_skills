@@ -9,7 +9,7 @@ import json
 
 import host_fixture as hf
 
-PROBE = {"triggers": (("probe.mod", "Probe.loop"),), "spans": (), "titles": ((r"ATOM::Probe(\d+)", "rank"),),
+PROBE = {"triggers": (("probe.mod", "Probe.loop"),), "spans": (), "titles": (r"ATOM::Probe(?P<rank>\d+)",),
          "prefix": "probe.", "rate": 7, "label": ("Probe {rank}",), "order": 300}
 
 
@@ -90,3 +90,33 @@ def test_a_kv_senders_xfer_carries_its_queue_wait(sp, tp_bin, tmp_path):
     got = _rows(out, "SELECT count(*) AS n FROM slice s JOIN args a USING (arg_set_id) "
                      "WHERE s.name = 'pd.xfer' AND a.key = 'debug.queue_ms'")
     assert got[0]["n"] > 0
+
+
+def test_dp_engines_and_workers_keep_their_dp_rank(sp):
+    naming, rec = sp.load("hostview.export.naming"), sp.load("hostview.export.nodedir").ProcRec
+    titles = ("ATOM::EngineCore_DP0", "ATOM::EngineCore_DP1", "ATOM::DP0TP0", "ATOM::DP1TP0", "ATOM::EngineCore")
+    recs = {pid: rec(pid, title=t) for pid, t in enumerate(titles, 1)}
+    naming.fill_stage_rank(recs, {})
+    assert [naming.label(r) for r in recs.values()] == ["EngineCore_DP0", "EngineCore_DP1", "DP0TP0", "DP1TP0", "EngineCore"]
+
+
+def test_a_process_says_its_parent_and_where_its_stage_came_from(sp, tp_bin, tmp_path):
+    export = sp.load("hostview.export.run")
+    out = str(tmp_path / "run.pftrace")
+    export.export_run(str(hf.build(tmp_path / "runs")), out, point=hf.POINT, agg_jobs=1)
+    got = _rows(out, "SELECT p.name AS process, a.display_value AS label FROM process p JOIN args a USING (arg_set_id) "
+                     "WHERE a.key GLOB 'chrome.process_label*' AND (a.display_value GLOB 'parent=*' "
+                     "OR a.display_value GLOB 'stage_source=*') AND p.name GLOB 'P-a *' ORDER BY 1, 2")
+    assert [(r["process"], r["label"]) for r in got] == [
+        ("P-a · EngineCore_PP0 (head)", "parent=API server"), ("P-a · EngineCore_PP0 (head)", "stage_source=record"),
+        ("P-a · EngineCore_PP1", "parent=API server"), ("P-a · EngineCore_PP1", "stage_source=record"),
+        ("P-a · TP0 (stage 0)", "stage_source=parent (record)"), ("P-a · TP0 (stage 1)", "stage_source=parent (record)"),
+        ("P-a · pd-send pp0", "stage_source=record")]
+
+
+def test_a_stage_from_the_title_or_the_role_says_so(sp):
+    naming, rec = sp.load("hostview.export.naming"), sp.load("hostview.export.nodedir").ProcRec
+    recs = {8: rec(8, title="ATOM::EngineCore_PP2"), 9: rec(9, role="pp_head_engine")}
+    naming.fill_stage_rank(recs, {})
+    assert [(naming.label(r), r.stage_source) for r in recs.values()] == [
+        ("EngineCore_PP2", "title"), ("EngineCore_PP0 (head)", "role")]

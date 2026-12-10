@@ -450,8 +450,10 @@ class RunImporter:
                 ns, upid = "host (virtual pid: equals a container pid)", n.vpid()
             else:
                 ns, upid = "host", node_pid(n.idx, pid)
-            up = naming.describe(self.w, r, n.tag, n.idx, upid,
-                                 [f"host_pid={pid}", f"pid_ns={ns}", f"comm={procs[pid].comm}"])
+            extra = [f"host_pid={pid}", f"pid_ns={ns}", f"comm={procs[pid].comm}"]
+            if (pp := rows.get(self.parents[n.idx].get(pid))) is not None and pp.role == "api":
+                extra.append(f"parent={naming.label(pp)}")
+            up = naming.describe(self.w, r, n.tag, n.idx, upid, extra)
             self.proc_uuid[(n.idx, pid)] = up
             if pid in mapped:
                 self.rec_up[(n.idx, r.key)] = up
