@@ -322,7 +322,7 @@ class Page(HTMLParser):
         self._t, self._in_style = None, False
 
     def close(self):
-        if self.cdata_elem:  # an unclosed <style> or <script>: a browser still applies it
+        if self.cdata_elem in ("style", "script"):  # unclosed: a browser still applies it
             self.refused.append(f"unparsed at end of file {self.rawdata[:40]!r}")
             self.rawdata = ""  # so html.parser 3.12.12 and later do not pass it on as data
         super().close()
@@ -363,10 +363,11 @@ def check_overview(out) -> list:
     try:
         html = (out / "overview.html").read_text(encoding="utf-8")
         # html.parser before 3.12.12 ends a <style> at `</ style>` or `</style\v>`, which a browser
-        # does not, and raises on `<![foo[`: refuse both, and drop them so every html.parser reads text.
+        # does not, and raises on `<![foo[`: refuse both, and blank them so every html.parser reads text
+        # (a space, as deleting them can join their neighbours into a new one).
         odd = r"</(?![a-z][a-z0-9]*>)|<!\[(?!CDATA\[)"
         page.refused += [repr(m[:40]) for m in re.findall(f"(?:{odd}).*", html)]
-        page.feed(re.sub(odd, "", html))
+        page.feed(re.sub(odd, " ", html))
         page.close()
     except (OSError, ValueError) as e:
         return fails + [f"overview.html: {e}"]

@@ -336,7 +336,8 @@ BROKEN_PAGES = [
         ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'"),
         ("<style></ style>{}body{background:url(https://example.com/a.png)}</style>",
          "'</ style>{}body{background:url(https://e', <style> holds '()/'"),
-        ("<![foo[ x ]]>", "'<![foo[ x ]]>'")]),
+        ("<![foo[ x ]]>", "'<![foo[ x ]]>'"),
+        ("<<![![foo[ x ]]>", "'<![![foo[ x ]]>'")]),
 ]
 
 
