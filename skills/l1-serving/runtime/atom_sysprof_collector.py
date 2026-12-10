@@ -834,7 +834,7 @@ def _first(*vals):
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[2])
-    ap.add_argument("--out", required=True, help="node dir (contract section 2)")
+    ap.add_argument("--out", required=True, help="node dir")
     ap.add_argument("--spans-dir", help="drain files (default <out>/spans)")
     ap.add_argument("--austin", help="austin binary")
     ap.add_argument("--tap", help="austin_tap.py")

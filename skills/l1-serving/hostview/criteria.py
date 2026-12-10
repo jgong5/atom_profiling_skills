@@ -41,6 +41,7 @@ class Row:
     gain: Callable | None = None  # (context, criterion) -> (tok/s/GPU or None, basis)
     handoff: int = 0  # its place among the hand-off role's own criteria (1 first); 0: not one of them
     instead_of: str = ""  # the row it stands in for: it exists only when its own input made it
+    unmade_target: str = "-"  # the target the row shows when no input made it
 
     def __post_init__(self) -> None:
         bad = [x for x in self.flags if x not in FLAGS] + [x for x in self.needs if x not in NEEDS]
@@ -295,5 +296,5 @@ CRITERIA: tuple[Row, ...] = (
     Row("C", "C", "demand", "client", None, ("records",), lever="raise C (a concurrency sweep)", gain=_c,
         instead_of="S9"),
     Row("S9", "S", "system", "spare", "spare_share", ("pp-stage", "forward-steps"), ("structural",),
-        lever="topology (P:D ratio)", gain=_s9),
+        lever="topology (P:D ratio)", gain=_s9, unmade_target="<= 0.15"),
 )

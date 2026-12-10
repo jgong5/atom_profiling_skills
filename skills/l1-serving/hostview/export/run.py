@@ -409,7 +409,8 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
     for nd, ctx in placed:
         procs = _one_session(nd.procs(), full_range, ctx.tag, notes)
         _fill_roles(procs, ctx.tag, problems)
-        naming.fill_stage_rank({r.pid: r for r in procs.values()}, {r.pid: r.ppid for r in procs.values()})
+        key_of = {r.pid: r.key for r in procs.values()}  # ponytail: a reused pid's children go to its last record
+        naming.fill_stage_rank(procs, {k: key_of.get(r.ppid) for k, r in procs.items()})
         entries = sorted(procs.values(), key=lambda r: (naming.order(r), r.pid, r.key))
         for rec in entries:
             if rec.mojo:

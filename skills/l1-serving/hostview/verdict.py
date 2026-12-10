@@ -2227,6 +2227,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                     None if spare is None else spare <= TH["spare_share"], "atom_v_decode_iv running / seats", "M" if spare is not None else "n/a",
                     "; ".join(miss) + ("; " if miss else "")
                     + "seats: " + "; ".join(f"{d['node']} {d['seats']} ({d['seats_source']})" for d in v.decode)))
+    _complete(v)
 
 
 def _sizes_text(sizes: list[int]) -> str:
@@ -2266,17 +2267,18 @@ NEED_LABEL = {"pp-stage": "producer stage intervals", "forward-steps": "decode s
 
 def _need(v: Verdict, key: str) -> str:
     """A need's status: 'present', else why the trace lacks it (the producer's and the decodes' intervals by their
-    why, an engine family by its coverage, another coverage key by its row)."""
+    why, an engine family by why the trace lacks its track, another coverage key by its row)."""
     if key == "spans":
         return NO_SPANS
     if key == "pp-stage":
         return "present" if v.producer else v.why.get("producer") or "not measured: no producer stage intervals"
     if key == "forward-steps":
         return "present" if v.decode else v.why.get("decode") or "not measured: no decode step intervals"
-    st = _cov_status(v, key)
-    if key in cov.ENGINE and st != "present":
+    if key == "gc-pause":
+        return v.why.get("engine gc") or _engine_why(v, key)
+    if key in cov.ENGINE:
         return _engine_why(v, key)
-    return st or f"not measured: no {key} coverage row in the trace"
+    return _cov_status(v, key) or f"not measured: no {key} coverage row in the trace"
 
 
 def _missing(v: Verdict, row: cr.Row) -> str:
@@ -2290,13 +2292,16 @@ def _missing(v: Verdict, row: cr.Row) -> str:
 
 def _complete(v: Verdict) -> None:
     """Every CRITERIA row keeps a criterion: a row no input made gets passed None and its missing needs (a row that
-    stands in for another only exists when its own input made it); then the page's order: the table's, the decode
-    rows by node."""
+    stands in for another only exists when its own input made it). The validity rows are _validity's, built after."""
     have = {c.id for c in v.criteria}
     have |= {r.instead_of for r in cr.CRITERIA if r.instead_of and r.id in have}
     for r in cr.CRITERIA:
-        if r.id not in have and not r.instead_of:
-            v.criteria.append(Criterion(r.id, r.scope, None, "-", None, "-", "n/a", _missing(v, r)))
+        if r.id not in have and not r.instead_of and r.group != "V":
+            v.criteria.append(Criterion(r.id, r.scope, None, r.unmade_target, None, "-", "n/a", _missing(v, r)))
+
+
+def _order(v: Verdict) -> None:
+    """The page's order: the table's, the decode rows by node."""
     at = {r.id: k for k, r in enumerate(cr.CRITERIA)}
     d0 = min((at[r.id] for r in cr.CRITERIA if r.group == "D"), default=0)
     nodes = list(dict.fromkeys(c.scope for c in v.criteria if cr.row(c.id).group == "D"))
@@ -2899,7 +2904,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
         _spans(spans_res["d"], v)  # P9-P12 read spans alone; P5 says when F is not measured
         _decode_spans(spans_res["d"], v)
         _s4_again(v, hold, spans_res["d"].get("pdsend") or {})
-    _complete(v)
+    _order(v)
     _tp_criteria(v)
     if not v.invalid and not v.unjudged:  # no gains or levers on a role the metrics cannot judge
         _gains(v, pj, ceiling)
