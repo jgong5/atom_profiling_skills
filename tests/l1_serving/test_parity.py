@@ -1,11 +1,13 @@
 """Every host-view function of the system profile at bb41f47 runs on the host fixture: each subcommand, SQL module,
 card section and verdict criterion gives rows, or a `not measured` / `not judged` status with its reason.
 
-The fixture runs as the default host view records it (no server launched with the span hook) and is exported with a
-detail cut, as analyze exports a point. A part whose input the fixture does not hold (spans, stack samples,
-tracepoint notes, a ROCm/ATOM#4369 family) names the coverage family whose `not measured` row the card carries.
+The fixture runs as the default host view records it (no server launched with the span hook), plus the router's
+route counters and the PP head's thread CPU, and is exported with a detail cut, as analyze exports a point. A part
+whose input the fixture does not hold (spans, stack samples, tracepoint notes, a ROCm/ATOM#4369 family) names the
+coverage family whose `not measured` row the card carries.
 """
 
+import gzip
 import json
 import os
 import re
@@ -35,6 +37,10 @@ SQL_MODULES = {
 CARD_SECTIONS = {
     "finding": None, "run": None, "producer PP stage": None, "producer PP stage loop (engine metrics)": "pp-stage",
     "PP stage GPU (clock/power)": None, "node GPU active": None, "node GPU (clock/power)": None,
+    "head threads (samples)": "stacks", "head threads (CPU)": None,
+    "PP stage loops (spans, share of the window)": "hook", "decode loops (spans, share of the window)": "hook",
+    "PP stage loops: on-CPU hot functions (samples)": "stacks", "PP stage loops: where they wait (samples)": "stacks",
+    "pd-send (spans)": "hook", "router": None,
     "producer CPU": None, "P->D send": None, "pd-send detail": "hook", "admission gates (closed time)": None,
     "deferred free (engine metrics)": None, "GC pauses (engine metrics)": None, "GC pauses (spans)": "hook",
     "head loop (spans, main thread)": "hook", "dispatch (main thread samples)": "stacks",
@@ -42,6 +48,7 @@ CARD_SECTIONS = {
     "main thread: where it waits (off-CPU samples)": "stacks", "PP stages: own host work (not waiting)": "hook",
     "span targets (hook)": "hook", "decode": None, "router / client health": None, "AgentX handoff": None,
     "request chain (tracepoints)": "tracepoints", "PP pass (tracepoints)": "tracepoints",
+    "P->D send exact (tracepoints)": "tracepoints",
     "decode prefix hit per request (tracepoints)": "tracepoints", "capacity": None, "sessions": None,
     "Store load": None, "hand-off hold": None, "PP head (replay)": None, "not measured": None,
 }
@@ -65,8 +72,8 @@ def _cli(*args, cwd: Path) -> str:
 
 @pytest.fixture(scope="module")
 def host(tmp_path_factory):
-    """(run dir, trace, work dir, card rows, verdict criteria): the fixture without the hook env, exported by
-    `export-run --cut`."""
+    """(run dir, trace, work dir, card rows, verdict criteria): the fixture without the hook env, with route counters
+    and the PP head's thread CPU, exported by `export-run --cut`."""
     path = os.environ.get("ATOM_SYSPROF_TP_BIN") or ""
     if not path or not os.access(path, os.X_OK):
         pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
@@ -78,6 +85,15 @@ def host(tmp_path_factory):
         launch = json.loads(p.read_text())
         launch["env"].pop("ATOM_SYSPROF_SPANS")
         p.write_text(json.dumps(launch))
+    scrape = run / "telemetry" / "scrape.jsonl.gz"  # the router's route counters (the router section)
+    rows = [json.loads(x) for x in gzip.decompress(scrape.read_bytes()).splitlines()]
+    for r in rows:
+        if r["target"] == "router" and "m" in r:
+            r["m"]['mesh_route_branch_total{pool="decode",branch="prefix"}'] = r["m"]["mesh_router_requests_total"]
+    scrape.write_bytes(gzip.compress("".join(json.dumps(r) + "\n" for r in rows).encode()))
+    (run / "sysprof" / "P" / "threads").mkdir()  # the thread sampler's file of the PP head (pid 20, head threads)
+    (run / "sysprof" / "P" / "threads" / "20.csv").write_text("# clk_tck=100\nepoch,tid,ticks,comm\n" + "".join(
+        f"{t:.3f},20,{50 * i},ATOM::EngineCor\n" for i, t in enumerate(hf._seconds(hf.TA, hf.TB))))
     trace = tmp / "run.pftrace"
     _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp)
     card = json.loads(_cli("card", trace, "--json", cwd=tmp))
