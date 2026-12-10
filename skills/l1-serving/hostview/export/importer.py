@@ -595,8 +595,8 @@ class RunImporter:
 
     # -- node counters --------------------------------------------------------------
     def _node_gpus(self, n: Node) -> tuple[set[str] | None, str]:
-        """On a host shared by several nodes, n's GPUs (PCI, lower case) and how they were found: KFD (where n's
-        processes hold >= _STAGE_GPU_MIB, gpumap's PCI), else the run record's set; (None, 'unidentified')."""
+        """n's GPUs (PCI, lower case) and how they were found: KFD (where n's processes hold >= _STAGE_GPU_MIB,
+        gpumap's PCI), else the run record's set; (None, 'unidentified')."""
         gm, kv = self.src.telemetry(n.host, "gpumap"), self.src.telemetry(n.host, "kfdvram")
         mine = set(self.procs.get(n.idx, {}))
         if gm is not None and kv is not None and mine:
@@ -631,14 +631,15 @@ class RunImporter:
         return self.host_up[n.host]
 
     def _node_counters(self, n: Node) -> None:
-        """GPU busy, NIC and memory counters. A host with several nodes: each node's own GPUs (_node_gpus), the NICs
+        """GPU busy, NIC and memory counters. A host's only node: the spec's GPUs, else its KFD set (_node_gpus), else
+        every GPU of the host. A host with several nodes: each node's own GPUs (_node_gpus), the NICs
         on the host's process; GPUs no node identifies on the host's process too (M-GPU), written once by the first
         unidentified node."""
         w, sh, sib = self.w, self._sh(n.host), self._shared(n)
         up = w.process(n.vpid(), f"{n.tag} · node ({n.host})", [f"node={n.tag}"], rank=n.idx * 1000 + 1)
-        sel, how = self._gpu_set(n) if sib else (None, "host-all")
-        if not sib and n.gpu_source in ("spec", "kfd") and n.pci_gpus():  # the host's only node, its GPUs known
-            sel, how = n.pci_gpus(), n.gpu_source
+        sel, how = self._gpu_set(n)
+        if not sib and n.gpu_source == "spec" and n.pci_gpus():  # the host's only node: the spec's set
+            sel, how = n.pci_gpus(), "spec"
         skip: set[str] = set()  # GPUs another node of the host identifies
         gpu_up: int | None = up
         if sib:

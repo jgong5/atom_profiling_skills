@@ -162,7 +162,7 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     out["ttft_p50_s"] = round(pct(ttft, 50.0), 4) if ttft else None
     out["ttft_p90_s"] = round(pct(ttft, 90.0), 4) if ttft else None
     out["req_s"] = round(len(ok) / ((win[1] - win[0]) / S), 4) if win and win[1] > win[0] else None
-    _gpus(src, out, notes)
+    _gpus(src, out)
     out["tok_s_gpu"] = round(out["tok_s"] / out["gpus"], 3) if out["tok_s"] and out["gpus"] else None
     roles = [s.get("role") for s in src.servers() if s["kind"] == "server"]
     out["topo"] = "".join(f"{roles.count(r)}{k}" for r, k in (("prefill", "p"), ("decode", "d"), ("standalone", "s"))
@@ -175,8 +175,8 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     return out
 
 
-def _gpus(src: SkillRun, out: dict, notes: list[str]) -> None:
-    """gpus from each server's launch argv; a KFD GPU set of another size is a note."""
+def _gpus(src: SkillRun, out: dict) -> None:
+    """gpus from each server's launch argv."""
     total, missing = 0, []
     if not any(s["kind"] == "server" for s in src.servers()):
         out["gpus"], out["gpus_source"] = None, "not measured: run.json names no server"
@@ -196,9 +196,6 @@ def _gpus(src: SkillRun, out: dict, notes: list[str]) -> None:
         out["gpus"], out["gpus_source"] = None, f"not measured: no launch argv for {', '.join(missing)}"
         return
     out["gpus"], out["gpus_source"] = total or None, "launch argv: tp x pp x dp (dp unless --enable-dp-attention)"
-    kfd = sum(len(n.gpus) for n in src.nodes() if n.gpu_source == "kfd")
-    if kfd and total and kfd != total:
-        notes.append(f"gpus: argv gives {total}, the KFD GPU sets {kfd}")
 
 
 def _events(src: SkillRun, point: str, out: dict, h: dict, win, ranges: dict) -> None:

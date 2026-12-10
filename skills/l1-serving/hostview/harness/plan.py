@@ -240,6 +240,10 @@ def check(spec: dict) -> list[dict]:
             why = ("the agent and node sampler run" if py >= (3, 10) else
                    "below 3.10: set [[host]] python or node_telemetry = 'container'")
             rows.append(_row(f"host {h} Python", py >= (3, 10), f"{f.get('python')} ({f.get('python_exe')}): {why}"))
+            g = f.get("gpus") or []
+            rows.append(_row(f"GPU telemetry {h}", True if g else None,
+                             f"{len(g)} GPUs readable: " + ", ".join(x["pci"] for x in g) if g else
+                             "not measured: no GPU found (sysfs drm and KFD topology)"))
         except (AgentError, ValueError) as e:
             rows.append(_row(f"host {h} Python", False, f"{h} not reachable: {e}"))
     rows += analysis_rows()

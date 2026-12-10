@@ -74,7 +74,7 @@ def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
     with pytest.raises(H.spec.SpecError) as e:
         H.spec.parse({**tomllib.loads(H.spec.dump(bad)), "sweep": {"concurrency": [2]}})
     text = str(e.value)
-    assert "[run] mode = 'attach': one of observe" in text and "[record] unknown key 'bogus'" in text
+    assert "[run] unknown key 'mode'" in text and "[record] unknown key 'bogus'" in text
     assert "unknown table or key 'sweep'" in text and "[[server]] s: unknown key 'launch'" in text
     with pytest.raises(H.spec.SpecError, match="needs authority"):
         H.spec.parse({**tomllib.loads(H.spec.dump(d)), "gate": {"confirm": "given"}})
@@ -158,6 +158,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         out = capsys.readouterr().out
         assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
         assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
+        assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
         assert H.cli.main(["plan", str(spec), "--growth-s", "0.5"]) == 0  # confirm = given: no gate exit
         out = capsys.readouterr().out
         assert "GPUs: 2 in all" in out and "running process argv" in out and "disk N0 at " + hook[

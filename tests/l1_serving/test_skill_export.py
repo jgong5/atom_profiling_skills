@@ -139,6 +139,26 @@ def test_a_hosts_only_node_reads_its_spec_gpus_by_a_short_pci_id(tmp_path):
     assert _coverage(tracks)[("gpus", "P")]["status"] == "present (spec: 0000:05:00.0)"
 
 
+def test_a_hosts_only_node_without_spec_gpus_reads_the_gpu_its_processes_hold(tmp_path):
+    # P alone on host-a (D0 moved off, its KFD rows gone) holds VRAM on 05:00.0 only: not every GPU of the host
+    import json
+
+    run = sf.build(tmp_path / "runs")
+    m = json.loads((run / "run.json").read_text())
+    for n in m["nodes"]:
+        if n["name"] == "D0":
+            n["host"] = sf.HOST_B
+        elif n["name"] == "P":
+            n["gpus"], n["gpu_source"] = [], "host-all"
+    (run / "run.json").write_text(json.dumps(m))
+    kv = run / "telemetry" / f"kfdvram-{sf.HOST_A}.csv"
+    kv.write_text("".join(x for x in kv.read_text().splitlines(keepends=True) if x.split(",")[1] in ("pid", "5020")))
+    _notes, tracks = _export(run, tmp_path)
+    busy = {k.split(" / ", 1)[1] for k in tracks if k.startswith("P-a · node (host-a) / ") and "busy" in k}
+    assert busy == {"gpu0 busy % (0000:05:00.0)"}
+    assert _coverage(tracks)[("gpus", "P")]["status"] == "present (kfd: 0000:05:00.0)"
+
+
 def test_kfd_deltas_across_tick_covered_gaps(exported):
     _run, _notes, tracks = exported
     share = {k: [e for e in v if e[0] == "C"] for k, v in tracks.items() if k.endswith("kfd evicted share")

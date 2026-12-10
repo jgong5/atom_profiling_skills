@@ -15,7 +15,8 @@ on stdin with --json-stdin, its keys the options' names. It acts as the identity
 
   install [--dest runtime]             a tar stream on stdin into <run>/<dest>: regular files only, nothing outside
   host-facts [--name H] [--out F]      hostname, kernel, user, pid namespace, Python, clk_tck, CPUs, NUMA memory,
-                                       compaction and THP settings, zone offset (one shot)
+                                       compaction and THP settings, zone offset, GPUs (drm and KFD topology)
+                                       (one shot)
   stamp-loop                           one time.time_ns() per stdin line: D9's stamp loop for clock_offset(exec=...)
   discover [--title-prefix P]          ATOM servers by entrypoint argv or <P>:: titles, the router: ports, kv role,
                                        GPU count, hook env, spans dir, fd-1 log
@@ -320,6 +321,36 @@ def wait_gone(P: Proc, procs: list[tuple[int, int]], timeout: float) -> list[tup
         time.sleep(0.1)
 
 
+# -- GPUs ------------------------------------------------------------------------------------------------------
+def pci_of(domain: int, location_id: int) -> str:
+    bus, dev, fn = location_id >> 8, (location_id >> 3) & 0x1F, location_id & 0x7
+    return f"{domain:04x}:{bus:02x}:{dev:02x}.{fn:x}"
+
+
+def gpu_table(sysfs: Path) -> list[dict]:
+    """Every GPU of drm and KFD topology (card, gpu_id, UUID), keyed by PCI address; reads nothing it judges."""
+    rows: dict[str, dict] = {}
+    for d in sorted((sysfs / "class/drm").glob("card*")):
+        dev = d / "device"
+        if re.fullmatch(r"card\d+", d.name) and (dev / "mem_info_vram_used").exists():
+            pci = dev.resolve().name
+            rows[pci] = {"pci": pci, "card": d.name, "kfd_gpu_id": None, "uuid": None}
+    for n in (sysfs / "class/kfd/kfd/topology/nodes").glob("*"):
+        gid = read(n / "gpu_id")
+        if not gid.isdigit() or gid == "0":
+            continue  # a CPU node
+        props = dict(line.split()[:2] for line in read(n / "properties").splitlines() if len(line.split()) >= 2)
+        try:
+            pci = pci_of(int(props.get("domain", "0")), int(props["location_id"]))
+        except (KeyError, ValueError):
+            continue
+        row = rows.setdefault(pci, {"pci": pci, "card": None, "kfd_gpu_id": None, "uuid": None})
+        row["kfd_gpu_id"] = gid
+        if props.get("unique_id", "").isdigit():  # ROCR_VISIBLE_DEVICES names it GPU-<16 hex digits>
+            row["uuid"] = f"GPU-{int(props['unique_id']):016x}"
+    return [rows[k] for k in sorted(rows)]
+
+
 # -- facts -----------------------------------------------------------------------------------------------------
 def identity(P: Proc) -> dict:
     out = {"uid": os.getuid(), "euid": os.geteuid(), "user": None}
@@ -392,7 +423,7 @@ def cmd_host_facts(a) -> dict:
                      "khugepaged_defrag": read(thp / "khugepaged/defrag") or None},
              "hugepages": {k: meminfo[k].strip() for k in ("HugePages_Total", "HugePages_Free", "Hugepagesize")
                            if k in meminfo},
-             "clock": log_clock(os.environ.get("TZ"))}
+             "clock": log_clock(os.environ.get("TZ")), "gpus": gpu_table(a.sys)}
     if a.out:
         write_json(Path(a.out), facts)
     return facts
