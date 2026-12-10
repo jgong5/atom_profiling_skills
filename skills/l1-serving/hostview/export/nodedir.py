@@ -155,7 +155,7 @@ class NodeDir:
 
 
 def node_dirs(run: str) -> list[NodeDir]:
-    root = os.path.join(run, "sysprof")
+    root = os.path.join(run, "nodes")
     if not os.path.isdir(root):
         return []
     return [NodeDir(os.path.join(root, d)) for d in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, d))]

@@ -218,7 +218,7 @@ def test_client_send_delay_is_on_the_aiperf_clock(exported):
 
 def test_no_scrape_and_no_producer_log_say_why(tmp_path):
     run = sf.build(tmp_path / "runs")
-    for p in ("telemetry/scrape.jsonl.gz", "telemetry/targets.json", f"points/{sf.POINT}/logs/prefill.log"):
+    for p in ("telemetry/scrape.jsonl.gz", "telemetry/targets.json", f"logs/prefill.log"):
         (run / p).unlink()
     _notes, tracks = _export(run, tmp_path)
     cov = _coverage(tracks)
@@ -230,7 +230,7 @@ def test_no_scrape_and_no_producer_log_say_why(tmp_path):
 
 def test_one_lookup_line_gives_no_number(tmp_path):
     run = sf.build(tmp_path / "runs")
-    p = run / "points" / sf.POINT / "logs" / "prefill.log"
+    p = run / "logs" / "prefill.log"
     lines = p.read_text().splitlines(keepends=True)
     p.write_text("".join(x for x in lines if "[OFFLOAD-LOOKUP-STATS]" not in x or "lookups=300 " in x))  # W0 + 60
     _notes, tracks = _export(run, tmp_path)

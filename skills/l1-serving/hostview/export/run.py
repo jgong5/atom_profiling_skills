@@ -4,9 +4,10 @@
 
 """``export-run``: a run directory -> one Perfetto trace (contract section 3).
 
-With ``--point``: everything the run importer writes (``export.importer``: engine
-scrape, node CSVs, aiperf request lanes) plus every ``<RUN>/sysprof/<node>/``
-node dir; the run dir is the skill's contract (``run.json``, ``runsrc.SkillRun``).
+RUN is a recording, ``<run_dir>/host``. With ``--point`` (the phase's label):
+everything the run importer writes (``export.importer``: engine scrape, node
+CSVs, aiperf request lanes) plus every ``<RUN>/nodes/<node>/`` node dir; the
+recording is the skill's contract (``run.json``, ``runsrc.SkillRun``).
 Without ``--point``: only the node dirs, over a window given in epoch seconds (a
 bench run); run.json, when present, still names the nodes.
 
@@ -583,7 +584,7 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
 def add_arguments(p: argparse.ArgumentParser) -> None:
     """export-run's options (cli.py's ``export-run`` can take them from here)."""
     p.add_argument("run")
-    p.add_argument("--point", help="the run's point (points/<P>/): include everything the run importer writes")
+    p.add_argument("--point", help="the phase's label in the trace: include everything the run importer writes")
     p.add_argument("-o", "--out", required=True, help="output .pftrace (.gz compresses)")
     p.add_argument("--window-from", type=float, help="without --point: profiling window start, epoch s")
     p.add_argument("--window-to", type=float, help="without --point: profiling window end, epoch s")
@@ -635,7 +636,7 @@ def _raise_on_sigterm(signum: int, _frame) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m hostview.export.run",
-                                 description="a run dir (run.json and/or sysprof/<node>/ dirs) -> one trace")
+                                 description="a recording (run.json and/or nodes/<node>/ dirs) -> one trace")
     add_arguments(ap)
     return run_arguments(ap.parse_args(argv))
 

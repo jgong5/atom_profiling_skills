@@ -2,13 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``profile analyze RUN [--point P] [--cut auto|full|A:B]``: per point, export-run, the card, the verdict (the trace
-as its own --spans: its window is the detail cut) and analysis.json into <run>/artifacts/<P>/, each step a child
-process.
+"""``hostview analyze RUN_DIR [--cut auto|full|A:B]``: export-run, the card, the verdict (the trace as its own
+--spans: its window is the detail cut) and analysis.json of a recording (``<run_dir>/host``) into its
+artifacts/<phase>/, each step a child process.
 
---cut auto exports the middle 120 s of the point's window in detail (the whole window aggregated), full the whole
+--cut auto exports the middle 120 s of the phase's window in detail (the whole window aggregated), full the whole
 window, A:B those seconds after the window start. trace_processor comes from ATOM_SYSPROF_TP_BIN: the perfetto
-package would download its own, which happens only after the user's consent (``profile init`` offers it).
+package would download its own, which happens only after the user's consent (``hostview init`` offers it).
 """
 
 from __future__ import annotations
@@ -66,12 +66,18 @@ def _env() -> dict:
     return env
 
 
-def analyze_point(root: Path, point: str, *, cut: str | None = None) -> dict:
-    """One point's artifacts; its analysis.json (status 'ok', 'failed: ...' or 'not run: ...')."""
-    from hostview.runsrc import SkillRun
+def artifacts(root: Path) -> Path:
+    from hostview.runsrc import PHASE
 
-    root = Path(root)
-    out = root / "artifacts" / point
+    return Path(root) / "artifacts" / PHASE
+
+
+def analyze(root: Path, *, cut: str | None = None) -> dict:
+    """The recording's artifacts; its analysis.json (status 'ok', 'failed: ...' or 'not run: ...')."""
+    from hostview.runsrc import PHASE, SkillRun
+
+    root, point = Path(root), PHASE
+    out = artifacts(root)
     out.mkdir(parents=True, exist_ok=True)
     run = read_json(root / "run.json") or {}
     cut = cut or (run.get("record") or {}).get("cut") or "auto"
@@ -122,26 +128,24 @@ def analyze_point(root: Path, point: str, *, cut: str | None = None) -> dict:
     return done("ok")
 
 
-def points_of(root: Path) -> list[str]:
-    return sorted(p.name for p in (Path(root) / "points").glob("*") if (p / "sysprof-point.json").exists())
-
-
 def write_findings(root: Path) -> Path:
-    """findings.md: what each point's card and verdict say, and the handoff block (layer sysprof)."""
+    """findings.md: what the recording's card and verdict say, and the handoff block (layer sysprof)."""
+    from hostview.runsrc import PHASE, SkillRun
+
     root = Path(root)
     run = read_json(root / "run.json") or {}
-    rows, viewers, lines = [], [], [f"# sysprof {run.get('run')}", ""]
-    for p in points_of(root):
-        a = read_json(root / "artifacts" / p / "analysis.json") or {}
-        pj = read_json(root / "points" / p / "sysprof-point.json") or {}
-        a["status"] = a.get("status") or f"not run: no analysis yet (profile analyze {root} --point {p})"
-        pj["status"] = pj.get("status") or "not recorded: no sysprof-point.json"
-        rows.append({"point": p, "status": pj["status"], "analysis": a["status"],
-                     "card": f"artifacts/{p}/card.md", "verdict": f"artifacts/{p}/verdict.md"})
-        if (root / "artifacts" / p / "run.pftrace.gz").exists():
-            viewers.append({"path": f"artifacts/{p}/run.pftrace.gz",
-                            "open_with": "Perfetto UI (https://ui.perfetto.dev)"})
-        lines.append(f"- {p}: point {pj['status']}; analysis {a['status']}")
+    p, viewers = PHASE, []
+    a = read_json(root / "artifacts" / p / "analysis.json") or {}
+    try:
+        pj = SkillRun(root).point(p)
+    except (OSError, ValueError) as e:
+        pj = {"status": f"not recorded: {e}"}
+    a["status"] = a.get("status") or f"not run: no analysis yet (hostview analyze {root.parent})"
+    rows = [{"point": p, "status": pj["status"], "analysis": a["status"], "card": f"artifacts/{p}/card.md",
+             "verdict": f"artifacts/{p}/verdict.md"}]
+    if (root / "artifacts" / p / "run.pftrace.gz").exists():
+        viewers.append({"path": f"artifacts/{p}/run.pftrace.gz", "open_with": "Perfetto UI (https://ui.perfetto.dev)"})
+    lines = [f"# sysprof {run.get('run')}", "", f"- {p}: phase {pj['status']}; analysis {a['status']}"]
     clocks = [{**(h.get("clock") or {}).get("start", {}), "host": h["name"]} for h in run.get("hosts") or []]
     for c in clocks:  # a clock not taken keeps its row, with the cause as its method
         if c.get("offset_us") is None:
@@ -153,6 +157,6 @@ def write_findings(root: Path) -> Path:
     lines += ["", ("Every 'not measured', 'not applicable' and 'not judged' line of each card and verdict stands as "
                    "written: an absent input is never a zero or a pass."), "", "```json", json.dumps(block, indent=1),
               "```"]
-    p = root / "findings.md"
-    p.write_text("\n".join(lines) + "\n")
-    return p
+    out = root / "findings.md"
+    out.write_text("\n".join(lines) + "\n")
+    return out

@@ -171,7 +171,7 @@ def _health(run, tmp_path) -> tuple[set, str]:
 def test_client_health_writes_no_zeros_for_what_it_could_not_parse(tmp_path):
     pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
     run = sf.build(tmp_path / "runs")
-    ad = run / "points" / sf.POINT / "aiperf"
+    ad = run / "aiperf"
     tracks, note = _health(run, tmp_path / "a")
     assert {"aiperf event loop late ms (max)", "aiperf log errors/s", "client send delay ms (max)",
             "client request errors/s", "responses 5xx/s"} <= tracks
@@ -180,7 +180,7 @@ def test_client_health_writes_no_zeros_for_what_it_could_not_parse(tmp_path):
     for r in recs:
         r["metadata"].pop("credit_issued_ns")
     (ad / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
-    (run / "points" / sf.POINT / "logs" / "router.log").write_text("")
+    (run / "logs" / "router.log").write_text("")
     tracks, note = _health(run, tmp_path / "b")
     assert not {"aiperf event loop late ms (max)", "aiperf log errors/s", "client send delay ms (max)",
                 "responses 5xx/s", "requests started/s"} & tracks

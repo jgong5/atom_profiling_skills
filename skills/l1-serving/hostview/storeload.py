@@ -78,7 +78,7 @@ SLOT_WAIT_BINS_MS = (
 
 
 def point_window(run: Path, point: str) -> tuple[float, float]:
-    """A point's window (epoch s) through the run's source (its sysprof-point.json)."""
+    """The phase's window (epoch s) through the recording's source (its phase summary)."""
     from hostview.runsrc import open_run
 
     return open_run(run).window(point)
@@ -401,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("run", type=Path)
     ap.add_argument(
-        "--point", help="the run's point (RUN/points/<P>: its window, sysprof-point.json)"
+        "--point", help="the phase's label (RUN is a recording, <run_dir>/host: the phase's window)"
     )
     ap.add_argument("--window-from", type=float)
     ap.add_argument("--window-to", type=float)

@@ -1316,7 +1316,7 @@ def _health_notes(v: Verdict) -> None:
 # -- verdict --------------------------------------------------------------------------------
 def _point(tp, v: Verdict) -> dict:
     """The point's facts (conc, infx: tok_s_gpu / completed / errors, events): the trace's 'profiling window' args
-    (its sysprof-point.json)."""
+    (the phase summary)."""
     w = _rows(tp, "SELECT EXTRACT_ARG(arg_set_id, 'debug.run') AS run, EXTRACT_ARG(arg_set_id, 'debug.point') AS point "
                   "FROM slice WHERE name = 'atom.contract' AND EXTRACT_ARG(arg_set_id, 'debug.run') IS NOT NULL LIMIT 1")
     if w:

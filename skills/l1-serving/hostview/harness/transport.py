@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""How the driver reaches a host or a node: the user's exec prefixes (``host.exec``, then ``node.exec``) in front of
-``<python> -I <run_dir>/runtime/atom_sysprof_agent.py``. Stdlib only.
+"""How the recorder reaches a host or a node: the user's exec prefixes (``host.exec``, then ``node.exec``) in front of
+``<python> -I <run_dir>/host/runtime/atom_sysprof_agent.py``; ``Where.run_dir`` is the place's ``<run_dir>/host``.
+Stdlib only.
 
 The skill names no ssh or docker: a prefix is whatever the user's site uses (``[]`` = the driver host). An ssh prefix
 hands the argv to a remote shell and a docker one does not, so every argv item is checked (``atomprof.exec_argv``) and

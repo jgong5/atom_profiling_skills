@@ -98,8 +98,8 @@ def host(tmp_path_factory):
         if r["target"] == "router" and "m" in r:
             r["m"]['mesh_route_branch_total{pool="decode",branch="prefix"}'] = r["m"]["mesh_router_requests_total"]
     scrape.write_bytes(gzip.compress("".join(json.dumps(r) + "\n" for r in rows).encode()))
-    (run / "sysprof" / "P" / "threads").mkdir()  # the thread sampler's file of the PP head (pid 20, head threads)
-    (run / "sysprof" / "P" / "threads" / "20.csv").write_text("# clk_tck=100\nepoch,tid,ticks,comm\n" + "".join(
+    (run / "nodes" / "P" / "threads").mkdir()  # the thread sampler's file of the PP head (pid 20, head threads)
+    (run / "nodes" / "P" / "threads" / "20.csv").write_text("# clk_tck=100\nepoch,tid,ticks,comm\n" + "".join(
         f"{t:.3f},20,{50 * i},ATOM::EngineCor\n" for i, t in enumerate(hf._seconds(hf.TA, hf.TB))))
     trace = tmp / "run.pftrace"
     _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp)
@@ -368,9 +368,9 @@ def fed(tmp_path_factory):
     for node, procs in (("P", hf.PROCS_P), ("D0", hf.PROCS_D0)):
         for proc in procs:
             if proc[7] in LOOPS:
-                _drain(run / "sysprof" / node / "spans" / f"spans-{proc[6]}.bin", hf.HOST_A, proc)
+                _drain(run / "nodes" / node / "spans" / f"spans-{proc[6]}.bin", hf.HOST_A, proc)
             if proc[7] in ("pp_head", "pp_stage", "runner", "engine_core"):
-                _mojo(run / "sysprof" / node / "samples" / f"{proc[6]}.mojo", proc[6])
+                _mojo(run / "nodes" / node / "samples" / f"{proc[6]}.mojo", proc[6])
     trace = tmp / "run.pftrace"
     _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp)
     return trace, json.loads(_cli("card", trace, "--json", cwd=tmp))

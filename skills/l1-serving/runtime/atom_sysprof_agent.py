@@ -27,7 +27,7 @@ on stdin with --json-stdin, its keys the options' names. It acts as the identity
   snapshot --pid P                     full cmdline, filtered + redacted environ, ids, spans dir, log and log clock
   log-locate --pid P / log-offset      where fd 1 points / the log's size now
   observers-start / observers-stop     this host's node sampler and /metrics scraper
-  collect-start / collect-stop         the collector on <run>/sysprof/<node>; STOP written by this identity, liveness
+  collect-start / collect-stop         the collector on <run>/nodes/<node>; STOP written by this identity, liveness
                                        from the pid or collector.json snapshot_epoch, never a file's mtime
   pack SUBTREE...                      a tar stream of <run>/SUBTREE on stdout, names relative to <run>
   read-from --path F [--offset N]      F's whole lines from byte N on (at most --max bytes), as text
@@ -854,7 +854,7 @@ class Observer(NamedTuple):
 
 
 def node_dir(a) -> Path:
-    return a.run / "sysprof" / check_name(a.node, "node")
+    return a.run / "nodes" / check_name(a.node, "node")
 
 
 def node_argv(a) -> list[str]:
@@ -878,8 +878,7 @@ def collector_argv(a) -> list[str]:
 
 
 def collector_log(a) -> Path:
-    return a.run / "points" / check_name(a.point, "point") / f"collect-{a.node}.log" if a.point else (
-        node_dir(a) / "collect.log")
+    return node_dir(a) / "collect.log"
 
 
 OBSERVERS = (
@@ -1030,7 +1029,7 @@ def cmd_collect_start(a) -> dict:
     rec = spawn(argv, log, P)
     rc = exited_at_once(rec.pop("_popen"), a.settle)
     rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file), spans_dir=str(a.spans_dir or nd / "spans"),
-               austin=austin, point=a.point)
+               austin=austin)
     out = save_record(rec_path, rec)
     if rc is not None:
         out = {**out, "ok": False, "exited": rc,
@@ -1238,7 +1237,6 @@ def parser() -> argparse.ArgumentParser:
     p["collect-start"].add_argument("--stop-timeout", type=float, default=20.0)
     p["collect-start"].add_argument("--cpu-period", type=float, default=1.0)
     p["collect-start"].add_argument("--host", help="host name in the drain file names")
-    p["collect-start"].add_argument("--point", help="log to <run>/points/<point>/collect-<node>.log")
     p["collect-stop"].add_argument("--timeout", type=float, default=45.0)
     p["read-from"].add_argument("--path")
     p["read-from"].add_argument("--offset", type=int, default=0)

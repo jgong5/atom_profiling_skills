@@ -2,10 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A point's summary: ``points/<P>/sysprof-point.json`` (schema runsrc.POINT_SCHEMA), from the point's AIPerf dir,
-the servers' launch snapshots and their point logs (stdlib only; ATOM is not imported).
+"""A recording's phase summary (schema runsrc.POINT_SCHEMA), computed from its AIPerf dir, the servers' launch
+snapshots and their log slices (stdlib only; ATOM is not imported); ``point`` is the phase's label.
 
-    python -m hostview pointsum RUN --point P [--write] [--json]
+    python -m hostview pointsum RUN_DIR/host --point LABEL [--json]
 
 Fields and their sources:
   window_ns          first request_start_ns .. last request_end_ns of the successful profiling records, on the
@@ -27,7 +27,7 @@ Fields and their sources:
                      events_outside_window (a line before the slice's first stamp too); sub-request transfer lines
                      (SUB_EVENTS) in transfer_sub_failures, in the window; null when no server log was read
                      (events_status: M-LOG) or there is no window
-  log_slices, aiperf_argv, aiperf_rc, status, stop_rule: the harness's
+  log_slices, aiperf_argv, aiperf_rc, status, stop_rule: the recorder's (run.json's phase record)
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ import argparse
 import importlib.util
 import json
 import math
-import os
 import re
 import sys
 from pathlib import Path
@@ -107,7 +106,7 @@ def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
 
 
 def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
-    """sysprof-point.json's content for ``point``; ``harness``: conc, aiperf_argv, aiperf_rc, status, stop_rule,
+    """The phase's summary, labelled ``point``; ``harness``: conc, aiperf_argv, aiperf_rc, status, stop_rule,
     log_slices ({server: {path, start, end, t0}})."""
     h = harness or {}
     d = src.aiperf_dir(point)
@@ -167,7 +166,7 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     roles = [s.get("role") for s in src.servers() if s["kind"] == "server"]
     out["topo"] = "".join(f"{roles.count(r)}{k}" for r, k in (("prefill", "p"), ("decode", "d"), ("standalone", "s"))
                           if roles.count(r))
-    _events(src, point, out, h, win or out["phase_ns"].get("profiling"), ranges)
+    _events(src, point, out, h, win or out["phase_ns"].get("profiling"))
     for k in ("log_slices", "aiperf_argv", "aiperf_rc", "status", "stop_rule"):
         out[k] = h.get(k)
     out["status"] = out["status"] or ("ok" if prof else "no records")
@@ -198,16 +197,16 @@ def _gpus(src: SkillRun, out: dict) -> None:
     out["gpus"], out["gpus_source"] = total or None, "launch argv: tp x pp x dp (dp unless --enable-dp-attention)"
 
 
-def _events(src: SkillRun, point: str, out: dict, h: dict, win, ranges: dict) -> None:
-    """events / events_outside_window / transfer_sub_failures over the servers' point logs, in ``win`` (the
-    records' window, else the profiling phase's range)."""
+def _events(src: SkillRun, point: str, out: dict, h: dict, win) -> None:
+    """events / events_outside_window / transfer_sub_failures over the servers' log slices, in ``win`` (the
+    records' window, else the profiling phase's range); a slice is dated from its start in ``h``, else as
+    SkillRun.log dates it."""
     if not win:
         out["events"] = out["events_outside_window"] = out["transfer_sub_failures"] = None
         out["events_status"] = "not measured: no window (no successful profiling record and no profiling phase range)"
         return
     sh = src.shift(src.load_host())
     w0, w1 = win[0] / S - sh, win[1] / S - sh
-    first = min((a for a, _ in ranges.values()), default=None)
     slices = h.get("log_slices") or {}
     inside: dict[str, int] = {}
     sub: dict[str, int] = {}
@@ -216,8 +215,7 @@ def _events(src: SkillRun, point: str, out: dict, h: dict, win, ranges: dict) ->
         if s["kind"] != "server":
             continue
         t0 = (slices.get(s["name"]) or {}).get("t0")
-        ref = float(t0) if t0 else first / S - sh if first else None
-        log = src.log(s["name"], point, ref=ref)
+        log = src.log(s["name"], point, ref=float(t0) if t0 else None)
         if log is None or log.fmt != LOG_ATOM:
             missing.append(f"not measured: no log for {s['name']} ({src.log_reason(s['name'], point)})")
             continue
@@ -239,33 +237,14 @@ def _events(src: SkillRun, point: str, out: dict, h: dict, win, ranges: dict) ->
     out["events_status"] = "; ".join(missing) or "present"
 
 
-def write(src: SkillRun, point: str, harness: dict | None = None) -> Path:
-    """summarize() into points/<P>/sysprof-point.json (replaced whole)."""
-    p = src.root / "points" / point / "sysprof-point.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(summarize(src, point, harness), indent=1) + "\n")
-    os.replace(tmp, p)
-    return p
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m hostview pointsum",
-                                 description="a point's summary (sysprof-point.json) of a sysprof run dir")
+                                 description="a recording's phase summary")
     ap.add_argument("run")
-    ap.add_argument("--point", required=True)
-    ap.add_argument("--write", action="store_true", help="write points/<P>/sysprof-point.json")
+    ap.add_argument("--point", required=True, help="the phase's label")
     ap.add_argument("--json", action="store_true", help="print the whole summary as JSON")
     a = ap.parse_args(argv)
-    src = SkillRun(a.run)
-    harness = None
-    p = src.root / "points" / a.point / "sysprof-point.json"
-    if p.exists():  # keep the harness's fields of an earlier record
-        old = json.loads(p.read_text())
-        harness = {k: old.get(k) for k in ("log_slices", "aiperf_argv", "aiperf_rc", "status", "stop_rule", "conc")}
-    d = summarize(src, a.point, harness)
-    if a.write:
-        write(src, a.point, harness)
+    d = SkillRun(a.run).point(a.point)
     if a.json:
         print(json.dumps(d, indent=1))
         return 0

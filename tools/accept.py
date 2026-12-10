@@ -199,8 +199,8 @@ def check_l3(run, b):
 
 
 def check_sysprof(run, b):
-    """A sysprof run dir: run.json, each point's record and artifacts, statuses
-    naming their cause, clocks, and the intrusions its mode must record."""
+    """A host view recording (<run_dir>/host): run.json, each point's artifacts,
+    statuses naming their cause, clocks, and the intrusions its mode must record."""
     try:
         manifest = json.loads((run.dir / "run.json").read_text())
     except (OSError, ValueError) as e:
@@ -211,7 +211,6 @@ def check_sysprof(run, b):
             if manifest.get(key) != b[key]:
                 run.fail(f"run.json: {key} {manifest.get(key)!r}, the block says {b[key]!r}")
     for i, p in enumerate(b["points"]):
-        run.file(f"points/{p['point']}/sysprof-point.json", f"points[{i}].point")
         if p["analysis"] == "ok":
             for key in ("card", "verdict"):
                 run.file(p[key], f"points[{i}].{key}")

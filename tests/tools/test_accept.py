@@ -92,8 +92,8 @@ SYSPROF = {
     "intrusions": [{"kind": k, "start_us": T0, "end_us": T0 + 9, "what": k} for k in ("collection", "load")],
     "viewers": viewer(SP_TRACE), "notes": [],
 }
-SP_FILES = {"run.json": SP_RUN, "points/C4/sysprof-point.json": {}, "points/C8/sysprof-point.json": {},
-            "artifacts/C4/card.md": "# Bottleneck card", "artifacts/C4/verdict.md": "# Verdict", SP_TRACE: b"t"}
+SP_FILES = {"run.json": SP_RUN, "artifacts/C4/card.md": "# Bottleneck card", "artifacts/C4/verdict.md": "# Verdict",
+            SP_TRACE: b"t"}
 
 # case: (layer, block, files, (the named artifact the deletion test removes, the keys naming it))
 CASES = {
@@ -213,8 +213,6 @@ BROKEN = [
     ("sysprof", lambda run, b: (run / "run.json").unlink(), "run.json: not read: "),
     ("sysprof", lambda run, b: b["points"][1].update(analysis="not run"),
      "points[1].analysis: 'not run' names no cause"),
-    ("sysprof", lambda run, b: (run / "points/C8/sysprof-point.json").unlink(),
-     "points/C8/sysprof-point.json: missing (named by points[1].point)"),
     ("sysprof", lambda run, b: (run / SP_TRACE).unlink(),
      f"{SP_TRACE}: missing (named by points[0].analysis, viewers[0].path)"),
     ("sysprof", lambda run, b: b["clock_offsets"][0].update(offset_us=None),

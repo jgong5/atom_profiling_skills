@@ -444,11 +444,11 @@ def test_the_hook_drops_the_skill_src_from_a_servers_path(tmp_path):
 
 
 def test_the_hook_keeps_the_skill_src_for_sp_itself(tmp_path):
-    # Setup's shell after eval of 'profile env': $SP (python -m hostview) still finds its own package
+    # Setup's shell after eval of 'hostview env': $SP (python -m hostview) still finds its own package
     src = ROOT / "skills" / "l1-serving"
     env = {**{k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, "PYTHONPATH": f"{RUNTIME}:{src}",
            "ATOM_SYSPROF_SPANS": "1", "ATOM_SYSPROF_SPANS_DIR": str(tmp_path / "spans")}
-    r = subprocess.run([PY, "-m", "hostview", "profile", "env", "--node", "N0"], env=env, cwd=tmp_path,
+    r = subprocess.run([PY, "-m", "hostview", "env", "--node", "N0"], env=env, cwd=tmp_path,
                        capture_output=True, text=True, timeout=60, check=False)
     assert r.returncode == 0, r.stderr
     assert r.stdout.startswith(f"export PYTHONPATH={RUNTIME}")
@@ -457,8 +457,8 @@ def test_the_hook_keeps_the_skill_src_for_sp_itself(tmp_path):
 # -- observers and the collector -------------------------------------------------------------------------------
 def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path, monkeypatch, capsys):
     run = tmp_path / "run"
-    nd = run / "sysprof/D0"
-    out = call("collect-start", "--node", "D0", "--duration", "120", "--point", "C8", "--stop-timeout", "5", run=run)
+    nd = run / "nodes/D0"
+    out = call("collect-start", "--node", "D0", "--duration", "120", "--stop-timeout", "5", run=run)
     try:
         assert (out["austin"], out["stop_file"]) == ({"status": "not configured", "text": (
             "not measured: no stack samples (austin not configured)")}, str(nd / "STOP"))
@@ -466,7 +466,7 @@ def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path,
         wait_for(lambda: (nd / "collector.json").exists(), what="collector.json")
         stop = call("collect-stop", "--node", "D0", "--timeout", "30", run=run)
         assert (stop["how"], stop["status"], stop["live"]) == (["STOP"], "stopped", False)
-        assert (run / "points/C8/collect-D0.log").exists()
+        assert (nd / "collect.log").exists()
     finally:
         if alive(out["pid"]):
             os.kill(out["pid"], signal.SIGKILL)
@@ -549,9 +549,9 @@ def test_read_from_returns_whole_lines_and_rereads_a_rewritten_file(tmp_path):
 def test_log_slice_copies_a_byte_range_by_path_or_by_fd(tmp_path):
     run, log = tmp_path / "run", tmp_path / "srv.log"
     log.write_bytes(b"0123456789")
-    out = call("log-slice", "--path", log, "--start", 3, "--end", 7, "--out", "points/C1/logs/srv.log", run=run)
+    out = call("log-slice", "--path", log, "--start", 3, "--end", 7, "--out", "logs/srv.log", run=run)
     assert (out["start"], out["end"], out["bytes"]) == (3, 7, 4)
-    assert (run / "points/C1/logs/srv.log").read_bytes() == b"3456"
+    assert (run / "logs/srv.log").read_bytes() == b"3456"
     fp = FakeProc(tmp_path / "proc")
     fp.add(10, ["x"], fds={1: str(log)})
     out = call("--proc", fp.root, "log-slice", "--pid", 10, "--start", 8, "--out", "s.log", run=run)

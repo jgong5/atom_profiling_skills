@@ -7,8 +7,8 @@ which exec prefixes. Stdlib only.
 
 ``load(path)`` returns the spec as plain dicts with every default filled in, or raises SpecError listing each problem.
 Tables: [run] [gate] [record] [load], arrays [[host]] [[node]] [[server]] [[service]], one [router]. Unknown keys
-are refused, so a typo never runs as a default. ``resolve`` expands ``{utc}`` in the run dirs. ``dump`` writes a spec
-back as TOML (``profile init`` and the run's copy).
+are refused, so a typo never runs as a default. ``resolve`` sets the run dir ``hostview record`` was given as each
+host's and node's default run dir. ``dump`` writes a spec back as TOML (``hostview init`` and the recording's copy).
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import copy
 import json
 import os
 import re
-import time
 import tomllib
 from pathlib import Path
 
@@ -27,8 +26,7 @@ NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")
 RESERVED_HOSTS = ("scrape",)  # the scraper's record label in <run>/agent/
 
 DEFAULTS: dict[str, dict] = {
-    "run": {"dir": "atomprof_runs/sysprof-{utc}", "analyze": "after", "spans_root": "",
-            "shared_fs": True, "python": "python3"},
+    "run": {"analyze": "after", "spans_root": "", "shared_fs": True, "python": "python3"},
     "gate": {"confirm": "ask", "authority": ""},
     "record": {"roles": "", "austin": "", "rates": "pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50",
                "scrape": True, "scrape_interval_s": 10.0, "mooncake": False, "node_telemetry": "host",
@@ -148,7 +146,6 @@ def _fill(s: dict, problems: list[str]) -> None:
     for h in s["hosts"]:
         h.setdefault("exec", [])
         h.setdefault("python", s["run"]["python"])
-        h.setdefault("run_dir", s["run"]["dir"])
     hosts = {h.get("name"): h for h in s["hosts"]}
     if not s["nodes"]:
         s["nodes"] = [{"name": h["name"], "host": h["name"]} for h in s["hosts"]]
@@ -158,7 +155,8 @@ def _fill(s: dict, problems: list[str]) -> None:
         h = hosts.get(n.get("host"), {})
         n.setdefault("exec", [])
         n.setdefault("python", h.get("python", s["run"]["python"]))
-        n.setdefault("run_dir", h.get("run_dir", s["run"]["dir"]))
+        if "run_dir" in h:
+            n.setdefault("run_dir", h["run_dir"])
     nodes = {n.get("name"): n for n in s["nodes"]}
     for kind, rows in (("host", s["hosts"]), ("node", s["nodes"])):
         seen_names: set[str] = set()
@@ -241,24 +239,14 @@ def load(path: str | Path) -> dict:
     return parse(data)
 
 
-def utc_stamp(t: float) -> str:
-    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
-
-
-def resolve(spec: dict, utc: str, base: str | Path | None = None) -> dict:
-    """A copy with ``{utc}`` expanded in every run dir; a relative run dir is made absolute against ``base``."""
+def resolve(spec: dict, run_dir: str | Path, base: str | Path | None = None) -> dict:
+    """A copy whose hosts and nodes without a run dir of their own take ``run_dir``; every run dir is made absolute
+    against ``base`` (the working directory)."""
     s = copy.deepcopy(spec)
     base = Path(base or os.getcwd())
-
-    def exp(p: str) -> str:
-        p = p.replace("{utc}", utc)
-        return p if os.path.isabs(p) else str(base / p)
-
-    rel = s["run"]["dir"]
-    s["run"]["dir"] = exp(rel)
     for rows in (s["hosts"], s["nodes"]):
         for r in rows:
-            r["run_dir"] = s["run"]["dir"] if r.get("run_dir") == rel else exp(r["run_dir"])
+            r["run_dir"] = str(base / r.get("run_dir", run_dir))
     return s
 
 

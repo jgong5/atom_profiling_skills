@@ -120,7 +120,7 @@ def aggregated(tmp_path_factory):
     _json(run / "run.json", manifest)
     _json(run / "telemetry" / "targets.json", lambda d: {"agg0": {**d["decode0"], "node": "S0", "role": "standalone"}})
     _rewrite_scrape(run, lambda r: {**r, "target": "agg0"} if r.get("target") == "decode0" else None)
-    (run / "sysprof" / "D0").rename(run / "sysprof" / "S0")
+    (run / "nodes" / "D0").rename(run / "nodes" / "S0")
     trace = _export(run, tmp / "run.pftrace")
     v = verdict.build(trace)
     return v, verdict.render_md(v), trace
@@ -135,7 +135,7 @@ def _pr_variant(tmp: Path, scrape=None, plog=None):
     if scrape:
         _rewrite_scrape(run, scrape)
     if plog:
-        p = run / "points" / sf.POINT / "logs" / "prefill.log"
+        p = run / "logs" / "prefill.log"
         p.write_text(plog(p.read_text()))
     trace = _export(run, tmp / "run.pftrace")
     v = verdict.build(trace)
@@ -748,7 +748,7 @@ def cached_unpaired(tmp_path_factory):
 
     tmp = tmp_path_factory.mktemp("verdict-cached")
     run = sf.build(tmp / "runs")
-    p = run / "points" / sf.POINT / "aiperf" / "profile_export.jsonl"
+    p = run / "aiperf" / "profile_export.jsonl"
     recs = [json.loads(x) for x in p.read_text().splitlines()]
     for r in recs:
         r["metrics"]["usage_prompt_cache_read_tokens"] = {"value": 100}

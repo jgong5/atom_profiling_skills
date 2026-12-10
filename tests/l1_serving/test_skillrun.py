@@ -105,7 +105,7 @@ def test_without_logs_events_are_not_measured(skill_run):
     from hostview import pointsum
 
     for name in ("prefill", "decode1"):
-        (skill_run / "points" / sf.POINT / "logs" / f"{name}.log").unlink()
+        (skill_run / "logs" / f"{name}.log").unlink()
     d = pointsum.summarize(_src(skill_run), sf.POINT)
     assert d["events"] is None and d["events_outside_window"] is None
     assert d["events_status"] == ("not measured: no log for prefill (not readable); not measured: no log for decode0 "
@@ -123,13 +123,13 @@ def test_without_interactivity_the_aiperf_throughput_stands(tmp_path):
     assert d["aiperf_total_tok_s"] == 640.5 and d["ttft_p50_s"] is not None  # TTFT: the same rule, by the skill
 
 
-def test_pointsum_writes_the_record_and_the_source_reads_it(skill_run, capsys):
+def test_pointsum_prints_the_summary_the_source_reads(skill_run, capsys):
     from hostview import pointsum
 
-    assert pointsum.main([str(skill_run), "--point", sf.POINT, "--write"]) == 0
+    assert pointsum.main([str(skill_run), "--point", sf.POINT]) == 0
     assert "events_status: not measured: no log for decode0" in capsys.readouterr().out
-    p = skill_run / "points" / sf.POINT / "sysprof-point.json"
-    d = json.loads(p.read_text())
+    assert not list(skill_run.parent.rglob("sysprof-point.json"))  # computed, never written
+    d = _src(skill_run).point(sf.POINT)
     assert d["schema"] == "atom.sysprof.point/1" and d["status"] == "ok"
     args = _src(skill_run).point_args(sf.POINT)
     assert args["events_kv_receive_failed"] == 1 and args["transfer_sub_failures"] == 3
@@ -158,7 +158,7 @@ def test_log_clock_zone_offset_and_local_midnight(skill_run):
 def test_atom_log_more_is_not_parsed(skill_run):
     from hostview.runsrc import LOG_MORE, log_format
 
-    p = skill_run / "points" / sf.POINT / "logs" / "prefill.log"
+    p = skill_run / "logs" / "prefill.log"
     p.write_text("[atom INFO] 2026-01-05 23:58:31.1 - MainProcess:1 - /x.py:1 - f\nScheduled prefill batch: x\n")
     assert log_format(p) == LOG_MORE and log_format(p.with_name("decode1.log")) != LOG_MORE
     assert log_format(p.with_name("decode1.log"), {"ATOM_LOG_MORE": "1"}) == LOG_MORE
@@ -176,7 +176,7 @@ def test_coverage_names_every_absent_input(skill_run):
     assert cov["log decode0"] == "not measured: no log for decode0 (stdout is a pipe)"
     assert cov["hook prefill"] == cov["hook decode0"] == "present"
     assert cov["hook decode1"] == "not measured: decode1 not launched with the sysprof hook env"
-    (skill_run / "sysprof" / "D0" / "procs.jsonl").write_text("")  # hooked, but its collector saw no drain file
+    (skill_run / "nodes" / "D0" / "procs.jsonl").write_text("")  # hooked, but its collector saw no drain file
     assert _src(skill_run).coverage(sf.POINT)["hook decode0"] == (
         "not measured: decode0 launched with the sysprof hook env, but no process of node D0 opened a drain file (no "
         "catalog target ran: a server Python below 3.12, or a build the catalog does not match)")
@@ -184,8 +184,7 @@ def test_coverage_names_every_absent_input(skill_run):
     assert cov[f"node telemetry {sf.HOST_A}"] == "present"
     assert cov[f"node telemetry {sf.HOST_B}"] == f"not recorded: no node sampler on {sf.HOST_B}"
     (skill_run / "telemetry" / "scrape.jsonl.gz").unlink()
-    cov = _src(skill_run).coverage("C9")
-    assert cov["records"] == "not measured: no AIPerf records for point C9"
+    cov = _src(skill_run).coverage(sf.POINT)
     assert cov["scrape decode1"] == "not measured: no /metrics scrape of decode1 (scraper not run)"
 
 
@@ -232,7 +231,7 @@ def test_the_point_record_side_imports_no_perfetto():
 
 
 def _rewrite_records(run, edit) -> None:
-    p = run / "points" / sf.POINT / "aiperf" / "profile_export.jsonl"
+    p = run / "aiperf" / "profile_export.jsonl"
     recs = [json.loads(x) for x in p.read_text().splitlines()]
     edit(recs)
     p.write_text("".join(json.dumps(r) + "\n" for r in recs))
@@ -258,13 +257,12 @@ def test_without_records_no_count_reads_as_zero(skill_run):
     from hostview import pointsum
 
     for name in ("profile_export.jsonl", "profile_export_aiperf.json"):
-        (skill_run / "points" / sf.POINT / "aiperf" / name).unlink()
+        (skill_run / "aiperf" / name).unlink()
     src = _src(skill_run)
     d = pointsum.summarize(src, sf.POINT)
     assert (d["completed"], d["errors"], d["conc"], d["window_ns"]) == (None, None, None, None)
     assert d["tok_s_source"] == d["records_status"] == f"not measured: no AIPerf records for point {sf.POINT}"
     assert d["events"]["kv_receive_failed"] == 1 and d["events_outside_window"] == 5  # the profiling phase's range
-    pointsum.write(src, sf.POINT)
     args = _src(skill_run).point_args(sf.POINT)
     assert not {"conc", "completed", "errors", "window_ns"} & args.keys()  # agentx falls back on in-flight, not C 0
     assert args["conc_source"].startswith("not measured") and args["records_status"].startswith("not measured")
@@ -280,21 +278,18 @@ def test_warm_up_records_alone_count_nothing(skill_run):
     assert d["records_status"] == f"not measured: no AIPerf records for point {sf.POINT}"
 
 
-def test_a_whole_server_log_is_dated_from_the_run_start(skill_run):
+def test_a_log_slice_is_dated_from_its_start_in_run_json(skill_run):
     from hostview import pointsum
 
     rj = json.loads((skill_run / "run.json").read_text())
-    rj["created_utc"] = "2026-01-05T10:00:00Z"  # a long run: the point comes hours after the servers started
+    rj["phase"] = {"log_slices": {"prefill": {"t0": sf.W0 - 5 * 3600}}}  # the slice began hours before the phase
     (skill_run / "run.json").write_text(json.dumps(rj))
-    sliced = skill_run / "points" / sf.POINT / "logs" / "prefill.log"
-    whole = skill_run / "logs" / "prefill.log"
-    whole.parent.mkdir()
+    sliced = skill_run / "logs" / "prefill.log"
     first = f"[atom {sf._hms(sf.W0 - 5 * 3600 + sf.OFF_A + sf.GMT)}] API server started\n"
-    whole.write_text(first + sliced.read_text())
-    sliced.unlink()
+    sliced.write_text(first + sliced.read_text())
     src = _src(skill_run)
     log = src.log("prefill", sf.POINT)
-    assert log.path == whole
+    assert log.path == sliced and log.start == sf.W0 - 5 * 3600
     with log.path.open() as f:
         got = [t for t, _ in log.stamped(f, "[OFFLOAD-LOOKUP-STATS]")]
     assert got == pytest.approx([int(sf.W0 - 60 + 60 * k + sf.OFF_A) - sf.OFF_A for k in range(5)], abs=1e-6)

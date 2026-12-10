@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A synthetic sysprof run directory (run.json contract, SkillRun) with generic names, for the importer's tests.
+"""A synthetic host view recording, ``<run_dir>/host`` (run.json contract, SkillRun), with generic names, for the
+importer's tests.
 
 Three nodes: a PP2 producer ``P`` and a TP2 decode ``D0`` on ``host-a`` (two pid namespaces on one host), a TP2
 decode ``D1`` on ``host-b``. host-a's clock is 0.1 s behind the reference, host-b's 0.25 s ahead at the start and
@@ -379,11 +380,10 @@ def _collector(nd: Path, procs: list[tuple], host_off: float = 0.0, proc_csv: bo
 
 
 def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | None = None, pr: bool = False) -> Path:
-    """Write the run under ``root``; returns the run dir (its point is POINT). ``down``: target -> scrape rounds it
-    was down in (default: decode0 in round 3). ``pr``: the scrape adds pr_families and the producer log its 10 s
-    'Gates closed' summaries."""
-    run = root / RUN
-    pt = run / "points" / POINT
+    """Write the run dir under ``root``; returns its recording, ``<run_dir>/host`` (its phase labelled POINT).
+    ``down``: target -> scrape rounds it was down in (default: decode0 in round 3). ``pr``: the scrape adds
+    pr_families and the producer log its 10 s 'Gates closed' summaries."""
+    run = root / RUN / "host"
     _json(run / "run.json", {
         "schema": "atom.sysprof.run/1", "run": RUN, "mode": "attach", "created_utc": "2026-01-05T15:30:00Z",
         "skill_sha": "0000000", "atom": {"interactivity": {"root": "/opt/atom"}}, "aiperf": {"version": "0.12.0"},
@@ -425,17 +425,17 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
     if interactivity:
         (run / "inputs" / "atom").mkdir(parents=True)
         (run / "inputs" / "atom" / "interactivity.py").write_text(INTERACTIVITY)
-    write_aiperf(pt / "aiperf")
-    (pt / "logs").mkdir(parents=True)
-    (pt / "logs" / "prefill.log").write_text(_engine_log(PREFILL_LOG + (GATES_LOG if pr else []), OFF_A, GMT))
-    (pt / "logs" / "decode1.log").write_text(_engine_log(DECODE1_LOG, OFF_B_MEAN, 0))
-    (pt / "logs" / "router.log").write_text(_router_log())
+    write_aiperf(run / "aiperf")
+    (run / "logs").mkdir(parents=True)
+    (run / "logs" / "prefill.log").write_text(_engine_log(PREFILL_LOG + (GATES_LOG if pr else []), OFF_A, GMT))
+    (run / "logs" / "decode1.log").write_text(_engine_log(DECODE1_LOG, OFF_B_MEAN, 0))
+    (run / "logs" / "router.log").write_text(_router_log())
     tel = run / "telemetry"
     tel.mkdir(parents=True)
     _telemetry(tel)
     _write_scrape(tel, {"decode0": {3}} if down is None else down, pr)
-    _collector(run / "sysprof" / "P", PROCS_P)
-    _collector(run / "sysprof" / "D0", PROCS_D0)
-    _collector(run / "sysprof" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine_core",
+    _collector(run / "nodes" / "P", PROCS_P)
+    _collector(run / "nodes" / "D0", PROCS_D0)
+    _collector(run / "nodes" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine_core",
                                          None)], OFF_B_MEAN, proc_csv=True)
     return run

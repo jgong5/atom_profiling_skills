@@ -21,7 +21,7 @@ Every stream is shifted onto the reference clock by its host's clock offset. Sou
   ``.jsonl.gz`` (one gzip member per stopped scraper) and ``.jsonl`` (a scraper killed after a resume) are both
   read, a record in both once; targets map to nodes through ``telemetry/targets.json``, and a target it does not
   list is said, not guessed.
-- ``sysprof/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
+- ``nodes/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
 - ``logs/<server>.log``: the producer's 'Scheduled prefill batch' passes, 'Gates closed' summaries,
   ``[OFFLOAD-LOAD-PROF]`` (``storeload.py``: one ``store load summary`` instant) and ``[OFFLOAD-LOOKUP-STATS]``
   (``atom.store_lookups``) lines; each decode's '[Cache Pool]' prefix-cache retention.
@@ -34,7 +34,7 @@ Every stream is shifted onto the reference clock by its host's clock offset. Sou
   ``atom:decode_batch_size_count{dp_rank="0"}`` (``tracks.STEPS_STAND_IN``), named by a 'decode steps source'
   instant, the process label ``decode_steps=`` and the target's forward-steps coverage.
 
-Also the 'profiling window' args from sysprof-point.json (``pointsum``), one ``atom.launch`` instant per server,
+Also the 'profiling window' args from the phase summary (``pointsum``), one ``atom.launch`` instant per server,
 router and service (its launch snapshot; a server's node tag and its launch facts: seats, graph sizes and token
 budget with their sources, ``launchfacts``), one ``atom.clock`` instant per host with an offset, ``atom.coverage``
 instants (``coverage``: what was measured and the status of what was not), and on a host with several nodes the GPU

@@ -2,10 +2,24 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``python -m hostview``: export a run, print its card, query it, compare runs, judge a point, serve it.
+"""``python -m hostview``: record the host view of one AIPerf phase, export it, print its card, query it, compare
+runs, judge a phase, serve it.
 
-The card and every number in it are SQL views in ``sql/atom``; this module only
-loads the trace, runs a view and formats rows.
+  init (--discover HOST[=EXEC] ... | --observe) -o SPEC   draft a spec (servers discovered on this host only), print
+                                                 the analysis dependency rows; runs nothing remote
+  env --node N [--spans-root DIR] [--roles R]    the hook env for servers the user starts (span mode)
+  plan SPEC [--json]                             what a recording starts, from the spec alone; exit 3 until confirmed
+  record RUN_DIR --spec SPEC [--aiperf-dir D] [--wait-s S] [--growth-s S] --confirm
+                                                 RUN_DIR/host over the user's AIPerf profiling phase: the runtime
+                                                 installed, the read-only pre-check (a refusal stops it), observers,
+                                                 collectors over the phase, clocks at both ends, log slices, the pack;
+                                                 exits once that is done; exit 3 without the consent
+  status RUN_DIR [--json] [--agents]             phase, recorder, observers
+  stop RUN_DIR                                   stop the recorder (it tears down and packs), or tear down from here
+  analyze RUN_DIR [--cut auto|full|A:B]          export, card, verdict, analysis.json
+
+The recording commands import the standard library only; the card and every number in it are SQL views in
+``sql/atom``, which the analysis commands load into trace_processor.
 """
 
 from __future__ import annotations
@@ -13,12 +27,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+from hostview.harness import spec as specmod
+from hostview.harness.transport import RUNTIME, AgentError, Where
 from hostview.overlay import overlay_problems
 from hostview.query import _rows, _tp, sql_packages
+
+GATE_EXIT = 3
 
 
 def cmd_card(args) -> int:
@@ -104,12 +126,225 @@ def cmd_export_run(args) -> int:
     return run_arguments(args)
 
 
+def _load(path: str) -> dict | None:
+    try:
+        return specmod.load(path)
+    except specmod.SpecError as e:
+        print(f"spec {path}:", file=sys.stderr)
+        for p in e.problems:
+            print(f"  - {p}", file=sys.stderr)
+        return None
+
+
+def _confirmed(spec: dict, a) -> tuple[str, str] | None:
+    """(how, authority) when the gate is satisfied, else None."""
+    if getattr(a, "confirm", False):
+        return "--confirm", getattr(a, "authority", None) or "confirmed by the user after the plan"
+    if spec["gate"]["confirm"] == "given":
+        return "given", spec["gate"]["authority"]
+    return None
+
+
+def cmd_plan(a) -> int:
+    from hostview.record import plan, render
+
+    spec = _load(a.spec)
+    if spec is None:
+        return 2
+    p = plan(spec)
+    print(json.dumps(p, indent=1) if a.json else render(p))
+    return 0 if spec["gate"]["confirm"] == "given" else GATE_EXIT
+
+
+def cmd_record(a) -> int:
+    from hostview.record import Driver
+
+    spec = _load(a.spec)
+    if spec is None:
+        return 2
+    gate = _confirmed(spec, a)
+    if gate is None:
+        print("not started: recording needs the user's consent (--confirm) or [gate] confirm = 'given'",
+              file=sys.stderr)
+        return GATE_EXIT
+    root = Path(a.run_dir).resolve() / "host"
+    if root.exists():
+        print(f"{root} exists: one recording per run dir", file=sys.stderr)
+        return 1
+    d = Driver(specmod.resolve(spec, a.run_dir), root, spec_path=str(Path(a.spec).resolve()))
+    d.create(*gate)
+    print(f"recording: {root} (log {root / 'record.log'})", flush=True)
+    return d.record(a.aiperf_dir, a.wait_s, a.growth_s)
+
+
+def _driver_for(root: Path, spec_path: str | None):
+    """The recorder of ``root`` (<run_dir>/host) rebuilt from its spec and run.json."""
+    from hostview.record import Driver, read_json
+
+    m = read_json(root / "run.json")
+    if m is None:
+        raise SystemExit(f"{root}: no run.json")
+    sp = spec_path or m.get("spec_path")
+    if not sp or not Path(sp).exists():
+        sp = str(root / "spec.toml")
+        print(f"the original spec is gone: {sp} stands in", file=sys.stderr)
+    spec = _load(sp)
+    if spec is None:
+        raise SystemExit(2)
+    return Driver(specmod.resolve(spec, root.parent, m.get("cwd")), root, spec_path=sp)
+
+
+def cmd_status(a) -> int:
+    from hostview.record import driver_alive, read_json
+
+    root = Path(a.run_dir).resolve() / "host"
+    m, st = (read_json(root / f) or {} for f in ("run.json", "state.json"))
+    if not m:
+        print(f"{root}: no run.json", file=sys.stderr)
+        return 1
+    live = driver_alive(root)
+    out = {"run": str(root), "status": m.get("status"), "phase": st.get("phase"),
+           "heartbeat_age_s": round(time.time() - st["heartbeat"], 1) if st.get("heartbeat") else None,
+           "recorder": (f"pid {live['driver_pid']} alive" if live else "not running (on this host)"),
+           "notes": (m.get("notes") or [])[-10:]}
+    if a.agents:
+        out["processes"] = {}
+        d = _driver_for(root, None)
+        for w in d.places():
+            try:
+                out["processes"][w.label] = w.call("status", timeout=60).get("processes")
+            except AgentError as e:
+                out["processes"][w.label] = str(e)
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print(f"{out['run']}: {out['status']}; phase {out['phase']}; recorder {out['recorder']}; "
+          f"heartbeat {out['heartbeat_age_s']} s ago")
+    for n in out["notes"]:
+        print(f"  note: {n}")
+    for w, rows in (out.get("processes") or {}).items():
+        for r in rows if isinstance(rows, list) else [{"what": rows}]:
+            print(f"  {w}: {r.get('what')} {r.get('name', '')} alive={r.get('alive')}")
+    return 0
+
+
+def cmd_stop(a) -> int:
+    from hostview.record import driver_alive
+
+    root = Path(a.run_dir).resolve() / "host"
+    live = driver_alive(root)
+    if live:
+        os.kill(live["driver_pid"], signal.SIGTERM)
+        print(f"SIGTERM to the recorder (pid {live['driver_pid']}); it tears down and packs")
+        end = time.monotonic() + a.wait_s
+        while driver_alive(root) and time.monotonic() < end:
+            time.sleep(1)
+        if driver_alive(root):
+            print(f"the recorder still runs after {a.wait_s:g} s", file=sys.stderr)
+            return 1
+        return 0
+    d = _driver_for(root, a.spec)
+    d.say("stop: the recorder is not running: teardown from here")
+    d.teardown()
+    d.m["status"] = d.m.get("status") if d.m.get("status") in ("done", "stopped") else "down"
+    d.save()
+    d.state("done")
+    return 0
+
+
+def cmd_analyze(a) -> int:
+    from hostview.harness import analyze
+
+    root = Path(a.run_dir).resolve() / "host"
+    if analyze.read_json(root / "run.json") is None:
+        print(f"{root}: no run.json (not a recording)", file=sys.stderr)
+        return 2
+    r = analyze.analyze(root, cut=a.cut)
+    print(f"{r['status']}" + (f" -> {analyze.artifacts(root)}" if r["status"] == "ok" else ""))
+    analyze.write_findings(root)
+    return 0 if r["status"] == "ok" else 2 if r["status"].startswith("not run") else 1
+
+
+def cmd_env(a) -> int:
+    if not specmod.NAME.fullmatch(a.node):
+        print(f"--node {a.node!r}: letters, digits and _.@%+- only", file=sys.stderr)
+        return 2
+    root = Path(a.spans_root or "atomprof_spans").resolve()
+    print(f"export PYTHONPATH={shlex.quote(str(RUNTIME))}${{PYTHONPATH:+:$PYTHONPATH}}")
+    print(f"export ATOM_SYSPROF_SPANS=1 ATOM_SYSPROF_SPANS_DIR={shlex.quote(str(root / a.node))}"
+          "   # stable across runs, not per run")
+    if a.roles:
+        print(f"export ATOM_SYSPROF_ROLES={shlex.quote(a.roles)}")
+    else:
+        print("# optional: export ATOM_SYSPROF_ROLES=pp_head,pp_stage,runner,pd_send,engine_core")
+    print("# recommended: export ATOM_ENABLE_METRICS_DEVICE_TIMER=1 OFFLOAD_PROFILE=1")
+    print("# AIPerf run by the user: export AIPERF_SERVER_METRICS_COLLECTION_INTERVAL=10")
+    print(f"# in a container: -v {root}:{root} -v <run-root>:<run-root> --cap-add SYS_PTRACE")
+    print("# recording stops only by relaunching without these: drains have no size cap and no runtime off switch")
+    return 0
+
+
+def _host_arg(x: str) -> tuple[str, list[str]]:
+    name, _, ex = x.partition("=")
+    if ex:
+        return name, shlex.split(ex)
+    local = name in ("local", "localhost", socket.gethostname())
+    return name, [] if local else ["ssh", "-o", "BatchMode=yes", name]
+
+
+def cmd_init(a) -> int:
+    from hostview.record import analysis_rows
+
+    if Path(a.out).exists() and not a.force:
+        print(f"{a.out} exists (--force to replace it)", file=sys.stderr)
+        return 1
+    d: dict = {"gate": {"confirm": "ask"}, "record": {},
+               "load": {"aiperf": ["aiperf"], "duration_s": 1200.0}, "hosts": [], "nodes": [], "servers": [],
+               "services": [], "router": None}
+    if a.discover:
+        n = {"prefill": 0, "decode": 0, "standalone": 0}
+        for x in a.discover:
+            name, ex = _host_arg(x)
+            d["hosts"].append({"name": name, "exec": ex})
+            d["nodes"].append({"name": name, "host": name, "exec": []})
+            if ex:  # nothing runs on another host before the user's consent
+                print(f"discover on {name}: not run (the runtime reaches it only in a consented recording): add its "
+                      "[[server]] rows by hand; the recording's pre-check finds their processes", file=sys.stderr)
+                continue
+            try:  # this host: the skill's own runtime
+                found = Where(name, [], "python3", str(RUNTIME.parent)).call("discover", {}, timeout=120)
+            except (AgentError, ValueError) as e:
+                print(f"discover on {name}: {e}", file=sys.stderr)
+                return 1
+            addr = "127.0.0.1"
+            for s in found.get("servers", []):
+                role = specmod.ROLES.get((s.get("kv") or {}).get("role") or "", "standalone")
+                sname = role if role == "prefill" and not n["prefill"] else f"{role}{n[role]}"
+                n[role] += 1
+                row = {"name": sname, "role": role, "node": name, "url": f"http://{addr}:{s.get('port')}"}
+                if (s.get("log") or {}).get("kind") == "file":
+                    row["log"] = s["log"]["path"]
+                d["servers"].append(row)
+            for r in found.get("routers", [])[:1]:
+                d["router"] = {"node": name, "url": f"http://{addr}:{r['port']}",
+                               "metrics": f"http://{addr}:{r['prometheus_port']}/metrics"}
+        if not d["servers"]:
+            print("no ATOM server found: add [[server]] rows by hand", file=sys.stderr)
+    else:
+        d["hosts"] = [{"name": "local", "exec": []}]
+        d["nodes"] = [{"name": "local", "host": "local", "exec": []}]
+    text = specmod.dump(d, {"load": "the user's AIPerf: its command and benchmark duration",
+                            "node": "one pid namespace = one collector; a container: exec = [\"docker\", \"exec\", "
+                                    "\"-i\", \"<ctr>\"]"})
+    Path(a.out).write_text(text)
+    print(f"wrote {a.out}: edit [load], then 'hostview plan {a.out}'")
+    for r in analysis_rows():
+        print(f"[{'ok' if r['ok'] else 'missing'}] {r['what']}: {r['text']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "profile":  # the harness: its own command line (stdlib only but its analyze)
-        from hostview.harness.cli import main as profile_main
-
-        return profile_main(argv[1:])
     if argv and argv[0] in MODULE_CMDS:  # every argument is the module's, --help too
         import importlib
 
@@ -160,8 +395,7 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
-        ("pointsum", "a sysprof run's point summary, sysprof-point.json (RUN --point P [--write] [--json])"),
-        ("profile", "the harness: init, env, plan, check, observe, status, down, analyze (stdlib only)"),
+        ("pointsum", "a recording's phase summary (RUN_DIR/host --point LABEL [--json])"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)
@@ -171,9 +405,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=9001)
     p.add_argument("--ip-address", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     p.set_defaults(fn=cmd_serve)
-    p = sub.add_parser("export-run", help="a run dir (run.json and/or sysprof/<node>/ dirs) -> one trace")
+    p = sub.add_parser("export-run", help="a recording, RUN_DIR/host (run.json and/or nodes/<node>/ dirs) -> one trace")
     p.add_argument("run")
-    p.add_argument("--point", help="the run's point (points/<P>/): include everything the run importer writes")
+    p.add_argument("--point", help="the phase's label in the trace: include everything the run importer writes")
     p.add_argument("-o", "--out", required=True, help="output .pftrace (.gz compresses)")
     p.add_argument("--window-from", type=float, help="without --point: profiling window start, epoch s")
     p.add_argument("--window-to", type=float, help="without --point: profiling window end, epoch s")
@@ -190,5 +424,46 @@ def main(argv: list[str] | None = None) -> int:
                    help="worker processes for the aggregates and the sample scans (default: CPUs allowed, at most "
                         "8, minus 1; 1 = in-process)")
     p.set_defaults(fn=cmd_export_run)
+    p = sub.add_parser("init", help="draft a spec; print the analysis dependency rows")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--discover", nargs="+", metavar="HOST[=EXEC]", help="find running ATOM servers")
+    g.add_argument("--observe", action="store_true", help="a spec of the local host, servers added by hand")
+    p.add_argument("-o", "--out", required=True)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_init)
+    p = sub.add_parser("env", help="the hook env for servers the user starts (span mode)")
+    p.add_argument("--node", required=True)
+    p.add_argument("--spans-root")
+    p.add_argument("--roles")
+    p.set_defaults(fn=cmd_env)
+    p = sub.add_parser("plan", help="what a recording starts (exit 3 until confirmed)")
+    p.add_argument("spec")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_plan)
+    p = sub.add_parser("record", help="RUN_DIR/host over the user's AIPerf profiling phase (exit 3 without consent)")
+    p.add_argument("run_dir")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--confirm", action="store_true", help="the user consented to the plan")
+    p.add_argument("--authority", help="who or what consented (recorded)")
+    p.add_argument("--aiperf-dir", help="the AIPerf --output-artifact-dir (default <run_dir>/host/aiperf on the load "
+                   "node)")
+    p.add_argument("--wait-s", type=float, default=3600.0, help="how long to wait for the profiling phase")
+    p.add_argument("--growth-s", type=float, default=10.0, help="s over which the pre-check measures the spans dirs' "
+                   "growth")
+    p.set_defaults(fn=cmd_record)
+    p = sub.add_parser("status", help="a recording's phase, recorder and notes")
+    p.add_argument("run_dir")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--agents", action="store_true", help="also ask each place what runs")
+    p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("stop", help="end a recording early: the recorder tears down and packs")
+    p.add_argument("run_dir")
+    p.add_argument("--spec")
+    p.add_argument("--wait-s", type=float, default=900.0)
+    p.set_defaults(fn=cmd_stop)
+    p = sub.add_parser("analyze", help="export the recording, its card and verdict")
+    p.add_argument("run_dir")
+    p.add_argument("--cut", help="auto (middle 120 s) | full | A:B (default: the recording's [record] cut)")
+    p.set_defaults(fn=cmd_analyze)
     args = ap.parse_args(argv)
     return args.fn(args)

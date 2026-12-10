@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The profile harness: the spec, plan and gate and the AIPerf phase lines as units; then observe runs over fake ATOM
-servers and the user's fake AIPerf through an ssh stand-in, on a fake sysfs, 'profile analyze' writing card.md and
-verdict.md, and 'profile down' tearing a run down."""
+"""The recorder: the spec, plan and gate and the AIPerf phase lines as units; then recordings over fake ATOM servers
+and the user's fake AIPerf through an ssh stand-in, on a fake sysfs, 'hostview analyze' writing card.md and
+verdict.md, and 'hostview stop' tearing a recording down."""
 
 import json
 import os
@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import harness_fixture as hf
+from hostview.runsrc import PHASE, SkillRun
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "skills" / "l1-serving"
@@ -27,9 +28,10 @@ SRC = ROOT / "skills" / "l1-serving"
 def H():
     import types
 
-    from hostview.harness import cli, driver, load, plan, spec
+    from hostview import cli, record
+    from hostview.harness import spec
 
-    return types.SimpleNamespace(cli=cli, driver=driver, load=load, plan=plan, spec=spec)
+    return types.SimpleNamespace(cli=cli, record=record, spec=spec)
 
 
 @pytest.fixture
@@ -39,17 +41,12 @@ def env(tmp_path):
     return {"t": t, "tree": tree, "runs": tmp_path / "runs", "tmp": tmp_path}
 
 
-def profile(*args) -> tuple[int, str]:
-    """`python -m hostview profile ...` in a child (its own signals, the skill on PYTHONPATH)."""
+def hostview(*args) -> tuple[int, str]:
+    """`python -m hostview ...` in a child (its own signals, the skill on PYTHONPATH)."""
     e = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH")])))
-    r = subprocess.run([sys.executable, "-m", "hostview", "profile", *map(str, args)], capture_output=True,
+    r = subprocess.run([sys.executable, "-m", "hostview", *map(str, args)], capture_output=True,
                        text=True, env=e, timeout=480, check=False)
     return r.returncode, r.stdout + r.stderr
-
-
-def run_dir(runs: Path) -> Path:
-    (d,) = sorted(runs.glob("sysprof-*"))
-    return d
 
 
 def rj(p: Path) -> dict:
@@ -64,27 +61,28 @@ def accept(run: Path) -> tuple[int, str]:
 
 # -- units ---------------------------------------------------------------------------------------------------------
 def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
-    d = hf.fast(env["runs"], env["t"], servers=[{"name": "s", "role": "aggregated", "url": "http://h:1"}])
+    d = hf.fast(env["t"], servers=[{"name": "s", "role": "aggregated", "url": "http://h:1"}])
     good = H.spec.parse(tomllib.loads(H.spec.dump(d)))
     assert good["servers"][0]["role"] == "standalone" and good["nodes"] == [
-        {"name": "local", "host": "local", "exec": [], "python": "python3", "run_dir": d["run"]["dir"]}]
+        {"name": "local", "host": "local", "exec": [], "python": "python3"}]
     assert H.spec.parse(tomllib.loads(H.spec.dump(good))) == good  # dump reads back to the same spec
-    bad = dict(d, run={**d["run"], "mode": "attach"}, record={**d["record"], "bogus": 1},
+    bad = dict(d, run={**d["run"], "mode": "attach", "dir": "runs"}, record={**d["record"], "bogus": 1},
                servers=[{**d["servers"][0], "launch": ["python3"]}])
     with pytest.raises(H.spec.SpecError) as e:
         H.spec.parse({**tomllib.loads(H.spec.dump(bad)), "sweep": {"concurrency": [2]}})
     text = str(e.value)
     assert "[run] unknown key 'mode'" in text and "[record] unknown key 'bogus'" in text
+    assert "[run] unknown key 'dir'" in text  # the run dir is record's argument
     assert "unknown table or key 'sweep'" in text and "[[server]] s: unknown key 'launch'" in text
     with pytest.raises(H.spec.SpecError, match="needs authority"):
         H.spec.parse({**tomllib.loads(H.spec.dump(d)), "gate": {"confirm": "given"}})
-    s = H.spec.resolve(good, "20260101T000000Z")
-    assert s["run"]["dir"].endswith("sysprof-20260101T000000Z") and s["nodes"][0]["run_dir"] == s["run"]["dir"]
+    s = H.spec.resolve(good, "runs/r1", "/base")
+    assert s["hosts"][0]["run_dir"] == s["nodes"][0]["run_dir"] == "/base/runs/r1"
 
 
 def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
     reached = env["tmp"] / "reached"  # the host's prefix leaves it on any command run there
-    d = hf.fast(env["runs"], env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"},
+    d = hf.fast(env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"},
                 hosts=[{"name": "A", "exec": ["sh", "-c", f"touch {reached}"]}], nodes=[{"name": "N0", "host": "A"}],
                 servers=[{"name": "a", "role": "prefill", "url": "http://h:1"},
                          {"name": "b", "role": "decode", "url": "http://h:2"}])
@@ -92,14 +90,15 @@ def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
     assert H.cli.main(["plan", str(path)]) == 3
     out = capsys.readouterr().out
     assert "gate: not confirmed" in out and "collector on node N0" in out and not reached.exists()
-    assert H.cli.main(["observe", str(path), "--point", "C2"]) == 3 and not env["runs"].exists()  # nothing created
+    assert H.cli.main(["record", str(env["runs"] / "r"), "--spec", str(path)]) == 3  # no consent: nothing created
+    assert not env["runs"].exists() and "needs the user's consent (--confirm)" in capsys.readouterr().err
     d["gate"] = {"confirm": "given", "authority": "the task said so"}
     assert H.cli.main(["plan", hf.write(path, d).as_posix()]) == 0
     assert "gate: confirmed by the task: the task said so" in capsys.readouterr().out
 
 
 def test_the_watch_reads_the_profiling_phase_lines(H):
-    w = H.load.Watch()
+    w = H.record.Watch()
     w.feed(1.0, "2026-01-01 00:00:01.000 - PhaseRunner - NOTICE - Phase warmup (warmup) started | x\n")
     assert w.started is None
     w.feed(2.0, "2026-01-01 00:00:02.000 - PhaseRunner - NOTICE - Phase profiling (profiling) started | x\n")
@@ -133,7 +132,7 @@ def users_aiperf(t: dict, port: int, out: Path, delay_s: float) -> subprocess.Po
                             stderr=subprocess.DEVNULL)
 
 
-def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
+def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
     t, tree, runs = env["t"], env["tree"], env["runs"]
     hook = hook_env(H, capsys, env["tmp"] / "spans", "N0")
     assert hook["ATOM_SYSPROF_SPANS"] == "1" and hook["ATOM_SYSPROF_SPANS_DIR"] == str(env["tmp"] / "spans" / "N0")
@@ -143,7 +142,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
     s1 = hf.start_server(tree, p1, log1)
     sysfs = hf.fake_gpus(env["tmp"] / "gpus")
     try:
-        d = hf.fast(runs, t, hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), "sysfs": str(sysfs)}],
+        d = hf.fast(t, hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), "sysfs": str(sysfs)}],
                     nodes=[{"name": "N0", "host": "A"}],
                     servers=[{"name": "srv0", "role": "standalone", "url": f"http://127.0.0.1:{p0}"},
                              {"name": "srv1", "role": "standalone", "url": f"http://127.0.0.1:{p1}",
@@ -160,7 +159,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert drafted[f"http://127.0.0.1:{p1}"]["role"] == "standalone"
         adir = env["tmp"] / "aiperf"
         aiperf = users_aiperf(t, p0, adir, 6)  # starts once the install and the pre-check are done
-        rc = H.cli.main(["observe", str(spec), "--point", "C4", "--aiperf-dir", str(adir), "--wait-s", "120",
+        rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--aiperf-dir", str(adir), "--wait-s", "120",
                          "--growth-s", "0.5"])
         out = capsys.readouterr().out
         assert rc == 0, out
@@ -170,7 +169,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out
         assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
         assert aiperf.wait(timeout=60) == 0
-        run = run_dir(runs)
+        run = runs / "r" / "host"
         m = rj(run / "run.json")
         assert (m["schema"], m["mode"], m["status"]) == ("atom.sysprof.run/1", "observe", "done")
         (a,) = m["hosts"]
@@ -184,23 +183,26 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert isinstance(snap["log_clock"]["gmtoff"], int) and snap["atom_root"]["sha"] == hf.SHA
         assert "ATOM_SYSPROF_SPANS" not in rj(run / "launch" / "srv1.json")["env"]
         assert (run / "inputs/atom/interactivity.py").exists()
-        pj = rj(run / "points/C4/sysprof-point.json")
+        pj = SkillRun(run).point(PHASE)
         assert (pj["conc"], pj["errors"], pj["gpus"], pj["status"]) == (4, 0, 2, "ok") and pj["tok_s"] > 0
         sl = pj["log_slices"]
         assert sl["srv0"]["kind"] == "fd1" and sl["srv0"]["bytes"] > 0 and sl["srv1"]["kind"] == "log_exec"
-        assert "Scheduled prefill batch" in (run / "points/C4/logs/srv0.log").read_text()
+        assert "Scheduled prefill batch" in (run / "logs/srv0.log").read_text()
         assert pj["events"] is not None and pj["events_status"] == "present"
         tel = run / "telemetry"
         assert (tel / "scrape.jsonl.gz").exists() and set(rj(tel / "targets.json")) == {"srv0", "srv1"}
         assert rj(tel / "sampler-A.json")["gpus"] == ["0000:05:00.0", "0000:15:00.0"]  # the fake sysfs's
-        assert (tel / "sched-A.csv").exists() and rj(run / "sysprof/N0/collector.json")["status"] == "stopped"
-        assert {i["kind"] for i in m["intrusions"]} == {"collection"}
-        assert H.cli.main(["status", str(run)]) == 0 and ": done; phase done" in capsys.readouterr().out
+        assert (tel / "sched-A.csv").exists() and rj(run / "nodes/N0/collector.json")["status"] == "stopped"
+        assert sorted(i["kind"] for i in m["intrusions"]) == ["collection", "install"]
+        (c,) = [i for i in m["intrusions"] if i["kind"] == "collection"]
+        assert c["what"] == ("hosts A: node sampler; /metrics scraper; collectors on N0 over the profiling phase; "
+                             "spans on (srv0)")
+        assert H.cli.main(["status", str(runs / "r")]) == 0 and ": done; phase done" in capsys.readouterr().out
     finally:
         hf.stop(s0)
         hf.stop(s1)
-    assert H.cli.main(["analyze", str(run), "--point", "C4"]) == 0, capsys.readouterr().out
-    art = run / "artifacts" / "C4"
+    assert H.cli.main(["analyze", str(runs / "r")]) == 0, capsys.readouterr().out
+    art = run / "artifacts" / PHASE
     assert rj(art / "analysis.json")["status"] == "ok"
     card, verdict = (art / "card.md").read_text(), (art / "verdict.md").read_text()
     assert card.startswith("# Bottleneck card") and "not measured" in card
@@ -226,42 +228,40 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
     assert not [x for x in ("kit", "re-import", "camp" + "aign") if x in card.lower() or x in verdict.lower()]
     assert (art / "run.pftrace.gz").stat().st_size > 0 and (art / "verdict.json").exists()
     findings = (run / "findings.md").read_text()
-    assert '"layer": "sysprof"' in findings and "artifacts/C4/run.pftrace.gz" in findings
+    assert '"layer": "sysprof"' in findings and f"artifacts/{PHASE}/run.pftrace.gz" in findings
     assert accept(run) == (0, "")  # the block the harness writes passes tools/accept.py sysprof
 
 
-def test_observe_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path):
+def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path):
     t, tree, runs = env["t"], env["tree"], env["runs"]
     port = hf.free_port()
     slog = tmp_path / "srv.log"
     srv = hf.start_server(tree, port, slog)
     far = tmp_path / "far" / "run"
     try:
-        d = hf.fast(runs, t, run={"shared_fs": False},
+        d = hf.fast(t, run={"shared_fs": False},
                     hosts=[{"name": "A", "exec": hf.ssh(t), "run_dir": str(far),
                             "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}], nodes=[{"name": "N0", "host": "A"}],
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
-        aiperf = users_aiperf(t, port, far / "points/C4/aiperf", 5)
-        rc = H.cli.main(["observe", str(spec), "--point", "C4", "--wait-s", "120"])
+        aiperf = users_aiperf(t, port, far / "host/aiperf", 5)  # record's default AIPerf dir on the load node
+        rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--wait-s", "120"])
         out = capsys.readouterr().out
         aiperf.wait(timeout=60)
     finally:
         hf.stop(srv)
     assert rc == 0, out
-    run = run_dir(runs)
+    run = runs / "r" / "host"
     m = rj(run / "run.json")
     assert m["status"] == "done" and any(i["kind"] == "install" for i in m["intrusions"])
-    assert (far / "runtime" / "atom_sysprof_agent.py").exists() and (far / "runtime" / "sitecustomize.py").exists()
-    pj = rj(run / "points/C4/sysprof-point.json")
+    assert (far / "host/runtime/atom_sysprof_agent.py").exists() and (far / "host/runtime/sitecustomize.py").exists()
+    pj = SkillRun(run).point(PHASE)
     assert (pj["status"], pj["conc"], pj["conc_source"].startswith("profile_export_aiperf.json")) == ("ok", 4, True)
-    assert (run / "points/C4/aiperf/profile_export.jsonl").exists()  # packed back from the far side
-    assert (run / "sysprof/N0/collector.json").exists() and (run / "telemetry/sched-A.csv").exists()
-    assert "Scheduled prefill" in (run / "points/C4/logs/srv.log").read_text()
-    from hostview.runsrc import SkillRun
-
-    cov = SkillRun(run).coverage("C4")
+    assert (run / "aiperf/profile_export.jsonl").exists()  # packed back from the far side
+    assert (run / "nodes/N0/collector.json").exists() and (run / "telemetry/sched-A.csv").exists()
+    assert "Scheduled prefill" in (run / "logs/srv.log").read_text()
+    cov = SkillRun(run).coverage(PHASE)
     assert cov["hook srv"] == "not measured: srv not launched with the sysprof hook env"
     assert cov["log srv"] == "present" and cov["stacks N0"] == "not measured: no stack samples (austin not configured)"
 
@@ -294,34 +294,34 @@ def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsy
     srv = hf.start_server(env["tree"], port, tmp_path / "srv.log",
                           kv=json.dumps({"kv_connector": "mooncake", "kv_role": "kv_consumer"}))
     try:
-        d = hf.fast(env["runs"], env["t"], servers=[{"name": "p", "role": "prefill",
+        d = hf.fast(env["t"], servers=[{"name": "p", "role": "prefill",
                                                      "url": f"http://127.0.0.1:{port}"}])
-        assert H.cli.main(["observe", str(hf.write(tmp_path / "c.toml", d)), "--point", "C2"]) == 1
+        assert H.cli.main(["record", str(env["runs"] / "r"), "--spec", str(hf.write(tmp_path / "c.toml", d))]) == 1
         assert "[REFUSED] p role: spec prefill, argv decode: refused" in capsys.readouterr().out
     finally:
         hf.stop(srv)
-    m = rj(run_dir(env["runs"]) / "run.json")
+    m = rj(env["runs"] / "r" / "host" / "run.json")
     assert m["status"] == "stopped" and m["observers"] == [] and "pre-check refused: p role" in m["notes"][-1]
 
 
-def test_down_tears_an_observe_run_down(H, env, tmp_path):
+def test_stop_tears_a_recording_down(H, env, tmp_path):
     runs = env["runs"]
-    d = hf.fast(runs, env["t"], hosts=[{"name": "A", "exec": [], "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}],
+    d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}],
                 record={"scrape": False})  # no server to scrape
     spec = hf.write(tmp_path / "d.toml", d)
     e = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH")])))
-    p = subprocess.Popen([sys.executable, "-m", "hostview", "profile", "observe", str(spec), "--point", "C2"], env=e,
+    p = subprocess.Popen([sys.executable, "-m", "hostview", "record", str(runs / "r"), "--spec", str(spec)], env=e,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    run = runs / "r" / "host"
     try:
         end = time.time() + 120
-        while not (runs.exists() and (run := next(runs.glob("sysprof-*"), None)) and (run / "state.json").exists()
-                   and rj(run / "state.json").get("phase") == "observe"):  # waiting for the user's AIPerf
-            assert time.time() < end and p.poll() is None, "the driver never reached its wait"
+        while not ((run / "state.json").exists() and rj(run / "state.json").get("phase") == "observe"):
+            assert time.time() < end and p.poll() is None, "the recorder never reached its wait for AIPerf"
             time.sleep(0.2)
-        rc, out = profile("status", run)
-        assert rc == 0 and "running; phase observe C2" in out and "alive" in out, out
-        rc, out = profile("down", run)
-        assert rc == 0 and "SIGTERM to the driver" in out, out
+        rc, out = hostview("status", runs / "r")
+        assert rc == 0 and "running; phase observe" in out and "alive" in out, out
+        rc, out = hostview("stop", runs / "r")
+        assert rc == 0 and "SIGTERM to the recorder" in out, out
         assert p.wait(timeout=60) == 143
     finally:
         if p.poll() is None:

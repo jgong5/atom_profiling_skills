@@ -379,16 +379,17 @@ def test_the_spec_sysfs_and_procfs_reach_the_node_sampler(tmp_path, fake):
     import tomllib
 
     import harness_fixture as hf
-    from hostview.harness import driver, spec
+    from hostview import record
+    from hostview.harness import spec
 
     fake.gpu("card0", "0000:03:00.0", busy=40, vram=1 << 30, hwmon=True)
     fake.process(700, "ATOM::TP0", "ATOM::TP0", ticks=1)
     fake.kfd(700, 1111, evicted_ms=0, vram=1 << 30)
-    d = hf.fast(tmp_path / "runs", {"aiperf": [sys.executable]}, record={"scrape": False, "gpuclk": True},
+    d = hf.fast({"aiperf": [sys.executable]}, record={"scrape": False, "gpuclk": True},
                 hosts=[{"name": "h1", "exec": [], "python": sys.executable, "procfs": str(fake.proc),
                         "sysfs": str(fake.sys)}])
-    s = spec.resolve(spec.parse(tomllib.loads(spec.dump(d))), "20260101T000000Z")
-    dr = driver.Driver(s, Path(s["run"]["dir"]))
+    s = spec.resolve(spec.parse(tomllib.loads(spec.dump(d))), tmp_path / "run")
+    dr = record.Driver(s, tmp_path / "run" / "host")
     dr.create("given", "test")
     dr.runtime()
     dr.observers()

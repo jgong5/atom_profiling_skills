@@ -2,18 +2,29 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The profile driver: one run directory (the run.json contract SkillRun reads), its observers, its point and its
-teardown. Stdlib only: it imports neither perfetto nor ATOM, and never starts, restarts or signals a server.
+"""The recorder, ``python -m hostview record <run_dir> --spec S [--aiperf-dir D] --confirm``: one recording of the
+user's servers over one AIPerf profiling phase, under ``<run_dir>/host``. Stdlib only: it imports neither perfetto nor
+ATOM, and never starts, restarts or signals a server or AIPerf.
 
-The user runs the servers and AIPerf; the driver starts the observers and, on the AIPerf log's profiling-start line,
-the collectors, and stops them once the profiling phase completes.
+Right after the consent the runtime goes into ``host/runtime`` on every place, so every agent command runs that copy;
+then the pre-check (a refused row stops the run before any observer), host facts and the clocks, the node sampler and
+the scraper, the servers' launch snapshots. On the AIPerf log's profiling-start line the collectors start; once the
+phase completes they stop, then the observers, the clocks are taken again, the server logs are cut to the phase and
+each place's files are packed back. Every remote step goes through the place's exec prefixes and
+runtime/atom_sysprof_agent.py (transport.Where).
 
-Every remote step goes through the place's exec prefixes and runtime/atom_sysprof_agent.py (transport.Where).
+``host/`` holds run.json (what runsrc.SkillRun reads), state.json, record.log, spec.toml, runtime/, agent/,
+hosts/<host>.json, launch/<server>.json, logs/<server>.log, nodes/<node>/ (the collectors'), telemetry/, aiperf/ (the
+phase's AIPerf dir) and inputs/atom/ (the servers' interactivity.py).
+
+Also here: ``plan`` (what a recording starts, from the spec alone), the pre-check ``check`` and the analysis
+dependency rows ``hostview init`` prints.
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import shutil
@@ -24,18 +35,18 @@ import sys
 import time
 from pathlib import Path
 
-from hostview.harness import load as loadmod
+from hostview.aiperf import LOG
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
-from hostview.runsrc import RUN_SCHEMA
+from hostview.runsrc import PHASE, RUN_SCHEMA
 
 
 class Stop(Exception):
-    """An orderly end of the run before or between points, with its reason."""
+    """An orderly end of the recording before its phase, with its reason."""
 
 
 class Terminated(BaseException):
-    """SIGTERM to the driver (``profile down``): tear down, then exit."""
+    """SIGTERM to the recorder (``hostview stop``): tear down, then exit."""
 
 
 def utcnow() -> str:
@@ -95,41 +106,64 @@ def node_tags(spec: dict) -> dict[str, str]:
     return tags
 
 
+class Watch:
+    """The AIPerf log as the recorder reads it: ``aiperf/logs/aiperf.log``'s dated phase lines say when the profiling
+    phase starts and completes."""
+
+    def __init__(self):
+        self.started: float | None = None  # recorder time the profiling-start line was seen
+        self.completed: dict | None = None  # the profiling-complete line's counts
+        self.completed_at: float | None = None
+
+    def feed(self, now: float, text: str) -> None:
+        for line in text.splitlines():
+            p = LOG.parse(line)
+            ev = LOG.phase_event(p[3]) if p else None
+            if not ev or "profiling" not in (ev[0], ev[1]):
+                continue
+            if ev[2] == "started" and self.started is None:
+                self.started = now
+            elif ev[2] == "complete" and self.completed is None:
+                done = LOG.phase_done(p[3])
+                self.completed, self.completed_at = (done[0] if done else {}), now
+
+
 class Driver:
-    """One run: its places, manifest, point and teardown."""
+    """One recording: its places, manifest, phase and teardown; ``root`` is ``<run_dir>/host``."""
 
     def __init__(self, spec: dict, root: Path, spec_path: str | None = None, out=None):
         self.spec, self.root = spec, Path(root)
         self.out = out or sys.stdout
-        self.run_id = self.root.name
+        self.run_id = self.root.parent.name
         self.shared = spec["run"]["shared_fs"]
         self.spec_path = spec_path
         hosts = {h["name"]: h for h in spec["hosts"]}
-        self.hosts = {h["name"]: Where(h["name"], h["exec"], h["python"], h["run_dir"], h.get("procfs"), h.get("sysfs"))
-                      for h in spec["hosts"]}
-        self.nodes = {n["name"]: Where(n["name"], [*hosts[n["host"]]["exec"], *n["exec"]], n["python"], n["run_dir"],
-                                       n.get("procfs"), n.get("sysfs")) for n in spec["nodes"]}
+        self.hosts = {h["name"]: Where(h["name"], h["exec"], h["python"], f"{h['run_dir']}/host", h.get("procfs"),
+                                       h.get("sysfs")) for h in spec["hosts"]}
+        self.nodes = {n["name"]: Where(n["name"], [*hosts[n["host"]]["exec"], *n["exec"]], n["python"],
+                                       f"{n['run_dir']}/host", n.get("procfs"), n.get("sysfs")) for n in spec["nodes"]}
         self.host_of = {n["name"]: n["host"] for n in spec["nodes"]}
         self.m: dict = read_json(self.root / "run.json") or {}
         self.started_collect: dict[str, bool] = {}  # node -> a collector this driver started and has not stopped
-        self.collecting: str | None = None  # the point whose collectors run
+        self.collecting = False  # the collectors run over the phase
+        self.marks: dict | None = None  # each server log's offset at the phase's wait: where its slice starts
         self.growth_s = 10.0  # the pre-check's wait on the spans dirs' growth
 
     # -- bookkeeping ----------------------------------------------------------------------------------------------
     def say(self, msg: str) -> None:
         line = f"[{utcnow()}] {msg}"
         print(line, file=self.out, flush=True)
-        with contextlib.suppress(OSError), open(self.root / "driver.log", "a") as f:
+        with contextlib.suppress(OSError), open(self.root / "record.log", "a") as f:
             f.write(line + "\n")
 
     def save(self) -> None:
         write_json(self.root / "run.json", self.m)
 
-    def state(self, phase: str, point: str | None = None, **kw) -> None:
-        """state.json, whole each time: a key of an earlier point never stands for this one."""
+    def state(self, phase: str, **kw) -> None:
+        """state.json, whole each time: a key of an earlier phase never stands for this one."""
         write_json(self.root / "state.json", {
             "driver_pid": os.getpid(), "driver_start": proc_start(os.getpid()), "hostname": socket.gethostname(),
-            "phase": phase, "point": point, "heartbeat": round(time.time(), 3), **kw})
+            "phase": phase, "heartbeat": round(time.time(), 3), **kw})
 
     def intrusion(self, kind: str, what: str, start: float, end: float | None = None) -> None:
         self.m.setdefault("intrusions", []).append({"kind": kind, "start_us": round(start * 1e6),
@@ -147,16 +181,16 @@ class Driver:
 
     # -- creation -------------------------------------------------------------------------------------------------
     def create(self, confirm: str, authority: str) -> None:
-        """The run dir, the spec copy and run.json (status 'starting')."""
+        """<run_dir>/host, the spec copy and run.json (status 'starting')."""
         self.root.mkdir(parents=True, exist_ok=False)
-        for d in ("points", "logs", "hosts", "artifacts"):  # launch/<server>.json: snapshots() makes its dir
+        for d in ("logs", "hosts"):  # launch/<server>.json: snapshots() makes its dir
             (self.root / d).mkdir()
         (self.root / "spec.toml").write_text(specmod.dump(self.spec))
         s = self.spec
         tags = node_tags(s)
         self.m = {
             "schema": RUN_SCHEMA, "run": self.run_id, "mode": "observe", "created_utc": utcnow(),
-            "utc": self.root.name.removeprefix("sysprof-"), "spec_path": self.spec_path, "cwd": os.getcwd(),
+            "spec_path": self.spec_path, "cwd": os.getcwd(),
             "skill_sha": skill_sha(), "source_digest": source_digest(), "status": "starting",
             "atom": {"servers": {}, "interactivity": {"root": None, "present": False}},
             "aiperf": {"argv": s["load"]["aiperf"], "version": None},
@@ -191,7 +225,7 @@ class Driver:
         return out
 
     def runtime(self) -> None:
-        """One frozen copy of the runtime for the run: <run>/runtime (shared FS), else installed per place."""
+        """One frozen copy of the runtime for the recording: host/runtime (shared FS), else installed per place."""
         files = sorted(p for p in RUNTIME.glob("*.py"))
         t0 = time.time()
         dst = self.root / "runtime"
@@ -206,12 +240,12 @@ class Driver:
                 except AgentError as e:
                     raise Stop(f"{w.label} does not see the run dir {w.run_dir} ({e}); without a shared file "
                                "system set [run] shared_fs = false") from None
-            self.m["runtime_ready"] = True
-            return
-        for w in self.places():
-            if not w.local or Path(w.run_dir).resolve() != self.root.resolve():
-                w.install([dst / p.name for p in files])
-        self.intrusion("install", f"sysprof runtime into <run_dir>/runtime on {len(self.places())} places", t0)
+        else:
+            for w in self.places():
+                if not w.local or Path(w.run_dir).resolve() != self.root.resolve():
+                    w.install([dst / p.name for p in files])
+        self.intrusion("install", f"the runtime into <run_dir>/host/runtime for {len(self.places())} places"
+                       + (" (one copy on the shared file system)" if self.shared else ""), t0)
         self.m["runtime_ready"] = True
 
     def facts_and_clocks(self, when: str) -> None:
@@ -253,8 +287,21 @@ class Driver:
                                             "pid": (r.get("started") or {}).get("scrape", {}).get("pid"),
                                             "start": round(time.time(), 3), "ok": r.get("ok", True),
                                             **({"error": r["error"]} if r.get("error") else {})})
-        self.intrusion("collection", "node sampler, /metrics scraper", t0)
+        self.intrusion("collection", self.collection(), t0)  # its end and spans: once the observers stop
         self.save()
+
+    def collection(self) -> str:
+        """What the collection intrusion names: the hosts, the observers and collectors, and whether spans were on (a
+        server whose launch snapshot shows the hook armed)."""
+        rec = self.spec["record"]
+        what = [x for x, on in (("node sampler", rec["node_telemetry"] != "off"), ("/metrics scraper", rec["scrape"]))
+                if on]
+        what.append(f"collectors on {', '.join(sorted({s['node'] for s in self.m['servers']}))} over the profiling "
+                    "phase" + (" with austin" if rec["austin"] else ""))
+        armed = [s["name"] for s in self.m["servers"] if s.get("snapshot") and (
+            (read_json(self.root / s["snapshot"]) or {}).get("hook") or {}).get("armed")]
+        return (f"hosts {', '.join(self.hosts)}: {'; '.join(what)}; spans "
+                + (f"on ({', '.join(armed)})" if armed else "off"))
 
     def _observer(self, w: Where, opts: dict) -> dict:
         st = w.call("status", check=False)
@@ -427,7 +474,7 @@ class Driver:
                     self.note(f"node {n['name']}: servers record spans into {sorted(set(dirs))}: the collector reads "
                               f"{dirs[0]}")
 
-    # -- points ---------------------------------------------------------------------------------------------------
+    # -- the phase ------------------------------------------------------------------------------------------------
     def log_rows(self) -> list[dict]:
         return [r for r in [*self.m["servers"], *([self.m["router"]] if self.m.get("router") else [])]
                 if (r.get("log") or {}).get("kind") in ("path", "fd1", "log_exec")]
@@ -446,11 +493,12 @@ class Driver:
                 out[r["name"]] = {"error": str(e), "t0": now}
         return out
 
-    def log_slices(self, point: str, marks: dict[str, dict]) -> dict[str, dict]:
+    def log_slices(self, marks: dict[str, dict]) -> dict[str, dict]:
+        """Each server log from its mark to now into logs/<server>.log."""
         out = {}
         for r in self.log_rows():
             mk, lg, now = marks.get(r["name"]) or {}, r["log"], time.time()
-            rel = f"points/{point}/logs/{r['name']}.log"
+            rel = f"logs/{r['name']}.log"
             if lg["kind"] == "log_exec":
                 off = self.shift(self.host_of[r["node"]])
                 t0, t1 = mk.get("t0", now) + off, now + off
@@ -488,21 +536,21 @@ class Driver:
         row = (h.get("clock") or {}).get("start") or {}
         return (row.get("offset_us") or 0.0) / 1e6
 
-    def collectors(self, point: str, duration: float) -> None:
+    def collectors(self, duration: float) -> None:
         rec = self.spec["record"]
         for n in self.m["nodes"]:
             if not any(s["node"] == n["name"] for s in self.m["servers"]):
                 continue
-            opts = {"node": n["name"], "duration": duration, "point": point, "rates": rec["rates"] or None,
+            opts = {"node": n["name"], "duration": duration, "rates": rec["rates"] or None,
                     "austin": rec["austin"] or None, "spans_dir": n.get("spans_dir")}
             r = self.where(n["name"]).call("collect-start", opts, check=False)
             self.started_collect[n["name"]] = bool(r.get("pid"))
             if not r.get("ok", True):
-                self.note(f"{point}: collector on {n['name']} did not start: {r.get('error')}")
+                self.note(f"collector on {n['name']} did not start: {r.get('error')}")
             elif (r.get("austin") or {}).get("text"):
                 self.m.setdefault("austin", {})[n["name"]] = r["austin"]["text"]
 
-    def collectors_stop(self, point: str | None) -> list[str]:
+    def collectors_stop(self, when: str) -> list[str]:
         """Each collector this driver started, stopped by its node's agent; '<node>: <why>' of each node that did not
         answer (its collector stays listed, so the teardown tries it again)."""
         errs = []
@@ -513,97 +561,89 @@ class Driver:
                 r = self.where(node).call("collect-stop", {"node": node, "timeout": 60}, check=False, timeout=300)
             except AgentError as e:
                 errs.append(f"{node}: {e}")
-                self.note(f"{point or 'teardown'}: collector on {node} not stopped: {e}")
+                self.note(f"{when}: collector on {node} not stopped: {e}")
                 continue
             if not r.get("ok", True):
-                self.note(f"{point or 'teardown'}: collector on {node} did not stop: {r.get('error') or r.get('how')}")
+                self.note(f"{when}: collector on {node} did not stop: {r.get('error') or r.get('how')}")
             self.started_collect[node] = False
         return errs
 
-    def _aiperf_version(self, pdir: Path) -> None:
-        d = read_json(pdir / "aiperf" / "profile_export_aiperf.json") or {}
-        v = d.get("aiperf_version") or (d.get("run_info") or {}).get("aiperf_version")
-        if v and not self.m["aiperf"].get("version"):
-            self.m["aiperf"]["version"] = v
-
-    def summarize(self, point: str, harness: dict) -> dict:
-        from hostview import pointsum
-        from hostview.runsrc import SkillRun
-
-        self.save()
-        try:
-            pointsum.write(SkillRun(self.root), point, harness)
-        except Exception as e:  # noqa: BLE001 - a summary that fails is a failed point, said once
-            p = self.root / "points" / point / "sysprof-point.json"
-            write_json(p, {"schema": "atom.sysprof.point/1", "point": point, "conc": harness.get("conc"),
-                           **{k: harness.get(k) for k in ("aiperf_argv", "aiperf_rc", "log_slices")},
-                           "status": harness.get("status") or f"failed: point summary: {type(e).__name__}: {e}"})
-        return read_json(self.root / "points" / point / "sysprof-point.json") or {}
-
-    # -- observe mode ---------------------------------------------------------------------------------------------
-    def observe_point(self, point: str, aiperf_dir: str | None, wait_s: float) -> dict:
-        """One user-driven point: the collectors over the user's AIPerf profiling phase (its log's dated lines)."""
-        w = self.load_where()
-        adir = aiperf_dir or f"{w.run_dir}/points/{point}/aiperf"
+    def phase(self, wait_s: float) -> None:
+        """The collectors over the user's AIPerf profiling phase (its log's dated lines); the phase's status, when it
+        failed, into run.json's phase record."""
+        w, adir = self.load_where(), self.m["phase"]["aiperf_dir"]
         log = f"{adir}/logs/aiperf.log"
-        self.say(f"{point}: waiting for AIPerf's profiling phase in {log} (run AIPerf with --output-artifact-dir "
-                 f"{adir}); up to {wait_s:g} s")
-        self.state("observe", point, aiperf_dir=adir)
-        marks = self.log_marks()
-        watch = loadmod.Watch()
-        off, t_end, t0 = 0, time.time() + wait_s, time.time()
+        self.say(f"waiting for AIPerf's profiling phase in {log} (run AIPerf with --output-artifact-dir {adir}); up "
+                 f"to {wait_s:g} s")
+        self.state("observe", aiperf_dir=adir)
+        self.marks = self.log_marks()
+        watch = Watch()
+        off, t_end = 0, time.time() + wait_s
         tail = self.spec["record"]["tail_s"]
-        harness = {"conc": None, "aiperf_argv": None, "aiperf_rc": None, "status": None, "stop_rule": None}
+        status = None
         while True:
             r = w.call("read-from", {"path": log, "offset": off}, check=False)
             if r.get("next") is not None:
                 watch.feed(time.time(), r.get("text", ""))
                 off = r["next"]
-            if watch.started is not None and self.collecting != point:
-                self.collecting = point
-                self.say(f"{point}: profiling phase started: collectors on")
-                self.collectors(point, wait_s + tail)
+            if watch.started is not None and not self.collecting:
+                self.collecting = True
+                self.say("profiling phase started: collectors on")
+                self.collectors(wait_s + tail)
             if watch.completed_at is not None and time.time() - watch.completed_at >= tail:
                 break
             if time.time() >= t_end:
-                harness["status"] = (f"failed: no profiling phase in {log} within {wait_s:g} s" if watch.started is None
-                                     else f"failed: the profiling phase did not complete within {wait_s:g} s")
+                status = (f"failed: no profiling phase in {log} within {wait_s:g} s" if watch.started is None
+                          else f"failed: the profiling phase did not complete within {wait_s:g} s")
                 break
-            self.state("observe", point, aiperf_started=watch.started is not None)
+            self.state("observe", aiperf_started=watch.started is not None)
             time.sleep(self.spec["load"]["poll_s"])
-        self.collecting = None
-        self.collectors_stop(point)
-        harness["log_slices"] = self.log_slices(point, marks)
-        self.intrusion("collection", f"collectors over the user's AIPerf point {point}", t0)
+        self.collecting = False
+        self.collectors_stop("phase")
         export = f"{adir}/profile_export_aiperf.json"
         end = time.time() + 600
-        while harness["status"] is None:  # AIPerf writes its exports after the profiling-complete line
+        while status is None:  # AIPerf writes its exports after the profiling-complete line
             r = w.call("read-from", {"path": export, "max": 1, "partial": True}, check=False)
             if r.get("exists"):
                 break
             if time.time() >= end:
-                harness["status"] = "failed: AIPerf wrote no profile_export_aiperf.json within 600 s"
+                status = "failed: AIPerf wrote no profile_export_aiperf.json within 600 s"
                 break
             time.sleep(self.spec["load"]["poll_s"])
         time.sleep(1.0)
-        if not self.shared:
-            for node in sorted({w.label, *[n["name"] for n in self.m["nodes"]]}):
-                with contextlib.suppress(AgentError):
-                    self.where(node).pack([f"points/{point}"], self.root)
-        local = self.root / "points" / point / "aiperf"
-        if not local.exists() and aiperf_dir:
+        self.m["phase"]["status"] = status
+
+    def aiperf(self) -> None:
+        """host/aiperf: packed back with the load node's files, else copied from the AIPerf dir when it is readable
+        here."""
+        local, adir = self.root / "aiperf", self.m["phase"]["aiperf_dir"]
+        if not local.exists():
             if Path(adir).is_dir():
                 shutil.copytree(adir, local)
             else:
-                harness["status"] = harness["status"] or (f"failed: {adir} is not under the run dir and not readable "
-                                                          "here: give --aiperf-dir under <run>/points/<P>/aiperf")
-        self._aiperf_version(self.root / "points" / point)
-        return self.summarize(point, harness)
+                self.m["phase"]["status"] = self.m["phase"]["status"] or (
+                    f"failed: {adir} is not readable here: give an --aiperf-dir this host reads, or none to record "
+                    "AIPerf into <run_dir>/host/aiperf")
+        d = read_json(local / "profile_export_aiperf.json") or {}
+        v = d.get("aiperf_version") or (d.get("run_info") or {}).get("aiperf_version")
+        if v and not self.m["aiperf"].get("version"):
+            self.m["aiperf"]["version"] = v
+
+    def summarize(self) -> str:
+        """The phase's status as the summary of what was recorded gives it ('ok' when it holds profiling records)."""
+        from hostview import pointsum
+        from hostview.runsrc import SkillRun
+
+        self.save()
+        try:
+            return pointsum.summarize(SkillRun(self.root), PHASE, self.m["phase"])["status"]
+        except Exception as e:  # noqa: BLE001 - a summary that fails is a failed phase, said once
+            return self.m["phase"]["status"] or f"failed: summary: {type(e).__name__}: {e}"
 
     # -- teardown -------------------------------------------------------------------------------------------------
     def teardown(self) -> None:
-        """Collectors, observers, clocks, pack: every step and place runs past one that failed; SIGTERM and SIGINT
-        wait."""
+        """Collectors, observers, the end clocks, the log slices, the pack: every step and place runs past one that
+        failed; SIGTERM and SIGINT wait."""
         with signals_held():
             self._teardown()
 
@@ -617,7 +657,7 @@ class Driver:
             self.save()
             return
         steps = [("collectors", self._td_collectors), ("observers", self._td_observers),
-                 ("clocks", lambda: self.facts_and_clocks("end"))]
+                 ("clocks", lambda: self.facts_and_clocks("end")), ("log slices", self._td_logs)]
         if not self.shared:
             steps.append(("pack", self._td_pack))
         for name, fn in steps:
@@ -636,7 +676,7 @@ class Driver:
         for n in self.m["nodes"]:
             self.started_collect.setdefault(n["name"], (self.root / "agent" / f"collect-{n['name']}.json").exists()
                                             or not self.shared)
-        for e in self.collectors_stop(None):
+        for e in self.collectors_stop("teardown"):
             self._td_error(f"collectors: {e}")
 
     def _td_observers(self) -> None:
@@ -657,11 +697,18 @@ class Driver:
         td["observers"] = out
         for o in self.m["observers"]:
             o.setdefault("stop", round(time.time(), 3))
+        for i in self.m["intrusions"]:  # one collection intrusion: from the observers' start to their stop
+            if i["kind"] == "collection":
+                i.update(end_us=round(time.time() * 1e6), what=self.collection())
+
+    def _td_logs(self) -> None:
+        if self.marks is not None:  # a teardown run from another process has no marks: no slice
+            self.m["phase"]["log_slices"] = self.log_slices(self.marks)
 
     def _td_pack(self) -> None:
         t0, errs = time.time(), []
         places = [(w, ["telemetry", "hosts", "agent"]) for w in self.hosts.values()]
-        places += [(w, [f"sysprof/{node}", "points", "logs", "agent"]) for node, w in self.nodes.items()]
+        places += [(w, [f"nodes/{node}", "logs", "agent", "aiperf"]) for node, w in self.nodes.items()]
         for w, subtrees in places:
             try:
                 w.pack(subtrees, self.root)
@@ -671,12 +718,12 @@ class Driver:
         self.m["teardown"]["pack"] = {"s": round(time.time() - t0, 1), **({"errors": errs} if errs else {})}
 
     # -- analysis -------------------------------------------------------------------------------------------------
-    def analyze_after(self, point: str) -> None:
+    def analyze_after(self) -> None:
         from hostview.harness import analyze
 
-        self.state("analyze", point)
-        res = analyze.analyze_point(self.root, point)
-        self.say(f"{point}: analysis {res.get('status')}")
+        self.state("analyze")
+        res = analyze.analyze(self.root)
+        self.say(f"analysis {res.get('status')}")
 
     def findings(self) -> None:
         from hostview.harness import analyze
@@ -687,8 +734,6 @@ class Driver:
     def precheck(self) -> None:
         """The read-only pre-check through the installed agents: each row said; a refused row stops the run before
         any observer starts."""
-        from hostview.harness.plan import check
-
         rows = check(self.spec, self.hosts, self.nodes, self.growth_s)
         for r in rows:
             self.say(f"pre-check [{ {True: 'ok', False: 'REFUSED', None: 'note'}[r['ok']]}] {r['what']}: {r['text']}")
@@ -705,15 +750,16 @@ class Driver:
         self.observers()
         self.snapshots()
 
-    def observe(self, point: str, aiperf_dir: str | None, wait_s: float, growth_s: float = 10.0) -> int:
+    def record(self, aiperf_dir: str | None, wait_s: float, growth_s: float = 10.0) -> int:
+        """The whole recording; it returns once the phase completed (or the run stopped) and the pack is done."""
         old = signal.signal(signal.SIGTERM, _terminate)
         self.m["status"], rc = "running", 0
+        self.m["phase"] = {"aiperf_dir": aiperf_dir or f"{self.load_where().run_dir}/aiperf", "status": None}
         self.growth_s = growth_s
         self.save()
         try:
             self.setup()
-            pj = self.observe_point(point, aiperf_dir, wait_s)
-            self.m["status"] = "done" if pj.get("status") == "ok" else "stopped"
+            self.phase(wait_s)
         except Stop as e:
             self.note(f"stopped: {e}")
             rc, self.m["status"] = 1, "stopped"
@@ -729,9 +775,13 @@ class Driver:
                 self.save()
                 self.teardown()
             signal.signal(signal.SIGTERM, old)
+        if self.marks is not None:  # the phase was waited for
+            self.aiperf()
+        if rc == 0:
+            self.m["status"] = "done" if self.summarize() == "ok" else "stopped"
         self.save()
         if self.spec["run"]["analyze"] != "off" and rc not in (130, 143):
-            self.analyze_after(point)
+            self.analyze_after()
         self.findings()
         self.state("done")
         return rc
@@ -757,9 +807,189 @@ def source_digest() -> str:
 
 
 def driver_alive(root: Path) -> dict | None:
-    """The run's driver when it still runs on this host (pid and start time match), else None."""
+    """The recorder of ``root`` (<run_dir>/host) when it still runs on this host (pid and start time match), else
+    None."""
     st = read_json(Path(root) / "state.json") or {}
     pid = st.get("driver_pid")
     if not pid or st.get("hostname") != socket.gethostname():
         return None
     return st if proc_start(pid) == st.get("driver_start") and st.get("phase") != "done" else None
+
+
+# -- plan, pre-check, analysis rows ------------------------------------------------------------------------------
+def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict[str, str]]:
+    """Each server's (and the router's) discovered process by its URL port; errors per node."""
+    out, errs, disc = {}, {}, {}
+    for n, w in nodes.items():
+        try:
+            disc[n] = w.call("discover", {"title_prefix": spec["record"]["title_prefix"]}, timeout=120)
+        except (AgentError, ValueError) as e:
+            errs[n] = str(e)
+    rows = [(s["name"], s["node"], s.get("url")) for s in spec["servers"]]
+    if spec["router"]:
+        rows.append(("router", spec["router"]["node"], spec["router"].get("url")))
+    for name, node, url in rows:
+        port = specmod.port_of(url)
+        d = disc.get(node) or {}
+        cands = d.get("routers", []) if name == "router" else d.get("servers", [])
+        hit = next((x for x in cands if x.get("port") == port), None) or next(
+            (x for x in cands if port in (x.get("listening") or [])), None)
+        if hit:
+            out[name] = {**hit, "pid_ns": d.get("pid_ns")}
+    return out, errs
+
+
+def plan(s: dict) -> dict:
+    """What `hostview record` will do: processes, intrusions, installs."""
+    ld, rec = s["load"], s["record"]
+    procs = []
+    if rec["node_telemetry"] != "off":
+        where = [x["name"] for x in s["hosts" if rec["node_telemetry"] == "host" else "nodes"]]
+        procs += [f"node sampler on {w} (runtime/atom_sysprof_node.py, 1 s, nice 19)" for w in where]
+    if rec["scrape"]:
+        n = len(s["servers"]) + bool(s["router"] and s["router"].get("metrics"))
+        procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every {rec['scrape_interval_s']:g} s")
+    procs += [f"collector on node {n} (SCHED_IDLE; austin {'at ' + rec['austin'] if rec['austin'] else 'off'})"
+              for n in sorted({x["node"] for x in s["servers"]})]
+    intr = ["observers: node sampler (/proc, /sys reads), /metrics scraper (HTTP GET), collectors (SCHED_IDLE)"]
+    if rec["austin"]:
+        intr.append(f"austin ptrace sampling of armed processes at {rec['rates']}")
+    places = len(s["hosts"]) + len(s["nodes"])
+    installs = (["runtime/*.py copied into <run_dir>/host/runtime (one hook version for the recording)"]
+                if s["run"]["shared_fs"] else
+                [f"runtime/*.py installed into <run_dir>/host/runtime on {places} places (no shared FS)"])
+    return {"processes": procs, "intrusions": intr, "installs": installs,
+            "gate": {"confirm": s["gate"]["confirm"], "authority": s["gate"]["authority"]}}
+
+
+def render(p: dict) -> str:
+    out = ["starts:"]
+    out += [f"  - {x}" for x in p["processes"]]
+    out += ["", "intrusions:"] + [f"  - {x}" for x in p["intrusions"]]
+    out += ["", "installs:"] + [f"  - {x}" for x in p["installs"]]
+    g = p["gate"]
+    out.append("")
+    if g["confirm"] == "given":
+        out.append(f"gate: confirmed by the task: {g['authority']}")
+    else:
+        out.append("gate: not confirmed. Show this plan, ask, then: hostview record <run_dir> --spec <spec> --confirm")
+    return "\n".join(out)
+
+
+def _row(what: str, ok, text: str) -> dict:
+    return {"what": what, "ok": ok, "text": text}
+
+
+def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: float = 10.0) -> list[dict]:
+    """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused)
+    or None (not judged, said why). The spans dir's growth over ``growth_s`` s sizes the run's disk need."""
+    rec, ld = s["record"], s["load"]
+    rows: list[dict] = []
+    for n, w in nodes.items():
+        try:
+            d = w.call("disk", {"path": w.run_dir}, timeout=120)
+            rows.append(_row(f"run dir from {n}", bool(d.get("writable")),
+                             f"{w.run_dir}: {'writable' if d.get('writable') else 'not writable'}, "
+                             f"{d.get('free_gib')} GiB free"))
+        except (AgentError, ValueError) as e:
+            rows.append(_row(f"run dir from {n}", False, f"{n} not reachable: {e}"))
+    found, errs = discover(s, nodes)
+    for n, e in errs.items():
+        rows.append(_row(f"discover {n}", False, e))
+    for x in s["servers"]:
+        name = x["name"]
+        f = found.get(name)
+        if not f:
+            rows.append(_row(f"{name} process", False, f"no process on port {specmod.port_of(x.get('url'))} on node "
+                             f"{x['node']}"))
+            continue
+        kv = (f.get("kv") or {}).get("role")
+        ok = kv is None or specmod.ROLES.get(kv, kv) == x["role"]
+        rows.append(_row(f"{name} role", ok, f"spec {x['role']}, argv {kv}" + ("" if ok else
+                         ": refused (node tags drive every P- and D-keyed view)")))
+        par, ids = f.get("parallel") or {}, x.get("gpus") or []
+        text = (f"{par.get('gpus')} (tp {par.get('tp')} x pp {par.get('pp')} x dp {par.get('dp')}"
+                f"{', dp attention' if par.get('dp_attention') else ''}; running process argv); "
+                f"{ids or 'unidentified (the host GPUs)'}")
+        if ids and par.get("gpus") and len(ids) != par["gpus"]:
+            text += f"; spec gpus lists {len(ids)}, the argv gives {par['gpus']}"
+        rows.append(_row(f"{name} GPUs", True if par.get("gpus") else None, text))
+        hook = f.get("hook") or {}
+        rows.append(_row(f"{name} hook", True if hook.get("armed") else None,
+                         "armed" if hook.get("armed") else f"hook not armed on {name}: process sections not measured "
+                         f"(relaunch with 'hostview env' or continue) [{hook.get('why')}]"))
+        try:
+            ar = nodes[x["node"]].call("atom-root", {"pid": f["pid"]}, timeout=180)
+            rows.append(_row(f"{name} Python", bool(ar.get("python_ok")), f"Python {ar.get('python')} "
+                             + ("(>= 3.12)" if ar.get("python_ok") else "< 3.12: the hook records nothing in it")))
+            ia = ar.get("interactivity") or {}
+            rows.append(_row(f"{name} atom-root", None if not ar.get("root") else True,
+                             f"{ar.get('root')} sha {ar.get('sha')}; interactivity.py "
+                             f"{'present' if ia.get('present') else 'absent: AIPerf total_token_throughput instead'}"))
+        except (AgentError, ValueError) as e:
+            rows.append(_row(f"{name} atom-root", None, f"not read: {e}"))
+        if x.get("log"):
+            try:
+                nodes[x["node"]].call("log-offset", {"path": x["log"]})
+                rows.append(_row(f"{name} log", True, x["log"]))
+            except (AgentError, ValueError) as e:
+                rows.append(_row(f"{name} log", False, f"{x['log']}: {e}"))
+        elif x.get("log_exec"):
+            rows.append(_row(f"{name} log", None, f"log_exec {' '.join(x['log_exec'])}: run after the phase"))
+        else:
+            lg = f.get("log") or {}
+            rows.append(_row(f"{name} log", True if lg.get("kind") == "file" else None,
+                             f"fd 1 -> {lg.get('path')}" if lg.get("kind") == "file" else
+                             f"not measured: no log for {name} (stdout is a {lg.get('kind')}: give log or log_exec)"))
+    for n in sorted({x["node"] for x in s["servers"]}):  # the run's need from the spans dir's growth
+        path = next((p for x in s["servers"] if x["node"] == n and (p := ((found.get(x["name"]) or {}).get(
+            "spans_dir") or {}).get("path"))), None) or s["run"]["spans_root"]
+        if not path:
+            continue
+        try:
+            d = nodes[n].call("disk", {"path": path, "growth_s": growth_s}, timeout=120 + growth_s)
+        except (AgentError, ValueError) as e:
+            rows.append(_row(f"disk {n}", None, f"{path}: not measured ({e})"))
+            continue
+        rate = d.get("growth_bytes_per_s")
+        need = None if rate is None else round(rate * ld["duration_s"] / 2**30, 2)
+        fits = None if need is None else need < (d.get("free_gib") or 0)
+        rows.append(_row(f"disk {n}", True if fits else None, f"{path}: {d.get('free_gib')} GiB free; spans growth "
+                         + ("not measured" if rate is None else f"{rate} B/s, this run needs about {need} GiB")
+                         + f"; hours to full {d.get('hours_to_full') if d.get('hours_to_full') is not None else 'n/a'}"))
+    if rec["austin"]:
+        for n in sorted({x["node"] for x in s["servers"]}):
+            pid = next((found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found), None)
+            try:
+                c = nodes[n].call("caps", {"austin": rec["austin"], "pid": pid})
+                a = c.get("austin") or {}
+                rows.append(_row(f"austin on {n}", bool(c.get("ptrace_ok") and a.get("ok")),
+                                 f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
+            except (AgentError, ValueError) as e:
+                rows.append(_row(f"austin on {n}", False, str(e)))
+    for h, w in hosts.items():
+        try:
+            f = w.call("host-facts", {"name": h}, timeout=120)
+            py = tuple(int(x) for x in str(f.get("python", "0")).split(".")[:2])
+            why = ("the agent and node sampler run" if py >= (3, 10) else
+                   "below 3.10: set [[host]] python or node_telemetry = 'container'")
+            rows.append(_row(f"host {h} Python", py >= (3, 10), f"{f.get('python')} ({f.get('python_exe')}): {why}"))
+            g = f.get("gpus") or []
+            rows.append(_row(f"GPU telemetry {h}", True if g else None,
+                             f"{len(g)} GPUs readable: " + ", ".join(x["pci"] for x in g) if g else
+                             "not measured: no GPU found (sysfs drm and KFD topology)"))
+        except (AgentError, ValueError) as e:
+            rows.append(_row(f"host {h} Python", False, f"{h} not reachable: {e}"))
+    return rows
+
+
+def analysis_rows() -> list[dict]:
+    out = []
+    have = importlib.util.find_spec("perfetto") is not None
+    out.append(_row("analysis: perfetto", have, "importable" if have else "perfetto 0.59.1 not importable: offer "
+                    "'pip install --target <cache>/perfetto/0.59.1 perfetto==0.59.1' and install after consent"))
+    tp = os.environ.get("ATOM_SYSPROF_TP_BIN") or ""
+    ok = bool(tp) and os.access(tp, os.X_OK)
+    out.append(_row("analysis: trace_processor", ok, tp if ok else "ATOM_SYSPROF_TP_BIN not set: the perfetto package "
+                    "would download trace_processor_shell (SHA-pinned) after consent"))
+    return out

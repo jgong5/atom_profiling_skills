@@ -4,15 +4,16 @@
 
 """Where a run's inputs are: the source an importer reads instead of opening run-dir files itself.
 
-``SkillRun`` reads the skill's run-directory contract (``run.json``, schema RUN_SCHEMA): nodes, a point's window and
+``SkillRun`` reads a recording, ``<run_dir>/host`` (``run.json``, schema RUN_SCHEMA): nodes, the phase's window and
 facts, the AIPerf dir, node telemetry, the /metrics scrape, server logs with their clock, launch snapshots, collector
 and spans dirs, clock offsets and the coverage of each input family. Its manifest names the hosts (exec prefix, clock
 offsets at the start and the end), the nodes (one pid namespace each: host, tag ``P`` / ``D<i>`` / ``S<i>`` / ``R``,
 GPU set and its source, spans dir), the servers, router and services (role, node, snapshot ``launch/<name>.json``,
-log locator), the load node and the observers. A point is ``points/<P>/sysprof-point.json`` (``pointsum``; computed
-on the fly when absent) beside its AIPerf dir ``aiperf/`` and its log slices ``logs/<server>.log``. Node telemetry
-is ``telemetry/<kind>-<host>.csv``, the scrape ``telemetry/scrape.jsonl[.gz]`` with ``targets.json``, the
-collectors ``sysprof/<node>/``. Absent inputs are None / empty, never an exception.
+log locator), the load node, the observers and the phase (its status and log slices). A recording explains one AIPerf
+phase: its summary is computed by ``pointsum`` from the AIPerf dir ``aiperf/`` and the log slices
+``logs/<server>.log``; the ``point`` the readers take labels it and names no directory. Node telemetry is
+``telemetry/<kind>-<host>.csv``, the scrape ``telemetry/scrape.jsonl[.gz]`` with ``targets.json``, the collectors
+``nodes/<node>/``. Absent inputs are None / empty, never an exception.
 
 Clock offsets are a host's clock minus the reference (the driver's), ``shared/atomprof.clock_offset``'s sign: a
 stamp of that host maps to the reference as ``t - offset``.
@@ -30,6 +31,7 @@ from pathlib import Path
 VIRT_PID0 = 4_190_000  # virtual (non-OS) processes per node, below 2**22
 RUN_SCHEMA = "atom.sysprof.run/1"
 POINT_SCHEMA = "atom.sysprof.point/1"
+PHASE = "profiling"  # the label of a recording's one phase: AIPerf's profiling phase
 LOG_ATOM, LOG_MORE = "atom", "ATOM_LOG_MORE"  # engine log formats: [atom HH:MM:SS] lines; the two-line records
 _ATOM_TS = re.compile(r"^\[atom (\d\d):(\d\d):(\d\d)\] ")
 _MORE_TS = re.compile(r"^\[[\w.]+ (?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\] \d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
@@ -47,7 +49,7 @@ class Node:
     role: str  # "P", "D0", ...
     short: str = field(init=False)
     virt: int = 0
-    name: str = ""  # the run's [[node]] name (its sysprof/<name>/ dir); its host when not given
+    name: str = ""  # the run's [[node]] name (its nodes/<name>/ dir); its host when not given
     gpus: tuple[str, ...] = ()  # PCI ids or ROCR UUIDs
     gpu_source: str = ""  # spec | host-all | unidentified
 
@@ -151,7 +153,7 @@ def log_format(path: Path, env: dict | None = None) -> str:
 
 
 class SkillRun:
-    """The skill's run directory (run.json, RUN_SCHEMA). The run.json keys it reads:
+    """A recording, ``<run_dir>/host`` (run.json, RUN_SCHEMA). The run.json keys it reads:
 
       created_utc        the run's start, ISO UTC
       hosts[]            name, exec, clock.start / clock.end: {offset_us, uncertainty_us} (clock_offset rows)
@@ -162,6 +164,7 @@ class SkillRun:
       observers[]        kind (scraper | node-sampler | collector), host, node
       record.austin      the austin binary ('' when stacks are not recorded)
       atom.interactivity.root   the servers' ATOM tree, named when interactivity.py is absent (why: its cause)
+      phase              status (a failure the recorder saw), log_slices {server: {t0, ...}}
 
     A launch snapshot (``launch/<name>.json``): argv (the full command line), env (filtered, redacted), log_clock {gmtoff: tm_gmtoff under the
     server's TZ, source}, gpus, gpu_source, title_prefix. Inputs: the servers' ATOM ``interactivity.py`` at
@@ -228,17 +231,13 @@ class SkillRun:
     def server_of(self, node: Node) -> str | None:
         return next((s["name"] for s in self.servers() if s["kind"] == "server" and s.get("node") == node.name), None)
 
-    # -- points --------------------------------------------------------------------------------------
+    # -- the phase -----------------------------------------------------------------------------------
     def point(self, point: str) -> dict:
-        """points/<P>/sysprof-point.json; computed by pointsum (not written) when the harness wrote none."""
+        """The phase's summary (pointsum), labelled ``point``, with the recorder's phase record."""
         if point not in self._points:
-            p = self.root / "points" / point / "sysprof-point.json"
-            if p.exists():
-                self._points[point] = json.loads(p.read_text())
-            else:
-                from hostview import pointsum
+            from hostview import pointsum
 
-                self._points[point] = pointsum.summarize(self, point)
+            self._points[point] = pointsum.summarize(self, point, self.manifest.get("phase"))
         return self._points[point]
 
     def window(self, point: str) -> tuple[float, float]:
@@ -252,7 +251,7 @@ class SkillRun:
         return w[0] / 1e9 - sh, w[1] / 1e9 - sh
 
     def point_args(self, point: str) -> dict:
-        """The 'profiling window' slice args: sysprof-point.json's measured fields (absent ones left out, their
+        """The 'profiling window' slice args: the phase summary's measured fields (absent ones left out, their
         status beside them) and the events flattened (events_<name>)."""
         pj = self.point(point)
         args: dict = {"topo": pj.get("topo") or "", "source": "sysprof-point.json"}
@@ -271,7 +270,7 @@ class SkillRun:
         return args
 
     def aiperf_dir(self, point: str) -> Path | None:
-        d = self.root / "points" / point / "aiperf"
+        d = self.root / "aiperf"
         return d if d.is_dir() else None
 
     # -- streams ---------------------------------------------------------------------------------------
@@ -327,15 +326,9 @@ class SkillRun:
         return {**d, "source": str(p.relative_to(self.root)) if p.is_relative_to(self.root) else str(p)}
 
     def _log_ref(self, name: str, point: str | None) -> float:
-        """Where a log's first stamp goes: the slice's start time, else the point's first phase start, else the run's
-        start."""
-        if point is None:
-            return self.start()
-        pj = self._points.get(point)
-        p = self.root / "points" / point / "sysprof-point.json"
-        if pj is None and p.exists():
-            pj = self.point(point)
-        t0 = ((pj or {}).get("log_slices") or {}).get(name, {}).get("t0")
+        """Where a log's first stamp goes: the slice's start time, else the AIPerf phases' first start, else the
+        run's start."""
+        t0 = ((self.manifest.get("phase") or {}).get("log_slices") or {}).get(name, {}).get("t0")
         if t0:
             return float(t0)
         if d := self.aiperf_dir(point):
@@ -346,17 +339,15 @@ class SkillRun:
         return self.start()
 
     def log(self, server: str, point: str | None = None, ref: float | None = None) -> LogSlice | None:
-        """The server's log over the point (points/<P>/logs/<name>.log), else its whole log (logs/<name>.log), on
-        its clock: gmtoff from its launch snapshot's log_clock, its host's offset; None without a file. A whole log
-        is dated from the run's start (its first line can be hours before the point), a slice from ``ref``."""
+        """The server's log over the phase (logs/<name>.log) on its clock: gmtoff from its launch snapshot's
+        log_clock, its host's offset, its first stamp dated from ``ref`` (else the slice's start); None without a
+        file."""
         s = self.server(server)
         if s is None:
             return None
         name = s["name"]
-        paths = ([self.root / "points" / point / "logs" / f"{name}.log"] if point else []) + [
-            self.root / "logs" / f"{name}.log"]
-        p = next((x for x in paths if x.is_file()), None)
-        if p is None:
+        p = self.root / "logs" / f"{name}.log"
+        if not p.is_file():
             return None
         snap = self.launch(name) or {}
         clock = snap.get("log_clock") or s.get("log_clock") or {}
@@ -365,8 +356,7 @@ class SkillRun:
             zone = f"UTC{gmtoff / 3600:+g} h ({clock.get('source') or 'launch snapshot'})"
         else:
             gmtoff, zone = 0, "UTC assumed (no log clock in the launch snapshot)"
-        whole = p == paths[-1]
-        start = self.start() if whole else ref if ref is not None else self._log_ref(name, point)
+        start = ref if ref is not None else self._log_ref(name, point)
         return LogSlice(p, start, gmtoff, self.shift(self.host_of(s.get("node"))), log_format(p, snap.get("env")), zone)
 
     def log_reason(self, server: str, point: str | None = None) -> str | None:
@@ -382,7 +372,7 @@ class SkillRun:
         return "not readable" if kind in ("path", "log_exec", "fd1") else "path not given"
 
     def collector_dirs(self) -> list[tuple[Node, Path]]:
-        return [(n, d) for n in self.nodes() if (d := self.root / "sysprof" / n.name).is_dir()]
+        return [(n, d) for n in self.nodes() if (d := self.root / "nodes" / n.name).is_dir()]
 
     def spans_dirs(self) -> list[tuple[Node, Path]]:
         """Per node the drain files' dir: its collector dir's spans/ (launch mode), else the servers' own spans dir
@@ -390,7 +380,7 @@ class SkillRun:
         rows = {d["name"]: d for d in self.manifest.get("nodes") or []}
         out = []
         for n in self.nodes():
-            own = self.root / "sysprof" / n.name / "spans"
+            own = self.root / "nodes" / n.name / "spans"
             other = Path(rows[n.name]["spans_dir"]) if rows.get(n.name, {}).get("spans_dir") else None
             d = own if own.is_dir() else other if other is not None and other.is_dir() else None
             if d is not None:
@@ -503,7 +493,7 @@ class SkillRun:
 
 
 def open_run(root: str | Path) -> SkillRun:
-    """The run dir's source; ValueError when it has no run.json."""
+    """The recording's source; ValueError when it has no run.json."""
     if SkillRun.detect(root):
         return SkillRun(root)
-    raise ValueError(f"{root}: no run.json (not a host view run directory)")
+    raise ValueError(f"{root}: no run.json (not a host view recording)")

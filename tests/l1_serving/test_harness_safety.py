@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The harness's safety paths: a teardown that keeps going past an unreachable place and a second Ctrl-C, the
-run.json cause SkillRun reads for an absent interactivity.py, the stdlib-only profile commands, and a far side that
+"""The recorder's safety paths: a teardown that keeps going past an unreachable place and a second Ctrl-C, the
+run.json cause SkillRun reads for an absent interactivity.py, the stdlib-only recording commands, and a far side that
 never answers."""
 
 import json
@@ -29,9 +29,10 @@ SRC = ROOT / "skills" / "l1-serving"
 def H():
     import types
 
-    from hostview.harness import driver, spec, transport
+    from hostview import record
+    from hostview.harness import spec, transport
 
-    return types.SimpleNamespace(driver=driver, spec=spec, transport=transport)
+    return types.SimpleNamespace(driver=record, spec=spec, transport=transport)
 
 
 @pytest.fixture
@@ -76,9 +77,9 @@ class Place:
 
 
 def driver(H, env, **kw):
-    d = hf.fast(env["runs"], env["t"], **kw)
-    spec = H.spec.resolve(H.spec.parse(tomllib.loads(H.spec.dump(d))), "20260101T000000Z")
-    dr = H.driver.Driver(spec, Path(spec["run"]["dir"]))
+    d = hf.fast(env["t"], **kw)
+    spec = H.spec.resolve(H.spec.parse(tomllib.loads(H.spec.dump(d))), env["runs"] / "r")
+    dr = H.driver.Driver(spec, env["runs"] / "r" / "host")
     dr.create("given", "test")
     return dr
 
@@ -127,7 +128,7 @@ def test_a_second_ctrl_c_does_not_cut_the_teardown(H, env, monkeypatch):
     monkeypatch.setattr(dr, "_td_collectors", second_ctrl_c)
     before = signal.getsignal(signal.SIGINT)
     try:
-        assert dr.observe("C2", None, 1.0) == 130
+        assert dr.record(None, 1.0) == 130
     except KeyboardInterrupt:
         pytest.fail("a SIGINT during the teardown cut it short")
     after = calls[calls.index(("test", "after SIGINT", {})) + 1:]
@@ -156,12 +157,13 @@ def test_an_absent_interactivity_names_its_cause_in_run_json(H, env):
     assert "finds no `atom` package" in text and "non-checkout install" not in text
 
 
-def test_the_profile_commands_but_analyze_import_the_stdlib_only(env, tmp_path):
-    d = hf.fast(env["runs"], env["t"], gate={"confirm": "ask"}, servers=[
+def test_the_recording_commands_import_the_stdlib_only(env, tmp_path):
+    d = hf.fast(env["t"], gate={"confirm": "ask"}, servers=[
         {"name": "s", "role": "standalone", "url": "http://127.0.0.1:1"}])
     spec = hf.write(tmp_path / "p.toml", d)
     code = ("import sys; sys.modules['perfetto'] = None; before = set(sys.modules)\n"
-            "from hostview.harness import cli, driver, load, plan, spec, transport\n"
+            "from hostview import cli, record\n"
+            "from hostview.harness import spec, transport\n"
             "from hostview import pointsum, runsrc\n"
             f"rc = cli.main(['plan', {str(spec)!r}])\n"
             "assert not [m for m, v in sys.modules.items() if v and m.startswith(('perfetto', 'hostview.trace'))]\n"

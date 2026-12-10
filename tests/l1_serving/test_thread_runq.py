@@ -51,7 +51,7 @@ def trace(tmp_path):
     tp = os.environ.get("ATOM_SYSPROF_TP_BIN")
     if not tp or not os.access(tp, os.X_OK):
         pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
-    nd = tmp_path / "run" / "sysprof" / "hostA"
+    nd = tmp_path / "run" / "nodes" / "hostA"
     (nd / "threads").mkdir(parents=True)
     (nd / "proc").mkdir()
     rec = {"pid": 4242, "ppid": 1, "role": "engine_core", "title": "ATOM::EngineCore", "host": "hostA",

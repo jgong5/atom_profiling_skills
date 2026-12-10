@@ -279,9 +279,9 @@ def write(path: Path, d: dict) -> Path:
     return path
 
 
-def fast(run_dir: Path, t: dict, **kw) -> dict:
+def fast(t: dict, **kw) -> dict:
     """A spec skeleton with short windows: the tables the tests fill."""
-    d = {"run": {"dir": str(run_dir / "sysprof-{utc}"), "analyze": "off"},
+    d = {"run": {"analyze": "off"},
          "gate": {"confirm": "given", "authority": "the harness test"},
          "record": {"scrape_interval_s": 1.0, "tail_s": 0.5, "gpuclk": False},
          "load": {"aiperf": t["aiperf"], "duration_s": 2.0, "poll_s": 0.3}, "hosts": [], "nodes": [], "servers": [],
