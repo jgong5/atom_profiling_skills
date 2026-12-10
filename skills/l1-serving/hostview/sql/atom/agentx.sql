@@ -20,6 +20,7 @@ INCLUDE PERFETTO MODULE atom.base;
 INCLUDE PERFETTO MODULE atom.requests;
 INCLUDE PERFETTO MODULE atom.stages;
 INCLUDE PERFETTO MODULE atom.thresholds;
+INCLUDE PERFETTO MODULE atom.tp_summary;
 
 -- pd-send workers per sender pool: the tree's DEFAULT_SHARDED_STAGING_WORKERS
 -- (kv_transfer/disaggregation/types.py) when num_worker_threads is not set. A

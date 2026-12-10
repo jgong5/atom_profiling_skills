@@ -3,7 +3,8 @@
 -- Copyright (c) 2026 ATOM Project Contributors
 --
 -- atom.tp_summary: atom.tp over the window for the card and the verdict (nearest-rank percentiles; a chain
--- or client request by arrival and first token, a send by its exec, a PP row by its recv). Empty without notes.
+-- or client request by arrival and first token, a send by its exec, a PP row by its recv). Empty without notes,
+-- but for atom_ttft_split, which then takes Little's law over the queue counters.
 
 INCLUDE PERFETTO MODULE atom.tp;
 INCLUDE PERFETTO MODULE atom.requests;
@@ -103,6 +104,53 @@ FROM _atom_tps_q WHERE what = 'chain' ORDER BY ord;
 -- Client TTFT of the requests sent and answered (first token) in the window (only beside chains).
 CREATE PERFETTO TABLE atom_tp_client_ttft(requests LONG, p50_s DOUBLE, p90_s DOUBLE, mean_s DOUBLE) AS
 SELECT n AS requests, p50 / 1e3 AS p50_s, p90 / 1e3 AS p90_s, mean / 1e3 AS mean_s FROM _atom_tps_q WHERE what = 'client';
+
+-- The phase's TTFT split, one row (the verdict's S6, the hand-off summary and the closed loop read it). Client: the
+-- phase's requests, the successful ones that ended in the window with a TTFT: their count and mean TTFT.
+-- source 'tracepoints' when the window holds a complete request chain: atom_tp_chain_split's means, which add up to
+-- P arrive -> D first token: producer queue, producer running = prefill, the decode queue = pd wait + notify
+-- landing (the wait around the transfer), the P->D transfer = send queue + ready wait + write, the first decode.
+-- Else 'little': Little's law over the window means of the queue counters, summed over the servers of a role:
+-- producer queue (request_queue_time, which counts a request parked on a Store load), producer running (running /
+-- finished per s), the decode queue (from arrival to first schedule) less the P->D transfer (pd_kv_transfer; NULL
+-- without it, when it stays inside the decode queue); no first decode. The Store-load park inside the producer
+-- queue is Little's in both (parked / finished per s, an estimate). A segment whose counters are absent is NULL.
+CREATE PERFETTO TABLE atom_ttft_split(
+  source STRING, requests LONG, client_mean_s DOUBLE, producer_queue_s DOUBLE, producer_running_s DOUBLE,
+  decode_queue_s DOUBLE, pd_transfer_s DOUBLE, first_decode_s DOUBLE, store_park_s DOUBLE
+) AS
+WITH m AS (
+  SELECT iif(role = 'scheduler (engine metrics)', 'p ', 'd ') || track AS k, sum(mean) AS v FROM atom_proc_counter_mean
+  WHERE role IN ('scheduler (engine metrics)', 'decode engine (engine metrics)') GROUP BY role, track
+),
+v AS (
+  SELECT max(iif(k = 'p request queue seconds/s', v, NULL)) AS pq_l, max(iif(k = 'p requests queued/s', v, NULL)) AS pq_n,
+    max(iif(k = 'p requests_running', v, NULL)) AS run, max(iif(k = 'p requests finished/s', v, NULL)) AS fin,
+    max(iif(k = 'p requests_parked_kv_load', v, NULL)) AS parked,
+    max(iif(k = 'd request queue seconds/s', v, NULL)) AS dq_l, max(iif(k = 'd requests queued/s', v, NULL)) AS dq_n,
+    max(iif(k = 'd P->D kv transfers in flight', v, NULL)) AS x_l, max(iif(k = 'd P->D kv transfers/s', v, NULL)) AS x_n
+  FROM m
+),
+c AS (
+  SELECT count(*) AS n, avg(r.ttft_ms) / 1e3 AS ttft FROM atom_request_ok r, atom_window w
+  WHERE r.ttft_ms > 0 AND r.ts + r.dur >= w.ts AND r.ts + r.dur < w.ts_end
+),
+ch AS (
+  SELECT count(*) > 0 AS on_chain, max(iif(segment = 'producer queue', mean_ms, NULL)) / 1e3 AS pq,
+    max(iif(segment = 'prefill', mean_ms, NULL)) / 1e3 AS pr,
+    (max(iif(segment = 'pd wait', mean_ms, NULL)) + max(iif(segment = 'notify landing', mean_ms, NULL))) / 1e3 AS dq,
+    (max(iif(segment = 'send queue', mean_ms, NULL)) + max(iif(segment = 'send ready wait', mean_ms, NULL))
+      + max(iif(segment = 'send write', mean_ms, NULL))) / 1e3 AS x,
+    max(iif(segment = 'first decode', mean_ms, NULL)) / 1e3 AS fd
+  FROM atom_tp_chain_split
+)
+SELECT iif(ch.on_chain, 'tracepoints', 'little') AS source, c.n AS requests, c.ttft AS client_mean_s,
+  iif(ch.on_chain, ch.pq, v.pq_l / nullif(v.pq_n, 0)) AS producer_queue_s,
+  iif(ch.on_chain, ch.pr, v.run / nullif(v.fin, 0)) AS producer_running_s,
+  iif(ch.on_chain, ch.dq, v.dq_l / nullif(v.dq_n, 0) - coalesce(v.x_l / nullif(v.x_n, 0), 0)) AS decode_queue_s,
+  iif(ch.on_chain, ch.x, v.x_l / nullif(v.x_n, 0)) AS pd_transfer_s, iif(ch.on_chain, ch.fd, NULL) AS first_decode_s,
+  v.parked / nullif(v.fin, 0) AS store_park_s
+FROM v, c, ch;
 
 -- Per decode node over the window (atom_route_miss): landed requests, token hit share,
 -- hit < 0.5 (low_hit), and missed = warm on P (P hit >= 0.5) but >= 0.25 less here.
