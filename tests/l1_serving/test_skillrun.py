@@ -25,14 +25,12 @@ def _src(run):
     return SkillRun(run)
 
 
-def test_open_run_picks_the_source(skill_run, kit_run, tmp_path):
-    from hostview.runsrc import KitRun, RunSource, SkillRun, open_run
+def test_open_run_picks_the_source(skill_run, tmp_path):
+    from hostview.runsrc import SkillRun, open_run
 
-    assert isinstance(open_run(skill_run), SkillRun) and isinstance(open_run(kit_run[0]), KitRun)
+    assert isinstance(open_run(skill_run), SkillRun)
     with pytest.raises(ValueError, match="neither run.json"):
         open_run(tmp_path)
-    want = {k for k in vars(RunSource) if not k.startswith("_")} - {"root"}
-    assert want <= {k for k in dir(SkillRun) if callable(getattr(SkillRun, k))}
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "run.json").write_text('{"schema": "other/1"}')

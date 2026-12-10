@@ -491,6 +491,28 @@ def test_observe_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path
     assert cov["log srv"] == "present" and cov["stacks N0"] == "not measured: no stack samples (austin not configured)"
 
 
+def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
+    from hostview.harness import transport
+
+    far = tmp_path / "far"
+    (far / "runtime").mkdir(parents=True)
+    (far / "runtime" / transport.AGENT).write_bytes((transport.RUNTIME / transport.AGENT).read_bytes())
+    # a size whose archive the reading side finishes 8 KiB before the agent has written its end padding
+    (far / "points" / "C4").mkdir(parents=True)
+    (far / "points" / "C4" / "f.bin").write_bytes(os.urandom(8192))
+    shrink = ("import fcntl, os, sys\n"
+              "fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, 4096)\n"  # the size Linux gives a user over pipe-user-pages-soft
+              "if sys.argv[1] == 'noisy':\n"
+              "    sys.stderr.buffer.write(b'x' * 200_000 + b'\\n')\n"  # stderr fills while stdout is read
+              "    sys.stderr.flush()\n"
+              "os.execv(sys.argv[2], sys.argv[2:])\n")
+    for case in ("quiet", "noisy"):
+        w = transport.Where("A", [sys.executable, "-c", shrink, case], sys.executable, str(far))
+        out = w.pack(["points"], tmp_path / case, timeout=20.0)
+        assert (out["ok"], out["files"]) == (True, 1), case
+        assert (tmp_path / case / "points/C4/f.bin").read_bytes() == (far / "points/C4/f.bin").read_bytes()
+
+
 def test_a_hung_aiperf_fails_its_point_by_the_watchdog(H, env, capsys, tmp_path):
     t, tree, runs = env["t"], env["tree"], env["runs"]
     port = hf.free_port()

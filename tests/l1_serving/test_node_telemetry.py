@@ -6,7 +6,6 @@
 
 import contextlib
 import csv
-import datetime as dt
 import importlib.util
 import json
 import os
@@ -213,27 +212,17 @@ def sysprof(*args, cwd) -> str:
     return p.stdout
 
 
-def kit_run_with_kfd(root: Path, base: float, kfd_csv: str) -> Path:
-    """A kit-layout run of one host whose only telemetry is kfd-h1.csv, window base .. base + 66 s."""
-    start = dt.datetime.fromtimestamp(base - 60, dt.timezone.utc)
-    run = root / f"kitrun-{start:%Y%m%d%H%M%S}"
-    (run / "telemetry").mkdir(parents=True)
-    (run / "points" / "C1").mkdir(parents=True)
-    (run / "sweep.json").write_text(json.dumps({"hosts": ["h1"], "n_decode": 0}))
-    win = [dt.datetime.fromtimestamp(x, dt.timezone.utc).strftime("%H:%M:%S") for x in (base, base + 66)]
-    (run / "points" / "C1" / "point.json").write_text(json.dumps({"window_utc": win, "conc": 1}))
-    (run / "telemetry" / "kfd-h1.csv").write_text(kfd_csv)
-    return run
-
-
 def test_kfd_eviction_after_a_flat_minute_is_counted_by_the_importer(tmp_path, fake):
-    """The KFD rule end to end: the sampler's rows through the real import-kit; zero-dropped rows count nothing."""
+    """The KFD rule end to end: the sampler's rows as host-a's KFD stream of the skill run, through the real
+    export-run; rows without a previous read count nothing."""
+    import host_fixture as sf
+
     if importlib.util.find_spec("perfetto") is None:
         pytest.skip("perfetto package not found (PYTHONPATH)")
     tp = os.environ.get("ATOM_SYSPROF_TP_BIN")
     if not tp or not os.access(tp, os.X_OK):
         pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
-    base = 1_765_000_020.0
+    base = sf.W0 + 10.0  # inside the run's window; 1111 is P's GPU
     fake.kfd(700, 1111, evicted_ms=0)
     s = sampler(tmp_path, fake)
     for i in range(67):
@@ -242,18 +231,19 @@ def test_kfd_eviction_after_a_flat_minute_is_counted_by_the_importer(tmp_path, f
         s.tick(base + i)
     s.close()
     ours = (tmp_path / "out" / "kfd-h1.csv").read_text()
-    kit = node.HEADERS["kfd"] + "\n" + "".join(f"{base + i:.3f},700,1111,1000\n" for i in range(61, 67))
+    unseen = node.HEADERS["kfd"] + "\n" + "".join(f"{base + i:.3f},700,1111,1000\n" for i in range(61, 67))
     sql = ("SELECT (SELECT max(c.value) FROM counter c JOIN process_counter_track t ON c.track_id = t.id "
            "WHERE t.name GLOB 'kfd evicted share*') AS share, "
            "(SELECT count(*) FROM slice WHERE name = 'kfd evictions') AS runs")
     got = {}
-    for name, text in (("sampler", ours), ("kit", kit)):
-        run = kit_run_with_kfd(tmp_path / name, base, text)
+    for name, text in (("sampler", ours), ("unseen", unseen)):
+        run = sf.build(tmp_path / name)
+        (run / "telemetry" / f"kfd-{sf.HOST_A}.csv").write_text(text)
         out = tmp_path / f"{name}.pftrace"
-        sysprof("import-kit", str(run), "C1", str(out), cwd=tmp_path)
+        sysprof("export-run", str(run), "--point", sf.POINT, "-o", str(out), "--agg-jobs", "1", cwd=tmp_path)
         (got[name],) = json.loads(sysprof("query", str(out), sql, "--json", cwd=tmp_path))
     assert got["sampler"] == {"share": 1.0, "runs": 1}  # 1 s evicted in the 1 s interval it spans
-    assert not got["kit"]["share"] and got["kit"]["runs"] == 0
+    assert not got["unseen"]["share"] and got["unseen"]["runs"] == 0
 
 
 def test_kfdvram_first_step_and_refresh(tmp_path, fake):

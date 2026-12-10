@@ -157,19 +157,32 @@ AIPERF = [  # (reference epoch, level, logger, message)
 ]
 
 
-def _aiperf(d: Path) -> None:
-    (d / "logs").mkdir(parents=True)
-    (d / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records()))
-    loc = [(t + OFF_A + GMT, lv, lg, msg) for t, lv, lg, msg in AIPERF]  # host-a's clock, in UTC+8
+RANGES = {"warmup": (W0 - 60.0, W0 - 3.0), "profiling": (W0 - 0.5, W1 + 1.0)}  # phase_time_ranges, reference epoch
+
+
+def write_aiperf(d: Path, recs: list[dict] | None = None, events=AIPERF, gmtoff: int = GMT,
+                 ranges: dict | None = RANGES, summary: bool = True, console: bool = False) -> Path:
+    """An AIPerf artifact dir on host-a's clock: ``recs`` (default records()), logs/aiperf.log of ``events`` in the
+    zone ``gmtoff`` s east of UTC and, with ``console``, the console capture aiperf.log beside it; with ``summary``,
+    profile_export_aiperf.json and server_metrics_export.json (``ranges``, reference epoch s; None: none)."""
+    (d / "logs").mkdir(parents=True, exist_ok=True)
+    recs = records() if recs is None else recs
+    (d / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    loc = [(t + OFF_A + gmtoff, lv, lg, msg) for t, lv, lg, msg in events]
     (d / "logs" / "aiperf.log").write_text("".join(f"{_stamp(t, '%Y-%m-%d %H:%M:%S')} - {lg} - {lv} - {msg}\n"
                                                    for t, lv, lg, msg in loc))
-    phases = [{"name": "warmup", "kind": "warmup", "concurrency": 8},
-              {"name": "profiling", "kind": "profiling", "concurrency": 8}]
-    _json(d / "profile_export_aiperf.json", {"aiperf_version": "0.12.0", "input_config": {"phases": phases},
-                                            "total_token_throughput": {"avg": 640.5}})
-    ranges = {"warmup": (W0 - 60.0, W0 - 3.0), "profiling": (W0 - 0.5, W1 + 1.0)}
-    _json(d / "server_metrics_export.json", {"summary": {"phase_time_ranges": {
-        k: {"start_ns": round((a + OFF_A) * S), "end_ns": round((b + OFF_A) * S)} for k, (a, b) in ranges.items()}}})
+    if console:
+        (d / "aiperf.log").write_text("".join(f"{_stamp(t, '%H:%M:%S')} {lv:<8} {msg} (runner.py:1)\n"
+                                              for t, lv, _lg, msg in loc))
+    if summary:
+        phases = [{"name": "warmup", "kind": "warmup", "concurrency": 8},
+                  {"name": "profiling", "kind": "profiling", "concurrency": 8}]
+        _json(d / "profile_export_aiperf.json", {"aiperf_version": "0.12.0", "input_config": {"phases": phases},
+                                                "total_token_throughput": {"avg": 640.5}})
+        _json(d / "server_metrics_export.json", {"summary": {"phase_time_ranges": {
+            k: {"start_ns": round((a + OFF_A) * S), "end_ns": round((b + OFF_A) * S)}
+            for k, (a, b) in (ranges or {}).items()}}})
+    return d
 
 
 def _engine_log(lines: list[tuple[float, str]], off: float, gmt: int) -> str:
@@ -197,6 +210,9 @@ PREFILL_LOG = [
                        f"stranded_objects={(10, 10, 25, 95, 100)[k]}") for k in range(5)] + [
     (t, f"Scheduled prefill batch: 2 reqs, {16384 if k % 2 else 4000} new tokens (done: [1], new: [2])")
     for k, t in enumerate(_seconds(TA, TB, 7.0))]
+GATES_LOG = [(t, f"Engine 000: Running: {4 + j % 3} reqs, Waiting: {j % 2} reqs. Gates closed: "
+                 f"kv {1.2 + 0.1 * (j % 4):.2f}s" + (f", budget {0.3 * (j % 3):.2f}s" if j % 5 else ""))
+             for j, t in enumerate(_seconds(TA + 3, TB, 10.0))]
 DECODE1_LOG = [
     (W0 + 90, "[CONSUMER] req r20 failed; its pages stay held 60s before the failure is reported"),
     (W0 + 150, "[CONSUMER] Producer reported transfer failure for req r20"),
@@ -237,10 +253,47 @@ def _scrape(k: int, t: float) -> dict[str, dict]:
     return {"prefill": pre, "decode0": dec0, "decode1": dec, "router": rou}
 
 
-def _write_scrape(tel: Path, down: dict[str, set[int]]) -> None:
+def pr_families(k: int) -> dict[str, dict]:
+    """Series beyond _scrape's at round k, by target: ROCm/ATOM#4369's families (the producer's pp-stage parts
+    without the upstream wait, and its steps, pd-send phases, admission stops without gate seconds, deferred-free
+    legs, GC pauses; the decodes' own step counter), a second decode TP rank's forwards, the decodes' waiting gauges
+    and prefix-cache hits."""
+    pre: dict[str, float] = {}
+    for st in ("0", "1"):
+        f = 1 + 0.1 * int(st)
+        for part, frac in (("gpu_forward", 0.6), ("prepare", 0.1), ("launch", 0.05), ("send", 0.02),
+                           ("recv_wait", 0.1), ("loop_util", 0.7), ("loop_idle", 0.2)):
+            pre[f'atom:pp_stage_seconds_total{{pp_rank="{st}",part="{part}"}}'] = round(frac * 10 * k * f, 3)
+        pre[f'atom:pp_stage_steps_total{{pp_rank="{st}"}}'] = 50 * k
+        for ph, sec in (("queue", 0.002), ("write", 0.01), ("notify", 0.001), ("lookup", 0.0005), ("total", 0.014)):
+            lab, n = f'phase="{ph}",pp_rank="{st}"', 20 * k
+            pre[f"atom:pd_send_phase_seconds_sum{{{lab}}}"] = round(sec * n * f, 4)
+            pre[f"atom:pd_send_phase_seconds_count{{{lab}}}"] = n
+            for le, share in (("0.005", 0.3), ("0.01", 0.6), ("0.05", 0.95), ("+Inf", 1.0)):
+                pre[f'atom:pd_send_phase_seconds_bucket{{{lab},le="{le}"}}'] = round(share * n)
+    pre.update({'atom:prefill_admission_stops_total{reason="kv"}': 2 * k,
+                'atom:prefill_admission_stops_total{reason="budget"}': k,
+                'atom:requests_deferred_free_seconds_total{leg="send"}': 1.5 * k,
+                'atom:requests_deferred_free_seconds_total{leg="store"}': 0.0})
+    dec = {'atom:forward_steps_total{model="target",phase="decode"}': 80 * k,
+           'atom:gpu_forward_seconds_sum{tp_rank="1",pp_rank="0"}': round(6.2 * k, 3),
+           'atom:gpu_forward_seconds_count{tp_rank="1",pp_rank="0"}': 80 * k,
+           'atom:scheduler_requests{state="waiting"}': k % 2, 'atom:scheduler_requests{state="waiting_kv"}': 0,
+           "atom:prefix_cache_cached_tokens_total": 8100 * k}
+    for m, procs in ((pre, ("EngineCore_PP0", "EngineCore_PP1/TP0")), (dec, ("EngineCore",))):
+        for p in procs:
+            for g, s in (("0", 0.001), ("2", 0.01)):
+                m[f'atom:gc_pause_seconds_sum{{process="{p}",generation="{g}"}}'] = round(s * k, 4)
+                m[f'atom:gc_pause_seconds_count{{process="{p}",generation="{g}"}}'] = 4 * k
+    return {"prefill": pre, "decode0": dec, "decode1": dec}
+
+
+def _write_scrape(tel: Path, down: dict[str, set[int]], pr: bool = False) -> None:
     rows = []
     for k, t in enumerate(_seconds(TA, TB, 10.0)):
+        extra = pr_families(k) if pr else {}
         for j, (name, m) in enumerate(_scrape(k, t).items()):
+            m = {**m, **extra.get(name, {})}
             ts = round(t + 0.05 * j + OFF_A, 3)  # the scraper runs on host-a
             rows.append({"t": ts, "target": name, "error": "timed out"} if k in down.get(name, ()) else
                         {"t": ts, "target": name, "m": m, "t_fetch_ms": 12.0, "node": name})
@@ -325,9 +378,10 @@ def _collector(nd: Path, procs: list[tuple], host_off: float = 0.0, proc_csv: bo
     _json(nd / "collector.json", {"clk_tck": 100, "status": "stopped", "sched": {"policy": "SCHED_IDLE"}})
 
 
-def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | None = None) -> Path:
+def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | None = None, pr: bool = False) -> Path:
     """Write the run under ``root``; returns the run dir (its point is POINT). ``down``: target -> scrape rounds it
-    was down in (default: decode0 in round 3)."""
+    was down in (default: decode0 in round 3). ``pr``: the scrape adds pr_families and the producer log its 10 s
+    'Gates closed' summaries."""
     run = root / RUN
     pt = run / "points" / POINT
     _json(run / "run.json", {
@@ -371,15 +425,15 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
     if interactivity:
         (run / "inputs" / "atom").mkdir(parents=True)
         (run / "inputs" / "atom" / "interactivity.py").write_text(INTERACTIVITY)
-    _aiperf(pt / "aiperf")
+    write_aiperf(pt / "aiperf")
     (pt / "logs").mkdir(parents=True)
-    (pt / "logs" / "prefill.log").write_text(_engine_log(PREFILL_LOG, OFF_A, GMT))
+    (pt / "logs" / "prefill.log").write_text(_engine_log(PREFILL_LOG + (GATES_LOG if pr else []), OFF_A, GMT))
     (pt / "logs" / "decode1.log").write_text(_engine_log(DECODE1_LOG, OFF_B_MEAN, 0))
     (pt / "logs" / "router.log").write_text(_router_log())
     tel = run / "telemetry"
     tel.mkdir(parents=True)
     _telemetry(tel)
-    _write_scrape(tel, {"decode0": {3}} if down is None else down)
+    _write_scrape(tel, {"decode0": {3}} if down is None else down, pr)
     _collector(run / "sysprof" / "P", PROCS_P)
     _collector(run / "sysprof" / "D0", PROCS_D0)
     _collector(run / "sysprof" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine_core",
