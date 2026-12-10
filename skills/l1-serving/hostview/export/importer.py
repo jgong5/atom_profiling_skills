@@ -1399,14 +1399,14 @@ class RunImporter:
 
     def _store_of(self, server: str) -> bool | None:
         """Whether ``server`` runs a KV Store tier: its launch env's ATOM_KV_OFFLOAD or a mooncake_store connector in
-        its --kv-transfer-config; None without a launch snapshot, or when neither says so and its env is partial."""
+        its --kv-transfer-config; None without a launch snapshot."""
         snap = self.src.launch(server)
         if snap is None:
             return None
         argv = [str(x) for x in snap.get("argv") or []]
         cfg = launchfacts.option(argv, ("--kv-transfer-config",)) or ""
         store = bool((snap.get("env") or {}).get("ATOM_KV_OFFLOAD")) or "mooncake_store" in cfg
-        return True if store else None if snap.get("env_partial") else False
+        return store
 
     def _offload_coverage(self, s: dict) -> None:
         """M-OFF: a Store and no [OFFLOAD-LOAD-PROF] line while the producer's env leaves OFFLOAD_PROFILE unset."""
