@@ -577,7 +577,7 @@ def test_s7_rows_from_the_point_facts():
     assert c.passed is True and c.note == "0 / 100; client errors pass"
     c = s7({"infx": {"completed": 100, "errors": 0}, "events": {"traceback": 0}, "events_status": "present"})
     assert c.passed is True and c.note == "0 / 100; client errors pass"  # pointsum's 'every log read'
-    c = s7({"infx": {"completed": 100, "errors": 0}, "events": {"kv_receive_failed": 2}})
+    c = s7({"infx": {"completed": 100, "errors": 0}, "events": {"kv_transfer": 2}})
     assert c.passed is False
 
 

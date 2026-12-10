@@ -64,7 +64,7 @@ def test_ttft_reads_successful_requests_with_linear_percentiles(main_run):
     assert card[("run", "requests / span")]["note"].endswith("; 3 failed (not in TTFT, req/s or tokens)")
     assert "linear percentiles" in card[("run", "TTFT p50 / p90")]["note"]
     m = {r["metric"]: r["value"] for r in main_run("SELECT metric, value FROM atom_metrics WHERE section = 'run'")}
-    assert m["errors (client records)"] == 3 and m["requests"] == 27 and m["event kv_receive_failed"] == 2
+    assert m["errors (client records)"] == 3 and m["requests"] == 27 and m["event kv_transfer"] == 2
     assert "tok/s/GPU (AIPerf records, InferenceX method)" in m and not any("(kit)" in k for k in m)
 
 

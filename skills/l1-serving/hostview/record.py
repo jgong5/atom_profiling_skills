@@ -719,17 +719,11 @@ class Driver:
 
     # -- analysis -------------------------------------------------------------------------------------------------
     def analyze_after(self) -> None:
-        from hostview.harness import analyze
+        from hostview import analyze
 
         self.state("analyze")
         res = analyze.analyze(self.root)
         self.say(f"analysis {res.get('status')}")
-
-    def findings(self) -> None:
-        from hostview.harness import analyze
-
-        with contextlib.suppress(OSError):
-            analyze.write_findings(self.root)
 
     def precheck(self) -> None:
         """The read-only pre-check through the installed agents: each row said; the rows it fills join spec.toml and
@@ -799,7 +793,6 @@ class Driver:
         self.save()
         if self.spec["run"]["analyze"] != "off" and rc not in (130, 143):
             self.analyze_after()
-        self.findings()
         self.state("done")
         return rc
 

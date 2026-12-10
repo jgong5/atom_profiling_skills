@@ -176,6 +176,10 @@ def test_the_source_digest_covers_the_runtime_launch_facts(tmp_path):
     _digest_moves_with(tmp_path, "skills/l1-serving/runtime/launchfacts.py")
 
 
+def test_the_source_digest_covers_l1_s_timeline(tmp_path):
+    _digest_moves_with(tmp_path, "skills/l1-serving/l1_timeline.py")
+
+
 def _digest_moves_with(tmp_path, edited):
     import shutil
     from pathlib import Path
@@ -185,6 +189,7 @@ def _digest_moves_with(tmp_path, edited):
     root = Path(__file__).resolve().parents[2]
     for d in ("skills/l1-serving/hostview", "skills/l1-serving/runtime", "shared"):  # the repository's layout
         shutil.copytree(root / d, tmp_path / d, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(root / "skills/l1-serving/l1_timeline.py", tmp_path / "skills/l1-serving")
     away = tmp_path / "skills" / "l1-serving" / "hostview"
     before = source_digest(away)
     assert before == source_digest()

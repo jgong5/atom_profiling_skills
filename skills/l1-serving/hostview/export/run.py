@@ -27,6 +27,9 @@ while writing it, is a problem ("sysprof.export problem" instants on the run's
 lane, ``atom_export_problem`` in SQL, "export problem:" lines in the notes),
 and the other processes still go out.
 
+With ``--point``, ``<run_dir>/inputs/report-data.json`` (L1's, from the scrape) adds a global counter track per
+panel, statistic and instance (``panel_tracks``).
+
 Detail and full window: ``cuts`` (seconds after the window start, one or more)
 keep span slices, samples and thread CPU only there; the first cut is the
 'profiling window' every view reads, and each cut is a 'detail window' slice.
@@ -42,6 +45,7 @@ from __future__ import annotations
 import argparse
 import csv
 import itertools
+import json
 import math
 import os
 import resource
@@ -352,6 +356,26 @@ def export_run(
     return notes
 
 
+def panel_tracks(w: TraceWriter, report: dict, shift_s: float) -> str:
+    """L1's report-data panels (``<run_dir>/inputs/report-data.json``, on the scraper's clock, ``shift_s`` ahead of
+    the reference): one global counter track per panel, statistic and instance (``l1_timeline.bundles``,
+    ``points``), named '<panel> <statistic> [<instance>]'. Each point is a statistic over ``meta.window`` s ending at
+    its time, not one interval of a partition: it stays at that time, and no view reads these tracks
+    (``atom_proc_counter_iv`` reads process tracks only). Returns the export note."""
+    from l1_timeline import bundles, points
+
+    n = 0
+    for panel in report.get("panels") or []:
+        for instance, series in bundles(panel):
+            for stat in series:
+                if pts := points(series, stat):
+                    tr = w.counter_track(0, f"{panel['id']} {stat} [{instance}]", panel.get("unit") or "")
+                    for t, v in pts:
+                        w.counter(tr, _ns(t - shift_s), float(v))
+                    n += 1
+    return f"report-data: {n} panel tracks"
+
+
 class ExportIncomplete(Exception):
     """An export that lost data (export problems): its trace is <out>.partial, never <out>."""
 
@@ -447,6 +471,9 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
         if imp is not None:
             imp.write()
             notes.extend(imp.notes)
+            report = runp.parent / "inputs" / "report-data.json"
+            if report.is_file():
+                notes.append(panel_tracks(w, json.loads(report.read_text()), src.shift(src.scrape_host())))
         run_u = imp.run_up if imp is not None else w.process(RUN_PID, "run", ["role=run"], 0)
         lane = w.track(run_u, "sysprof" if imp is not None else "run phases")
         if imp is None:

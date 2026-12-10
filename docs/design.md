@@ -2124,7 +2124,9 @@ a PromQL parser for a handful of query shapes; a second input format in
 timeline is `artifacts/l1_timeline.pftrace.gz`, written by `hostview
 export`: the host trace as the exporter writes it, its client request
 slices included, plus one counter track per report-data panel series and
-instance built with `l1_timeline.py: bundles` and `points`. So
+instance built with `l1_timeline.py: bundles` and `points`: a global
+counter track, `<panel> <statistic> [<instance>]`, on no process, written
+by `hostview/export/run.py: panel_tracks` from the scraper host's clock. So
 `hostview analyze` runs before `l1_timeline.py`: it needs only
 `inputs/`, `host/` and `inputs/report-data.json`. When
 `<out>/host/host.json` exists, `l1_timeline.py` writes no Chrome file,
@@ -2230,8 +2232,9 @@ next `ts`.
 D72's report-data panel tracks are outside the convention: each point
 is a statistic over `meta.window` seconds ending at its time, not one
 interval of a partition. They stay at that time, as L1's Chrome
-timeline draws them, and no SQL view reads them. The PR shows each moved
-number before and after.
+timeline draws them, and no SQL view reads them: they are global counter
+tracks, and `atom_proc_counter_iv` reads process counter tracks only.
+The PR shows each moved number before and after.
 
 Basis: reference: Perfetto's own reading of a counter, the UI's step
 from each value to the next and the standard library's

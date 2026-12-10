@@ -54,12 +54,6 @@ def rj(p: Path) -> dict:
     return json.loads(p.read_text())
 
 
-def accept(run: Path) -> tuple[int, str]:
-    r = subprocess.run([sys.executable, str(ROOT / "tools" / "accept.py"), "sysprof", str(run)], capture_output=True,
-                       text=True, timeout=120, check=False)
-    return r.returncode, r.stdout
-
-
 # -- units ---------------------------------------------------------------------------------------------------------
 def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
     d = hf.fast(env["t"], servers=[{"name": "s", "role": "aggregated", "url": "http://h:1"}])
@@ -223,7 +217,7 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
         hf.stop(s0)
         hf.stop(s1)
     assert H.cli.main(["analyze", str(runs / "r")]) == 0, capsys.readouterr().out
-    art = run / "artifacts" / PHASE
+    art = runs / "r" / "artifacts" / "host"
     assert rj(art / "analysis.json")["status"] == "ok"
     card, verdict = (art / "card.md").read_text(), (art / "verdict.md").read_text()
     assert card.startswith("# Bottleneck card") and "not measured" in card
@@ -247,10 +241,15 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
     assert d0["busy_pct"] is None and d0["busy_why"].startswith("not measured: S0-A runs several servers")
     assert str(crit[("S8", "nodes")]["value"]).endswith("/1 with gpuclk")  # one node, not one per server key
     assert not [x for x in ("kit", "re-import", "camp" + "aign") if x in card.lower() or x in verdict.lower()]
-    assert (art / "run.pftrace.gz").stat().st_size > 0 and (art / "verdict.json").exists()
-    findings = (run / "findings.md").read_text()
-    assert '"layer": "sysprof"' in findings and f"artifacts/{PHASE}/run.pftrace.gz" in findings
-    assert accept(run) == (0, "")  # the block the harness writes passes tools/accept.py sysprof
+    assert (runs / "r" / "artifacts" / "l1_timeline.pftrace.gz").stat().st_size > 0
+    host = rj(art / "host.json")
+    assert (host["trace"], host["card"], host["verdict"]["path"]) == (
+        "artifacts/l1_timeline.pftrace.gz", "artifacts/host/card.md", "artifacts/host/verdict.md")
+    # srv0's env arms the hook, but the fake server is no catalog target: no drain file, so no spans
+    assert (host["spans"], host["tp_state"], host["records_lost"]) == (False, None, None)
+    assert {"input": "hook srv1", "status": "not measured: srv1 not launched with the sysprof hook env"} in host["missing"]
+    assert [(c["host"], c["method"]) for c in host["clocks"]] == [("A", "exec")]
+    assert not (run / "findings.md").exists()  # L1's findings carry the host block
 
 
 def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path):

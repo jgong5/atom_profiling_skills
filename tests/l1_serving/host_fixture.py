@@ -388,11 +388,12 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
         "schema": "atom.sysprof.run/1", "run": RUN, "mode": "attach", "created_utc": "2026-01-05T15:30:00Z",
         "skill_sha": "0000000", "atom": {"interactivity": {"root": "/opt/atom"}}, "aiperf": {"version": "0.12.0"},
         "hosts": [
-            {"name": HOST_A, "exec": [], "clock": {"start": {"offset_us": OFF_A * 1e6, "uncertainty_us": 30.0},
-                                                   "end": {"offset_us": OFF_A * 1e6, "uncertainty_us": 30.0}}},
+            {"name": HOST_A, "exec": [], "clock": {
+                "start": {"offset_us": OFF_A * 1e6, "uncertainty_us": 30.0, "method": "exec"},
+                "end": {"offset_us": OFF_A * 1e6, "uncertainty_us": 30.0, "method": "exec"}}},
             {"name": HOST_B, "exec": ["ssh", HOST_B], "clock": {
-                "start": {"offset_us": OFF_B[0] * 1e6, "uncertainty_us": 40.0},
-                "end": {"offset_us": OFF_B[1] * 1e6, "uncertainty_us": 40.0}}}],
+                "start": {"offset_us": OFF_B[0] * 1e6, "uncertainty_us": 40.0, "method": "exec"},
+                "end": {"offset_us": OFF_B[1] * 1e6, "uncertainty_us": 40.0, "method": "exec"}}}],
         "nodes": [  # out of order: the source sorts P, D<i>
             {"name": "D1", "host": HOST_B, "tag": "D1", "gpus": [], "gpu_source": "unidentified"},
             {"name": "P", "host": HOST_A, "tag": "P", "gpus": [], "gpu_source": "unidentified"},

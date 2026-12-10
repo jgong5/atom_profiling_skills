@@ -44,7 +44,7 @@ def build(path, *, pp_stage: bool = False, pd_send: bool = False, gate: bool = F
     lane = w.track(w.process(node_pid(511, 1), "run", ["role=run"], 0), "run phases")
     w.instant(lane, T0 - 60 * S, "atom.contract", {"contract": "1", "source": "sysprof export-run", "run": "/x/run",
                                                    "point": "C8", "run_schema": run_schema})
-    win = {"conc": 8, "topo": "1p1d", "events_kv_receive_failed": 2, "events_status": "measured"}
+    win = {"conc": 8, "topo": "1p1d", "events_kv_transfer": 2, "events_status": "measured"}
     win.update({"tok_s_gpu": 1234.5} if interactivity else {"aiperf_total_tok_s": 2000.0})
     w.slice(lane, T0, WIN_S * S, "profiling window", win)
     pid = iter(range(10, 10_000))
