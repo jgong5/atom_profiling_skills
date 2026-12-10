@@ -6,35 +6,28 @@
 ``<python> -I <run_dir>/runtime/atom_sysprof_agent.py``. Stdlib only.
 
 The skill names no ssh or docker: a prefix is whatever the user's site uses (``[]`` = the driver host). An ssh prefix
-hands the argv to a remote shell and a docker one does not, so every argv item is checked against SAFE_ARG and any
-other value (a server argv, a URL with a query, a regex) goes to the agent as one JSON object on stdin. Before the run
-dir exists (plan, check, init), the agent runs from stdin (``python3 -I -``), its options on the argv; nothing is
-written on the far side. The clock offset uses one session, a stamp loop, and the smallest-RTT stamp of ten.
+hands the argv to a remote shell and a docker one does not, so every argv item is checked (``atomprof.exec_argv``) and
+any other value (a server argv, a URL with a query, a regex) goes to the agent as one JSON object on stdin. Every agent
+command runs the runtime installed in the run dir, after ``atomprof.install_file`` has put each of its files there.
+The clock offset uses one session, a stamp loop, and the smallest-RTT stamp of ten.
 """
 
 from __future__ import annotations
 
-import base64
-import io
 import json
-import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "shared"))
+from atomprof import exec_argv, install_file  # noqa: E402
+
 RUNTIME = Path(__file__).resolve().parents[2] / "runtime"  # <skill-dir>/runtime
 AGENT = "atom_sysprof_agent.py"
-SAFE_ARG = re.compile(r"[A-Za-z0-9_./:=,@%+-]+")  # what ssh and docker exec both pass through alike
-_INSTALL = ("import base64, os, sys\n"
-            "path, data = sys.argv[1], base64.b64decode({data!r})\n"
-            "os.makedirs(os.path.dirname(path), exist_ok=True)\n"
-            "with open(path + '.tmp', 'wb') as f:\n"
-            "    f.write(data)\n"
-            "os.replace(path + '.tmp', path)\n"
-            "print(len(data))\n")
 
 
 class AgentError(RuntimeError):
@@ -55,21 +48,13 @@ class _Deadline(threading.Timer):
             proc.kill()
 
 
-def exec_argv(prefix: list[str], argv: list) -> list[str]:
-    """``prefix`` + ``argv``; ValueError for an item a remote shell would split or expand (it goes on stdin)."""
-    bad = [str(x) for x in argv if not SAFE_ARG.fullmatch(str(x))]
-    if bad:
-        raise ValueError(f"not safe through an exec prefix (pass it on stdin): {bad}")
-    return [*prefix, *map(str, argv)]
-
-
 class Where:
     """One place agent commands run: a host (outside containers) or a node (one pid namespace)."""
 
     def __init__(self, label: str, prefix: list[str], python: str, run_dir: str, procfs: str | None = None,
-                 sysfs: str | None = None, installed: bool = True):
+                 sysfs: str | None = None):
         self.label, self.prefix, self.python, self.run_dir = label, list(prefix), python, run_dir
-        self.procfs, self.sysfs, self.installed = procfs, sysfs, installed
+        self.procfs, self.sysfs = procfs, sysfs
 
     @property
     def local(self) -> bool:
@@ -87,24 +72,12 @@ class Where:
                                        cmd, *args])
 
     def call(self, cmd: str, opts: dict | None = None, *, timeout: float = 600.0, check: bool = True) -> dict:
-        """One agent command, its options as JSON on stdin (installed) or as argv (from stdin, before the run);
-        its JSON answer. AgentError when it gives none, or (check) when it refuses."""
+        """One agent command of the installed runtime, its options as JSON on stdin; its JSON answer. AgentError when
+        it gives none, or (check) when it refuses."""
         opts = {k: v for k, v in (opts or {}).items() if v is not None}
-        if self.installed:
-            argv = self.argv("--json-stdin", cmd)
-            data = json.dumps(opts).encode()
-        else:
-            flags = []
-            for k, v in opts.items():
-                flag = "--" + k.replace("_", "-")
-                if v is True:
-                    flags.append(flag)
-                elif v is not False:
-                    flags += [flag, ",".join(map(str, v)) if isinstance(v, list) else str(v)]
-            argv = exec_argv(self.prefix, [self.python, "-I", "-", *self._roots(), cmd, *flags])
-            data = (RUNTIME / AGENT).read_bytes()
         try:
-            r = subprocess.run(argv, input=data, capture_output=True, timeout=timeout, check=False)
+            r = subprocess.run(self.argv("--json-stdin", cmd), input=json.dumps(opts).encode(), capture_output=True,
+                               timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
             raise AgentError(f"{self.label}: agent {cmd}: no answer in {timeout:g} s") from None
         except OSError as e:
@@ -119,28 +92,13 @@ class Where:
             raise AgentError(f"{self.label}: agent {cmd}: {out.get('error') or out}")
         return out
 
-    def install(self, files: list[Path]) -> dict:
-        """The agent, then the other runtime files, into <run_dir>/runtime behind the prefix (no shared FS)."""
-        agent = RUNTIME / AGENT
-        data = agent.read_bytes()
-        program = _INSTALL.format(data=base64.b64encode(data))
-        r = subprocess.run(exec_argv(self.prefix, [self.python, "-I", "-", self.agent_path()]), input=program.encode(),
-                           capture_output=True, check=False, timeout=300)
-        if r.returncode or r.stdout.split()[-1:] != [str(len(data)).encode()]:
-            raise AgentError(f"{self.label}: install of {self.agent_path()} failed: "
-                             f"{r.stderr.decode(errors='replace').strip()[-500:]}")
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tf:
-            for p in files:
-                tf.add(p, arcname=p.name, recursive=False)
-        r = subprocess.run(self.argv("install"), input=buf.getvalue(), capture_output=True, check=False, timeout=300)
-        try:
-            out = json.loads(r.stdout.decode().strip().splitlines()[-1])
-        except (IndexError, ValueError):
-            out = {"ok": False, "error": r.stderr.decode(errors="replace")[-500:]}
-        if not out.get("ok"):
-            raise AgentError(f"{self.label}: install: {out.get('error')}")
-        return out
+    def install(self, files: list[Path], timeout: float = 300.0) -> None:
+        """Each runtime file into <run_dir>/runtime behind the prefix (no shared FS), one session a file."""
+        for p in files:
+            try:
+                install_file(self.prefix, p, f"{self.run_dir}/runtime/{p.name}", self.python, timeout=timeout)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                raise AgentError(f"{self.label}: {e}") from None
 
     def clock(self, timeout: float = 60.0) -> dict:
         """This place's clock minus the driver's: the stamp loop through the prefix, a clock_offset row."""

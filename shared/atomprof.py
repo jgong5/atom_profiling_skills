@@ -111,17 +111,18 @@ _INSTALL = ("import base64, os, sys\n"
             "print(len(data))\n")
 
 
-def install_file(prefix, src, dest, python="python3") -> int:
+def install_file(prefix, src, dest, python="python3", timeout=None) -> int:
     """Copy the local file `src` to the path `dest` behind the exec prefix.
 
     `<python> -I - <dest>` runs a program read from stdin that holds the
     file, so no shell, scp or shared file system is assumed. Returns the byte
-    count; raises RuntimeError when the far side did not write it.
+    count; raises RuntimeError when the far side did not write it, and
+    subprocess.TimeoutExpired when it does not answer within `timeout` s.
     """
     data = Path(src).read_bytes()
     program = _INSTALL.format(data=base64.b64encode(data))
     run = subprocess.run(exec_argv(prefix, [python, "-I", "-", dest]), input=program.encode(),
-                         capture_output=True, check=False)
+                         capture_output=True, check=False, timeout=timeout)
     if run.returncode or run.stdout.split()[-1:] != [str(len(data)).encode()]:
         err = run.stderr.decode(errors="replace").strip()[-500:]
         raise RuntimeError(f"install of {dest} via {shlex.join(prefix) or 'this host'} failed: {err}")

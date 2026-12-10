@@ -4,12 +4,13 @@
 
 """``python -m hostview profile <command>``: the harness's command line (stdlib only except ``analyze``).
 
-  init (--discover HOST[=EXEC] ... | --observe) -o SPEC   draft a spec
+  init (--discover HOST[=EXEC] ... | --observe) -o SPEC   draft a spec (servers discovered on this host only);
+                                                 print the analysis dependency rows
   env --node N [--spans-root DIR] [--roles R]    the hook env for servers the user starts (span mode)
-  plan SPEC [--json] [--no-probe]                what a run starts and costs; exit 3 until confirmed
-  check SPEC [--json]                            read-only preconditions; exit 1 on a refusal
-  observe SPEC --point P [--aiperf-dir D] [--wait-s S] [--confirm]   one point of the user's AIPerf; exit 3 without
-                                                 the gate's confirmation
+  plan SPEC [--json]                             what a run starts, from the spec alone; exit 3 until confirmed
+  observe SPEC --point P [--aiperf-dir D] [--wait-s S] [--growth-s S] [--confirm]   one point of the user's AIPerf:
+                                                 the runtime installed, then the read-only pre-check (a refusal
+                                                 stops the run); exit 3 without the gate's confirmation
   status RUN [--json] [--agents]                 point, phase, observers
   down RUN                                       stop the run's driver, or tear its run down
   analyze RUN [--point P] [--cut auto|full|A:B]  export, card, verdict, analysis.json
@@ -58,25 +59,9 @@ def cmd_plan(a) -> int:
     spec = _load(a.spec)
     if spec is None:
         return 2
-    p = plan(spec, probe=not a.no_probe, growth_s=a.growth_s)
+    p = plan(spec)
     print(json.dumps(p, indent=1) if a.json else render(p))
     return 0 if spec["gate"]["confirm"] == "given" else GATE_EXIT
-
-
-def cmd_check(a) -> int:
-    from hostview.harness.plan import check
-
-    spec = _load(a.spec)
-    if spec is None:
-        return 2
-    rows = check(spec)
-    if a.json:
-        print(json.dumps(rows, indent=1))
-    else:
-        for r in rows:
-            mark = {True: "ok", False: "REFUSED", None: "note"}[r["ok"]]
-            print(f"[{mark}] {r['what']}: {r['text']}")
-    return 1 if any(r["ok"] is False for r in rows) else 0
 
 
 def _new_run(spec: dict, spec_path: str, how: str, authority: str):
@@ -110,7 +95,7 @@ def cmd_observe(a) -> int:
         return 2
     d = _new_run(spec, a.spec, *gate)
     print(f"run: {d.root}", flush=True)
-    return d.observe(a.point, a.aiperf_dir, a.wait_s)
+    return d.observe(a.point, a.aiperf_dir, a.wait_s, a.growth_s)
 
 
 def _driver_for(root: Path, spec_path: str | None):
@@ -240,6 +225,8 @@ def _host_arg(x: str) -> tuple[str, list[str]]:
 
 
 def cmd_init(a) -> int:
+    from hostview.harness.plan import analysis_rows
+
     if Path(a.out).exists() and not a.force:
         print(f"{a.out} exists (--force to replace it)", file=sys.stderr)
         return 1
@@ -252,12 +239,16 @@ def cmd_init(a) -> int:
             name, ex = _host_arg(x)
             d["hosts"].append({"name": name, "exec": ex})
             d["nodes"].append({"name": name, "host": name, "exec": []})
-            try:
-                found = Where(name, ex, "python3", "/", installed=False).call("discover", {}, timeout=120)
+            if ex:  # nothing runs on another host before the user confirms a run
+                print(f"discover on {name}: not run (the runtime reaches it only in a confirmed run): add its "
+                      "[[server]] rows by hand; the run's pre-check finds their processes", file=sys.stderr)
+                continue
+            try:  # this host: the skill's own runtime
+                found = Where(name, [], "python3", str(RUNTIME.parent)).call("discover", {}, timeout=120)
             except (AgentError, ValueError) as e:
                 print(f"discover on {name}: {e}", file=sys.stderr)
                 return 1
-            addr = "127.0.0.1" if not ex else name
+            addr = "127.0.0.1"
             for s in found.get("servers", []):
                 role = specmod.ROLES.get((s.get("kv") or {}).get("role") or "", "standalone")
                 sname = role if role == "prefill" and not n["prefill"] else f"{role}{n[role]}"
@@ -279,6 +270,8 @@ def cmd_init(a) -> int:
                                     "\"-i\", \"<ctr>\"]"})
     Path(a.out).write_text(text)
     print(f"wrote {a.out}: edit [load], then 'profile plan {a.out}'")
+    for r in analysis_rows():
+        print(f"[{'ok' if r['ok'] else 'missing'}] {r['what']}: {r['text']}")
     return 0
 
 
@@ -297,16 +290,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--spans-root")
     p.add_argument("--roles")
     p.set_defaults(fn=cmd_env)
-    p = sub.add_parser("plan", help="what a run starts and costs (exit 3 until confirmed)")
+    p = sub.add_parser("plan", help="what a run starts (exit 3 until confirmed)")
     p.add_argument("spec")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--no-probe", action="store_true", help="no discover / disk probes on the nodes")
-    p.add_argument("--growth-s", type=float, default=10.0, help="s over which the spans dirs' growth is measured")
     p.set_defaults(fn=cmd_plan)
-    p = sub.add_parser("check", help="read-only preconditions")
-    p.add_argument("spec")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_check)
     p = sub.add_parser("observe")
     p.add_argument("spec")
     p.add_argument("--confirm", action="store_true", help="the user confirmed the plan")
@@ -314,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--point", required=True)
     p.add_argument("--aiperf-dir", help="the AIPerf --output-artifact-dir (default <run>/points/<P>/aiperf)")
     p.add_argument("--wait-s", type=float, default=3600.0, help="how long to wait for the profiling phase")
+    p.add_argument("--growth-s", type=float, default=10.0, help="s over which the pre-check measures the spans dirs' "
+                   "growth")
     p.set_defaults(fn=cmd_observe)
     p = sub.add_parser("status")
     p.add_argument("run")

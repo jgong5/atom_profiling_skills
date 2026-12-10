@@ -6,9 +6,10 @@
 AIPerf with this skill alone; it never starts a server or AIPerf.
 
 Procedure: ``profile init`` drafts a spec (``spec``: TOML, [[host]] / [[node]] exec prefixes, [[server]] roles and
-URLs); ``profile plan`` prints what will start, the GPUs each server takes, the disk budget and the intrusions, and
-exits 3 until the gate is confirmed; ``profile check`` reads the preconditions without signalling any process;
-``profile observe --point P --confirm`` records the collectors over the user's AIPerf profiling phase (``driver``);
+URLs) and prints the analysis dependency rows; ``profile plan`` prints what will start and the intrusions, and exits
+3 until the gate is confirmed; ``profile observe --point P --confirm`` installs the runtime, runs the pre-check (the
+GPUs each server takes, the disk budget, the preconditions, no process signalled) and records the collectors over
+the user's AIPerf profiling phase (``driver``);
 ``profile status`` follows it; ``profile down`` stops it; ``profile analyze`` exports the point and writes its card
 and verdict (``analyze``).
 

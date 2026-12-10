@@ -144,19 +144,6 @@ def toy_server():
     srv.server_close()
 
 
-def tar_of(members) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tf:
-        for name, data in members:
-            ti = tarfile.TarInfo(name)
-            if data is None:
-                ti.type, ti.linkname = tarfile.SYMTYPE, "/etc/passwd"
-            else:
-                ti.size, ti.mode = len(data), 0o644
-            tf.addfile(ti, io.BytesIO(data or b""))
-    return buf.getvalue()
-
-
 def wait_for(cond, timeout=30.0, what="condition"):
     end = time.monotonic() + timeout
     while not cond():
@@ -191,32 +178,21 @@ def test_install_through_ssh_then_docker_without_shell_or_shared_fs(tmp_path, pr
     dest = far / "runtime" / AGENT.name
     assert atomprof.install_file(prefixes(), AGENT, dest, python=PY) == AGENT.stat().st_size
     assert dest.read_bytes() == AGENT.read_bytes()
-    files = [(p.name, p.read_bytes()) for p in sorted(RUNTIME.glob("*.py")) if p.name != AGENT.name]
-    out = call("install", prefix=prefixes(), agent_path=dest, stdin=tar_of(files))
-    assert out["dest"] == str(far / "runtime")  # <run> defaults to the agent's own run dir
-    assert {f["path"]: f["sha256"] for f in out["files"]} == {
-        str(far / "runtime" / n): hashlib.sha256(d).hexdigest() for n, d in files}
-    assert all((far / "runtime" / n).read_bytes() == d for n, d in files)
+    alone = subprocess.run([PY, "-I", str(dest), "host-facts"], capture_output=True, text=True, timeout=60)
+    assert alone.returncode and "ModuleNotFoundError" in alone.stderr  # it needs its siblings beside it
+    for p in sorted(RUNTIME.glob("*.py")):
+        atomprof.install_file(prefixes(), p, far / "runtime" / p.name, python=PY)
+        assert (far / "runtime" / p.name).read_bytes() == p.read_bytes()
     facts = call("host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
     assert (facts["name"], facts["python"].count(".")) == ("A", 2) and facts["clk_tck"] > 0
     assert isinstance(facts["clock"]["tm_gmtoff"], int) and facts["pid_ns"] in ("host", "container", "unknown")
     assert (far / "hosts").exists() is False  # printed; written only with --out
 
 
-def test_install_refuses_members_outside_the_dest_and_writes_none(tmp_path):
-    run = tmp_path / "run"
-    for members, why in (([("ok.py", b"x"), ("../evil.py", b"x")], "not a plain relative path"),
-                         ([("ok.py", b"x"), ("/abs.py", b"x")], "not a plain relative path"),
-                         ([("ok.py", b"x"), ("link.py", None)], "not a regular file")):
-        out = call("install", run=run, stdin=tar_of(members))
-        assert why in out["error"]
-    assert not (run / "runtime" / "ok.py").exists() and not (tmp_path / "evil.py").exists()
-    assert "not a tar stream" in call("install", run=run, stdin=b"not a tar")["error"]
-
-
 def test_clock_offset_through_an_exec_prefix_keeps_the_stamp_loop(tmp_path, prefixes):
     dest = tmp_path / "far" / "run" / "runtime" / AGENT.name
-    atomprof.install_file(prefixes(), AGENT, dest, python=PY)
+    for p in RUNTIME.glob("*.py"):  # the agent imports its siblings
+        atomprof.install_file(prefixes(), p, dest.parent / p.name, python=PY)
     t0 = time.time_ns()
     row = atomprof.clock_offset("host-a", exec=prefixes(5_000_000_000), agent=str(dest), python=PY)
     elapsed_us = (time.time_ns() - t0) / 1000
@@ -267,7 +243,7 @@ def test_json_stdin_carries_options_and_refuses_unknown_ones(tmp_path):
     out = call("--json-stdin", "disk", stdin=json.dumps({"path": str(tmp_path)}).encode())
     assert out["writable"] and out["free_gib"] > 0 and out["exists"]
     assert "has no option" in call("--json-stdin", "disk", stdin=b'{"path": "/", "nope": 1}')["error"]
-    assert "reads stdin itself" in call("--json-stdin", "install", run=tmp_path, stdin=b"{}")["error"]
+    assert "reads stdin itself" in call("--json-stdin", "stamp-loop", run=tmp_path, stdin=b"{}")["error"]
 
 
 # -- discovery, snapshot, logs, caps, atom-root ----------------------------------------------------------------
@@ -333,6 +309,14 @@ def test_kv_role_follows_the_connector_name_not_kv_role():
     assert role(multi) == "prefill"
     assert role({}) == "aggregated" and agent.kv_role([])["role"] == "aggregated"
     assert agent.kv_role(["--kv-transfer-config", "{bad"])["role"] is None
+
+
+def test_parallel_reads_atoms_short_flags_and_dp_attention():
+    m = ["python3", "-m", "atom.entrypoints.openai_server"]
+    assert agent.parallel([*m, "-tp", "4", "-pp", "2", "-dp", "2"])["gpus"] == 16
+    assert agent.parallel([*m, "--tensor_parallel_size=8", "-dp", "8", "--enable-dp-attention"]) == {
+        "tp": 8, "pp": 1, "dp": 8, "dp_attention": True, "gpus": 8}
+    assert agent.parallel([*m, "-tp", "x"])["gpus"] is None
 
 
 def test_snapshot_records_the_filtered_redacted_env_and_log_clock(tmp_path):

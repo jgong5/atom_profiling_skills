@@ -6,17 +6,17 @@
 
     <host.exec> [<node.exec>] python3 -I <run>/runtime/atom_sysprof_agent.py [--run <run>] <command> [options]
 
-Stdlib only, Python >= 3.10, one file: `python3 -I` puts no sibling module on sys.path; the scripts it starts
+Stdlib only, Python >= 3.10. It runs from the runtime installed in the run dir and puts its own directory first on
+sys.path (`python3 -I` leaves it off) to import its siblings drain, daemon and launchfacts; the scripts it starts
 (node sampler, scraper, collector) sit beside it. <run> defaults to the parent of this file's directory. Each
 command prints one JSON object ("ok" true or false, "error" on a refusal) and exits 0, or 1 when "ok" is false;
 `stamp-loop` and `pack` stream instead. An ssh prefix hands the argv to a remote shell and a docker one does not, so
 an argv carries only [A-Za-z0-9_./:=,@%+-]; any other value (a regex, a server argv, JSON) comes as one JSON object
 on stdin with --json-stdin, its keys the options' names. It acts as the identity of the exec prefix, no more.
 
-  install [--dest runtime]             a tar stream on stdin into <run>/<dest>: regular files only, nothing outside
   host-facts [--name H] [--out F]      hostname, kernel, user, pid namespace, Python, clk_tck, CPUs, NUMA memory,
                                        compaction and THP settings, zone offset (one shot)
-  stamp-loop                           one time.time_ns() per stdin line: D9's stamp loop for clock_offset(exec=...)
+  stamp-loop                           one time.time_ns() per stdin line: the stamp loop of clock_offset(exec=...)
   discover [--title-prefix P]          ATOM servers by entrypoint argv or <P>:: titles, the router: ports, kv role,
                                        GPU count, hook env, spans dir, fd-1 log
   atom-root --pid P                    under the server's interpreter (-I, no ATOM import): the ATOM root, its git
@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -54,6 +55,13 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 RUNTIME = Path(os.path.abspath(__file__)).parent
+sys.path.insert(0, str(RUNTIME))
+
+import daemon  # noqa: E402
+import drain  # noqa: E402
+from launchfacts import FALLBACK, FALLBACK_SOURCE, option  # noqa: E402
+from launchfacts import FLAGS as DEFAULT_FLAGS  # noqa: E402
+
 HOST_PID_NS = 0xEFFFFFFC  # PROC_PID_INIT_INO: the host's (initial) pid namespace
 NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")  # a name that becomes part of a file name
 ENTRYPOINTS = ("atom.entrypoints.openai_server", "atom.entrypoints.openai.api_server",
@@ -62,18 +70,12 @@ MESH_ENTRY, MESH_PORT = "atom.entrypoints.atomesh.server", 30000  # atomesh stan
 WEIGHT_CACHE = "atom.model_loader.weight_cache"  # its daemon is titled like a server: never one
 ROUTER = "atomesh"  # ATOM's router binary (atom/mesh), --port 30000, --prometheus-port 29000
 PD_BACKENDS, PD_DEFAULT = ("moriio", "mooncake"), "moriio"  # ATOM kv_transfer/disaggregation/factory.py
-DRAIN = re.compile(r"spans-.+-\d+(?:-\d+)?\.bin")
 ENV_PREFIXES = ("ATOM_", "AITER_", "AIPERF_", "OFFLOAD_")
 ENV_NAMES = {"TZ", "PYTHONPATH", "OMP_NUM_THREADS", "GPU_MAX_HW_QUEUES", "MORI_SHMEM_HEAP_SIZE",
              "ENABLE_TORCH_PROFILER", "ENABLE_RTL_PROFILER", "USE_ATOMESH_ENTRYPOINTS", "VLLM_PP_LAYER_PARTITION"}
 SECRET = re.compile("TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)  # shared/conventions.md redaction rule
 INTERACTIVITY = ".github/scripts/atomesh/interactivity.py"
 ARG_UTILS = "atom/model_engine/arg_utils.py"
-DEFAULT_FLAGS = {"max_num_seqs": "--max-num-seqs", "cudagraph_capture_sizes": "--cudagraph-capture-sizes",
-                 "max_num_batched_tokens": "--max-num-batched-tokens"}
-FALLBACK = {"max_num_seqs": 512, "cudagraph_capture_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 48, 64, 128, 256, 512],
-            "max_num_batched_tokens": 16384}
-FALLBACK_SOURCE = "fallback: ATOM main f8b83d0805 defaults (atom/model_engine/arg_utils.py)"
 CAP_SYS_PTRACE = 19
 STALE_S, PROBATION_S = 30.0, 12.0  # collector.json: a fresh snapshot_epoch, and the wait's first seconds
 PAGE_KIB = os.sysconf("SC_PAGE_SIZE") // 1024
@@ -103,9 +105,7 @@ def load(path) -> dict | None:
 
 def write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=1) + "\n")
-    os.replace(tmp, path)
+    daemon.write_json(path, data)
 
 
 def sha256(path) -> str:
@@ -120,24 +120,6 @@ def check_name(name: str | None, what: str = "name") -> str:
     if not name or not NAME.fullmatch(name) or name in (".", ".."):
         raise Fail(f"{what} {name!r}: letters, digits and _.@%+- only")
     return name
-
-
-def opt(argv: list[str], names, default=None):
-    """The last value of any of `names` in an argv (`--x v` or `--x=v`; `--a_b` reads as `--a-b`)."""
-    def norm(s: str) -> str:
-        return s.replace("_", "-") if s.startswith("--") else s
-    want, val = {norm(n) for n in names}, default
-    for i, x in enumerate(argv):
-        key, eq, v = x.partition("=")
-        if eq and norm(key) in want:
-            val = v
-        elif norm(x) in want and i + 1 < len(argv):
-            val = argv[i + 1]
-    return val
-
-
-def has_flag(argv: list[str], name: str) -> bool:
-    return any(x.replace("_", "-") == name for x in argv)
 
 
 def redact(env: dict) -> dict:
@@ -478,10 +460,10 @@ def server_port(argv: list[str], env: dict | None) -> tuple[int | None, str | No
     if not ep:
         return None, None
     if ep == MESH_ENTRY or (env or {}).get("USE_ATOMESH_ENTRYPOINTS") == "1":
-        p = opt(argv, ("--port",)) or opt(argv, ("--server-port",))
+        p = option(argv, ("--port",)) or option(argv, ("--server-port",))
         return (int(p), "argv --port / --server-port (atomesh)") if p and p.isdigit() else (MESH_PORT,
                                                                                          "atomesh default")
-    p = opt(argv, ("--server-port",))
+    p = option(argv, ("--server-port",))
     if p and p.isdigit():
         return int(p), "argv --server-port"
     return 8000, "ATOM default" if env is not None else "ATOM default (environ not readable: atomesh mode unknown)"
@@ -490,7 +472,7 @@ def server_port(argv: list[str], env: dict | None) -> tuple[int | None, str | No
 def kv_role(argv: list[str]) -> dict:
     """The P/D role of a server from its --kv-transfer-config: ATOM's disaggregated_kv_role rule
     (pd_producer.py): the connector name classifies, a missing name is moriio, `multi` nests."""
-    raw = opt(argv, ("--kv-transfer-config",))
+    raw = option(argv, ("--kv-transfer-config",))
     if raw is None:
         return {"role": "aggregated", "kv_role": None, "kv_connector": None, "source": "no --kv-transfer-config"}
     try:
@@ -515,12 +497,11 @@ def kv_role(argv: list[str]) -> dict:
 def parallel(argv: list[str]) -> dict:
     """GPUs of one server: tp x pp x dp, without dp under --enable-dp-attention (ATOM benchmarks metadata.py)."""
     try:
-        tp, pp, dp = (int(opt(argv, names, "1")) for names in
-                      (("-tp", "--tensor-parallel-size"), ("-pp", "--pipeline-parallel-size"),
-                       ("-dp", "--data-parallel-size")))
+        tp, pp, dp = (int(option(argv, (name,)) or 1) for name in
+                      ("--tensor-parallel-size", "--pipeline-parallel-size", "--data-parallel-size"))
     except ValueError:
         return {"gpus": None, "error": "a parallel size is not an integer"}
-    dpa = has_flag(argv, "--enable-dp-attention")
+    dpa = option(argv, ("--enable-dp-attention",)) is not None
     return {"tp": tp, "pp": pp, "dp": dp, "dp_attention": dpa, "gpus": tp * pp * (1 if dpa else dp)}
 
 
@@ -609,7 +590,7 @@ def cmd_discover(a) -> dict:
         env, err = P.environ(pid)
         fds = {p: P.fds(p) for p in [pid, *members]}
         drains = sorted({os.path.dirname(t) for d in fds.values() for t in d.values()
-                         if DRAIN.fullmatch(os.path.basename(t))})
+                         if fnmatch.fnmatchcase(os.path.basename(t), drain.DRAIN_GLOB)})
         prefix = (env or {}).get("ATOM_PROCESS_NAME_PREFIX") or a.title_prefix
         port, port_source = server_port(argv, env)
         servers.append({
@@ -625,7 +606,7 @@ def cmd_discover(a) -> dict:
     for pid in sorted(stats):
         argv = cmds[pid]
         if argv and os.path.basename(argv[0]) == ROUTER:
-            port, prom = opt(argv, ("--port",)), opt(argv, ("--prometheus-port",))
+            port, prom = option(argv, ("--port",)), option(argv, ("--prometheus-port",))
             routers.append({**brief(stats[pid], P), "argv": argv,
                             "port": int(port) if port and port.isdigit() else 30000,
                             "prometheus_port": int(prom) if prom and prom.isdigit() else 29000,
@@ -776,7 +757,7 @@ def cmd_atom_root(a) -> dict:
             dst.write_bytes(inter.read_bytes())
             out["interactivity"]["copied_to"] = str(dst)
     out["defaults"] = argv_defaults(root / ARG_UTILS)
-    out["argv"] = {k: opt(argv, (f,)) for k, f in DEFAULT_FLAGS.items()}
+    out["argv"] = {k: option(argv, (f,)) for k, f in DEFAULT_FLAGS.items()}
     return out
 
 
@@ -788,7 +769,8 @@ def cmd_snapshot(a) -> dict:
         raise Fail(f"no process {a.pid}")
     env, err = P.environ(a.pid)
     fds = P.fds(a.pid)
-    drains = sorted({os.path.dirname(t) for t in fds.values() if DRAIN.fullmatch(os.path.basename(t))})
+    drains = sorted({os.path.dirname(t) for t in fds.values()
+                     if fnmatch.fnmatchcase(os.path.basename(t), drain.DRAIN_GLOB)})
     rec = {"name": a.name, **brief(st, P), "ppid": st["ppid"], "start_ticks": st["start_ticks"], "uid": P.uid(a.pid),
            "exe": P.link(a.pid, "exe"), "cwd": P.link(a.pid, "cwd"), "argv": P.cmdline(a.pid),
            "environ": env_filter(env) if env is not None else None,
@@ -1053,40 +1035,12 @@ def cmd_collect_stop(a) -> dict:
             "waited_s": round(time.monotonic() - t0, 1)}
 
 
-# -- files: install, pack, status ------------------------------------------------------------------------------
+# -- files: pack, status ------------------------------------------------------------------------------
 def member_path(name: str) -> Path:
     p = Path(name)
     if p.is_absolute() or ".." in p.parts or not p.parts or name.startswith("/"):
         raise Fail(f"tar member {name!r}: not a plain relative path")
     return p
-
-
-def cmd_install(a) -> dict:
-    dest = a.run / member_path(a.dest)
-    files, total = [], 0
-    try:
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as tf:
-            for m in tf:  # all checked and read before any is written
-                if m.isdir():
-                    continue
-                if not m.isreg():
-                    raise Fail(f"tar member {m.name!r}: not a regular file")
-                total += m.size
-                if total > 64 << 20:
-                    raise Fail("install: over 64 MiB")
-                files.append((member_path(m.name), tf.extractfile(m).read(), m.mode))
-    except tarfile.TarError as e:
-        raise Fail(f"install: not a tar stream ({e})") from None
-    out = []
-    for rel, data, mode in files:
-        p = dest / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(data)
-        os.chmod(tmp, 0o644 | (mode & 0o111))
-        os.replace(tmp, p)
-        out.append({"path": str(p), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    return {"dest": str(dest), "files": out}
 
 
 def cmd_pack(a) -> int:
@@ -1189,13 +1143,13 @@ def cmd_status(a) -> dict:
 
 
 # -- command line ----------------------------------------------------------------------------------------------
-COMMANDS = {"install": cmd_install, "host-facts": cmd_host_facts, "stamp-loop": cmd_stamp_loop,
+COMMANDS = {"host-facts": cmd_host_facts, "stamp-loop": cmd_stamp_loop,
             "discover": cmd_discover, "atom-root": cmd_atom_root, "caps": cmd_caps, "disk": cmd_disk,
             "snapshot": cmd_snapshot, "log-locate": cmd_log_locate, "log-offset": cmd_log_offset,
             "observers-start": cmd_observers_start, "observers-stop": cmd_observers_stop,
             "collect-start": cmd_collect_start, "collect-stop": cmd_collect_stop, "pack": cmd_pack,
             "status": cmd_status, "read-from": cmd_read_from, "log-slice": cmd_log_slice}
-STDIN_DATA = ("install", "stamp-loop", "pack")  # stdin carries data, not options
+STDIN_DATA = ("stamp-loop", "pack")  # stdin carries data, not options
 REQUIRED = {"atom-root": "pid", "snapshot": "pid", "log-locate": "pid", "disk": "path", "observers-start": "host",
             "observers-stop": "host", "collect-start": "node", "collect-stop": "node", "read-from": "path",
             "log-slice": "out"}  # checked after --json-stdin
@@ -1214,7 +1168,6 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--json-stdin", action="store_true", help="more options as one JSON object on stdin")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = {name: sub.add_parser(name) for name in COMMANDS}
-    p["install"].add_argument("--dest", default="runtime", help="dir under <run>")
     for name in ("host-facts", "snapshot"):
         p[name].add_argument("--out", help="also write the JSON here")
     p["host-facts"].add_argument("--name", help="the spec's host name")

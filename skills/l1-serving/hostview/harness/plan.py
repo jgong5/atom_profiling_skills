@@ -2,11 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``profile plan`` (what a run will start and cost) and ``profile check`` (read-only preconditions).
+"""``profile plan`` (what a run will start), the pre-check a run makes once the runtime is installed, and the
+analysis dependency rows ``profile init`` prints.
 
-Both reach the hosts and nodes before any run dir exists: the agent runs from stdin (``python3 -I -``) through the
-exec prefixes and writes nothing there. ``check`` signals no process: the ptrace permission is read from CapEff and
-yama (never an attach). GPUs of a server are tp x pp x dp of its running process's argv, without dp under
+``plan`` reads the spec alone and reaches no host. The pre-check runs the installed agents through the exec
+prefixes, after the user's consent: it signals no process, and reads the ptrace permission from CapEff and yama
+(never an attach). GPUs of a server are tp x pp x dp of its running process's argv, without dp under
 --enable-dp-attention (ATOM's benchmark metadata rule).
 """
 
@@ -17,30 +18,7 @@ import os
 import time
 
 from hostview.harness import spec as specmod
-from hostview.harness.transport import AGENT, RUNTIME, AgentError, Where
-
-_AGENT_LIB = None
-
-
-def agentlib():
-    """The runtime agent as a module (its pure helpers: kv_role, parallel, opt)."""
-    global _AGENT_LIB
-    if _AGENT_LIB is None:
-        sp = importlib.util.spec_from_file_location("atom_sysprof_agent_lib", RUNTIME / AGENT)
-        mod = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(mod)
-        _AGENT_LIB = mod
-    return _AGENT_LIB
-
-
-def probes(spec: dict) -> tuple[dict[str, Where], dict[str, Where]]:
-    """Hosts and nodes as stdin-agent places (nothing installed)."""
-    hosts = {h["name"]: Where(h["name"], h["exec"], h["python"], h["run_dir"], h.get("procfs"), h.get("sysfs"),
-                              installed=False) for h in spec["hosts"]}
-    hx = {h["name"]: h["exec"] for h in spec["hosts"]}
-    nodes = {n["name"]: Where(n["name"], [*hx[n["host"]], *n["exec"]], n["python"], n["run_dir"], n.get("procfs"),
-                              n.get("sysfs"), installed=False) for n in spec["nodes"]}
-    return hosts, nodes
+from hostview.harness.transport import AgentError, Where
 
 
 def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict[str, str]]:
@@ -65,95 +43,34 @@ def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict
     return out, errs
 
 
-def gpu_rows(spec: dict, found: dict[str, dict] | None = None) -> list[dict]:
-    """Per server: GPUs from its running process's argv; identities."""
-    lib = agentlib()
-    out = []
-    for s in spec["servers"]:
-        argv = ((found or {}).get(s["name"]) or {}).get("argv")
-        par = lib.parallel(argv) if argv else {"gpus": None}
-        ids = s.get("gpus") or []
-        row = {"server": s["name"], "role": s["role"], "gpus": par.get("gpus"), "source": "running process argv"
-               if argv else "not measured: no argv (no process on the url's port)",
-               "parallel": {k: par.get(k) for k in ("tp", "pp", "dp", "dp_attention")},
-               "identities": ids or "unidentified (the host's GPUs)"}
-        if ids and par.get("gpus") and len(ids) != par["gpus"]:
-            row["note"] = f"spec gpus lists {len(ids)}, the argv gives {par['gpus']}"
-        out.append(row)
-    return out
-
-
-def plan(spec: dict, probe: bool = True, growth_s: float = 10.0) -> dict:
-    """What `profile observe` will do: run dir, processes, GPUs, disk budget, intrusions, installs."""
+def plan(spec: dict) -> dict:
+    """What `profile observe` will do: run dir, processes, intrusions, installs."""
     s = specmod.resolve(spec, specmod.utc_stamp(time.time()))
     ld, rec = s["load"], s["record"]
-    hosts, nodes = probes(s)
-    found, errs = discover(s, nodes) if probe else ({}, {})
     procs = []
     if rec["node_telemetry"] != "off":
-        where = list(hosts) if rec["node_telemetry"] == "host" else list(nodes)
+        where = [x["name"] for x in s["hosts" if rec["node_telemetry"] == "host" else "nodes"]]
         procs += [f"node sampler on {w} (runtime/atom_sysprof_node.py, 1 s, nice 19)" for w in where]
     if rec["scrape"]:
         n = len(s["servers"]) + bool(s["router"] and s["router"].get("metrics"))
         procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every {rec['scrape_interval_s']:g} s")
-    server_nodes = sorted({x["node"] for x in s["servers"]})
     procs += [f"collector on node {n} (SCHED_IDLE; austin {'at ' + rec['austin'] if rec['austin'] else 'off'})"
-              for n in server_nodes]
-    gpus = gpu_rows(s, found)
-    total = sum(r["gpus"] or 0 for r in gpus)
-    disk = []
-    if probe:
-        for n in server_nodes:
-            dirs = [((found.get(x["name"]) or {}).get("spans_dir") or {}).get("path") for x in s["servers"]
-                    if x["node"] == n]
-            path = next((d for d in dirs if d), None) or s["run"]["spans_root"] or None
-            grow = growth_s if path else 0.0
-            path = path or os.path.dirname(nodes[n].run_dir.rstrip("/"))
-            try:
-                d = nodes[n].call("disk", {"path": path, "growth_s": grow}, timeout=120)
-                rate = d.get("growth_bytes_per_s")
-                hours = d.get("hours_to_full")
-                need = None if rate is None else rate * ld["duration_s"] / 2**30
-                disk.append({"node": n, "path": path, "free_gib": d.get("free_gib"), "growth_bytes_per_s": rate,
-                             "hours_to_full": hours, "run_need_gib": None if need is None else round(need, 2),
-                             "fits": None if rate is None else need < (d.get("free_gib") or 0)})
-            except (AgentError, ValueError) as e:
-                disk.append({"node": n, "path": path, "error": str(e)})
+              for n in sorted({x["node"] for x in s["servers"]})]
     intr = ["observers: node sampler (/proc, /sys reads), /metrics scraper (HTTP GET), collectors (SCHED_IDLE)"]
     if rec["austin"]:
         intr.append(f"austin ptrace sampling of armed processes at {rec['rates']}")
+    places = len(s["hosts"]) + len(s["nodes"])
     installs = (["runtime/*.py copied into <run>/runtime (one hook version for the run)"] if s["run"]["shared_fs"] else
-                [f"runtime/*.py installed into <run_dir>/runtime on {len(hosts) + len(nodes)} places (no shared FS)"])
-    return {"run_dir": s["run"]["dir"], "processes": procs, "gpus": gpus, "gpus_total": total, "disk": disk,
-            "intrusions": intr, "installs": installs, "discover_errors": errs,
+                [f"runtime/*.py installed into <run_dir>/runtime on {places} places (no shared FS)"])
+    return {"run_dir": s["run"]["dir"], "processes": procs, "intrusions": intr, "installs": installs,
             "gate": {"confirm": s["gate"]["confirm"], "authority": s["gate"]["authority"]}}
 
 
 def render(p: dict) -> str:
     out = [f"run dir: {p['run_dir']}", "", "starts:"]
     out += [f"  - {x}" for x in p["processes"]]
-    out += ["", f"GPUs: {p['gpus_total']} in all"]
-    for g in p["gpus"]:
-        par = g["parallel"]
-        out.append(f"  - {g['server']} ({g['role']}): {g['gpus'] if g['gpus'] is not None else 'not measured'} "
-                   f"(tp {par.get('tp')} x pp {par.get('pp')} x dp {par.get('dp')}"
-                   f"{', dp attention' if par.get('dp_attention') else ''}; {g['source']}); {g['identities']}"
-                   + (f"; {g['note']}" if g.get("note") else ""))
-    out.append("")
-    for d in p["disk"]:
-        if "error" in d:
-            out.append(f"disk {d['node']}: not measured ({d['error']})")
-        else:
-            rate = d["growth_bytes_per_s"]
-            out.append(f"disk {d['node']} at {d['path']}: {d['free_gib']} GiB free; spans growth "
-                       + (f"{rate} B/s; " if rate is not None else "not measured; ")
-                       + f"hours to full {d['hours_to_full'] if d['hours_to_full'] is not None else 'n/a'}; "
-                       + (f"this run needs about {d['run_need_gib']} GiB" if d["run_need_gib"] is not None else
-                          "this run's need not measured (no spans growth read)"))
     out += ["", "intrusions:"] + [f"  - {x}" for x in p["intrusions"]]
     out += ["", "installs:"] + [f"  - {x}" for x in p["installs"]]
-    for n, e in p["discover_errors"].items():
-        out.append(f"discover on {n}: {e}")
     g = p["gate"]
     out.append("")
     if g["confirm"] == "given":
@@ -167,19 +84,17 @@ def _row(what: str, ok, text: str) -> dict:
     return {"what": what, "ok": ok, "text": text}
 
 
-def check(spec: dict) -> list[dict]:
-    """The read-only preconditions; a row's ok is True, False (refused) or None (not judged, said why)."""
-    s = specmod.resolve(spec, specmod.utc_stamp(time.time()))
-    rec = s["record"]
-    hosts, nodes = probes(s)
+def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: float = 10.0) -> list[dict]:
+    """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused)
+    or None (not judged, said why). The spans dir's growth over ``growth_s`` s sizes the run's disk need."""
+    rec, ld = s["record"], s["load"]
     rows: list[dict] = []
     for n, w in nodes.items():
-        base = w.run_dir if not s["run"]["shared_fs"] else os.path.dirname(w.run_dir.rstrip("/"))
         try:
-            d = w.call("disk", {"path": base}, timeout=120)
+            d = w.call("disk", {"path": w.run_dir}, timeout=120)
             rows.append(_row(f"run dir from {n}", bool(d.get("writable")),
-                             f"{base}: {'writable' if d.get('writable') else 'not writable'}, {d.get('free_gib')} GiB "
-                             "free"))
+                             f"{w.run_dir}: {'writable' if d.get('writable') else 'not writable'}, "
+                             f"{d.get('free_gib')} GiB free"))
         except (AgentError, ValueError) as e:
             rows.append(_row(f"run dir from {n}", False, f"{n} not reachable: {e}"))
     found, errs = discover(s, nodes)
@@ -196,6 +111,13 @@ def check(spec: dict) -> list[dict]:
         ok = kv is None or specmod.ROLES.get(kv, kv) == x["role"]
         rows.append(_row(f"{name} role", ok, f"spec {x['role']}, argv {kv}" + ("" if ok else
                          ": refused (node tags drive every P- and D-keyed view)")))
+        par, ids = f.get("parallel") or {}, x.get("gpus") or []
+        text = (f"{par.get('gpus')} (tp {par.get('tp')} x pp {par.get('pp')} x dp {par.get('dp')}"
+                f"{', dp attention' if par.get('dp_attention') else ''}; running process argv); "
+                f"{ids or 'unidentified (the host GPUs)'}")
+        if ids and par.get("gpus") and len(ids) != par["gpus"]:
+            text += f"; spec gpus lists {len(ids)}, the argv gives {par['gpus']}"
+        rows.append(_row(f"{name} GPUs", True if par.get("gpus") else None, text))
         hook = f.get("hook") or {}
         rows.append(_row(f"{name} hook", True if hook.get("armed") else None,
                          "armed" if hook.get("armed") else f"hook not armed on {name}: process sections not measured "
@@ -223,6 +145,22 @@ def check(spec: dict) -> list[dict]:
             rows.append(_row(f"{name} log", True if lg.get("kind") == "file" else None,
                              f"fd 1 -> {lg.get('path')}" if lg.get("kind") == "file" else
                              f"not measured: no log for {name} (stdout is a {lg.get('kind')}: give log or log_exec)"))
+    for n in sorted({x["node"] for x in s["servers"]}):  # the run's need from the spans dir's growth
+        path = next((p for x in s["servers"] if x["node"] == n and (p := ((found.get(x["name"]) or {}).get(
+            "spans_dir") or {}).get("path"))), None) or s["run"]["spans_root"]
+        if not path:
+            continue
+        try:
+            d = nodes[n].call("disk", {"path": path, "growth_s": growth_s}, timeout=120 + growth_s)
+        except (AgentError, ValueError) as e:
+            rows.append(_row(f"disk {n}", None, f"{path}: not measured ({e})"))
+            continue
+        rate = d.get("growth_bytes_per_s")
+        need = None if rate is None else round(rate * ld["duration_s"] / 2**30, 2)
+        fits = None if need is None else need < (d.get("free_gib") or 0)
+        rows.append(_row(f"disk {n}", True if fits else None, f"{path}: {d.get('free_gib')} GiB free; spans growth "
+                         + ("not measured" if rate is None else f"{rate} B/s, this run needs about {need} GiB")
+                         + f"; hours to full {d.get('hours_to_full') if d.get('hours_to_full') is not None else 'n/a'}"))
     if rec["austin"]:
         for n in sorted({x["node"] for x in s["servers"]}):
             pid = next((found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found), None)
@@ -242,7 +180,6 @@ def check(spec: dict) -> list[dict]:
             rows.append(_row(f"host {h} Python", py >= (3, 10), f"{f.get('python')} ({f.get('python_exe')}): {why}"))
         except (AgentError, ValueError) as e:
             rows.append(_row(f"host {h} Python", False, f"{h} not reachable: {e}"))
-    rows += analysis_rows()
     return rows
 
 

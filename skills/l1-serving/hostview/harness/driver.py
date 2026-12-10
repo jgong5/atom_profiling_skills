@@ -113,6 +113,7 @@ class Driver:
         self.m: dict = read_json(self.root / "run.json") or {}
         self.started_collect: dict[str, bool] = {}  # node -> a collector this driver started and has not stopped
         self.collecting: str | None = None  # the point whose collectors run
+        self.growth_s = 10.0  # the pre-check's wait on the spans dirs' growth
 
     # -- bookkeeping ----------------------------------------------------------------------------------------------
     def say(self, msg: str) -> None:
@@ -209,7 +210,7 @@ class Driver:
             return
         for w in self.places():
             if not w.local or Path(w.run_dir).resolve() != self.root.resolve():
-                w.install([dst / p.name for p in files if p.name != "atom_sysprof_agent.py"])
+                w.install([dst / p.name for p in files])
         self.intrusion("install", f"sysprof runtime into <run_dir>/runtime on {len(self.places())} places", t0)
         self.m["runtime_ready"] = True
 
@@ -683,17 +684,31 @@ class Driver:
         with contextlib.suppress(OSError):
             analyze.write_findings(self.root)
 
+    def precheck(self) -> None:
+        """The read-only pre-check through the installed agents: each row said; a refused row stops the run before
+        any observer starts."""
+        from hostview.harness.plan import check
+
+        rows = check(self.spec, self.hosts, self.nodes, self.growth_s)
+        for r in rows:
+            self.say(f"pre-check [{ {True: 'ok', False: 'REFUSED', None: 'note'}[r['ok']]}] {r['what']}: {r['text']}")
+        refused = [f"{r['what']}: {r['text']}" for r in rows if r["ok"] is False]
+        if refused:
+            raise Stop("pre-check refused: " + "; ".join(refused))
+
     # -- the whole run --------------------------------------------------------------------------------------------
     def setup(self) -> None:
         self.state("setup")
         self.runtime()
+        self.precheck()
         self.facts_and_clocks("start")
         self.observers()
         self.snapshots()
 
-    def observe(self, point: str, aiperf_dir: str | None, wait_s: float) -> int:
+    def observe(self, point: str, aiperf_dir: str | None, wait_s: float, growth_s: float = 10.0) -> int:
         old = signal.signal(signal.SIGTERM, _terminate)
         self.m["status"], rc = "running", 0
+        self.growth_s = growth_s
         self.save()
         try:
             self.setup()

@@ -8,7 +8,7 @@ process.
 
 --cut auto exports the middle 120 s of the point's window in detail (the whole window aggregated), full the whole
 window, A:B those seconds after the window start. trace_processor comes from ATOM_SYSPROF_TP_BIN: the perfetto
-package would download its own, which happens only after the user's consent (``profile check`` offers it).
+package would download its own, which happens only after the user's consent (``profile init`` offers it).
 """
 
 from __future__ import annotations

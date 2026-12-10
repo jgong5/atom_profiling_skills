@@ -12,7 +12,7 @@ argv (``option``, ``flags``). Stdlib only (ATOM is not imported), so the runtime
 2. the servers' own ATOM tree, read from source by the agent's ``atom-root`` (the launch snapshot's
    ``atom_root.defaults``; an entry with ``miss`` is the agent's fallback, not a read);
 3. FALLBACK, ATOM main f8b83d0805's defaults (atom/model_engine/arg_utils.py:190-192, :610-613), the summary
-   SKILL.md prints. atom_sysprof_agent.py keeps the same table; a test holds the two equal.
+   SKILL.md prints; atom_sysprof_agent.py imports it.
 
 ``decode_shape`` applies what ATOM main does to them at run time: ``--enable-tbo all`` rounds the seats down to an
 even bound of min(max_num_seqs, max_num_batched_tokens // (k + 1)) (Config._even_decode_requests) and every capture
