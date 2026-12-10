@@ -2517,7 +2517,8 @@ run. HV17 is cut so that either ruling fits:
 
 - Its local part runs under any ruling: the whole chain (`hostview init`,
   `record` in the background, `l1_report.py`, `analyze`,
-  `l1_timeline.py`, findings, `accept.py l1`, the overview) on this host
+  `l1_timeline.py`, a findings block with `host`, `accept.py l1`, the
+  overview) on this host
   against fake ATOM servers (a stdlib HTTP server serving recorded
   `/metrics` text under a catalog process title, and in span mode the
   same process started with `hostview env`'s environment, arming
@@ -2525,7 +2526,8 @@ run. HV17 is cut so that either ruling fits:
   fake AIPerf (a script writing `aiperf.log`'s phase lines and
   `profile_export.jsonl` over a few seconds), with the node sampler on a
   fake sysfs. It is a test under `tests/l1_serving/`, so the gate runs
-  it; it prints A6's and A7's values on the fake run and A13 holds.
+  it; it asserts A6's and A7's checks on the fake run, and leaves no
+  process or unit behind (A13).
 - If the owner moves A6-A8 to #87: HV17 is the local part only, #87's
   brief gains A6-A8 and the austin, gpuclk and schedstat measurements
   (D86), and #83's A6-A8 are met there.
@@ -2590,7 +2592,7 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | HV14 compare on run directories | HV13 | `compare` on two fixture run directories prints the moved rows; one without `host` reads `not comparable` | 150 | 100 |
 | HV15 overview host part | HV13 | #83 A11 on the fixture run | 150 | 120 |
 | HV16 skill docs and plugin | HV14, HV15 | #83 A1 and A12 pass | 600 | 0 |
-| HV17 live chain | HV16 | the live-chain test passes in the gate and prints A6's and A7's values on the fake run; A13; A6-A8 on a real run only if the owner keeps them on this host (Dependencies) | 100 | 250 |
+| HV17 live chain | HV16 | the live-chain test passes in the gate, asserting A6's and A7's checks on the fake run; A13; A6-A8 on a real run only if the owner keeps them on this host (Dependencies) | 100 | 250 |
 
 **Acceptance trace.**
 
