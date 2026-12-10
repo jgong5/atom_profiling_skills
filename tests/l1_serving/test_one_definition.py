@@ -103,18 +103,19 @@ def pr_trace(tmp_path_factory) -> str:
     return out
 
 
-# track -> (the first source sample's time, the sample a rate ending there would be stamped at): each moved writer
+# track -> its first source sample's time and how far its stamp may be from it (log lines carry whole seconds): each
+# moved writer stamps there, not at the next sample
 FIRST = {
-    "steps/s": sf.TA,  # _emit_rate on the producer's scrape (prefill: the first target of a round)
-    "gpu forward ms/step (tp_rank 0)": sf.TA + 0.05,  # _emit_ratio on decode0's
-    "prefill passes per interval (server.log)": sf.TA,  # per scrape interval
-    "prefill small-pass share (< 16,320 new tok)": sf.TA,
-    "rdma0 tx GB/s": sf.TA,  # the node sampler's NIC rows, 1 s
-    "cpu cores": sf.TA - 1.0,  # the sched rows' rate covers the tick before the row
-    "admission gate closed share gate=kv": sf.TA + 3,  # the 10 s 'Engine 000' summaries
-    "gate closed s per summary gate=kv": sf.TA + 3,
-    "prefix cache evicted blocks/s": sf.TA,  # decode1's 15 s '[Cache Pool]' lines
-    "stranded objects/min (lookup stats)": sf.W0 - 60,  # the producer's per-minute lookup stats
+    "steps/s": (sf.TA, 0.5),  # _emit_rate on the producer's scrape (prefill: the first target of a round)
+    "gpu forward ms/step (tp_rank 0)": (sf.TA + 0.05, 0.5),  # _emit_ratio on decode0's
+    "prefill passes per interval (server.log)": (sf.TA, 0.5),  # per scrape interval
+    "prefill small-pass share (< 16,320 new tok)": (sf.TA, 0.5),
+    "rdma0 tx GB/s": (sf.TA, 0.5),  # the node sampler's NIC rows, 1 s
+    "cpu cores": (sf.TA - 1.0, 0.5),  # the sched rows' rate covers the tick before the row
+    "admission gate closed share gate=kv": (sf.TA + 3, 1.5),  # the 10 s 'Engine 000' summaries
+    "gate closed s per summary gate=kv": (sf.TA + 3, 1.5),
+    "prefix cache evicted blocks/s": (sf.TA, 1.5),  # decode1's 15 s '[Cache Pool]' lines
+    "stranded objects/min (lookup stats)": (sf.W0 - 60, 1.5),  # the producer's per-minute lookup stats
 }
 
 
@@ -123,13 +124,16 @@ def test_one_definition_every_moved_writer_stamps_its_intervals_start(pr_trace, 
 
     tp = _tp(pr_trace)
     try:
-        first = {r["track"]: r["first"] / S for r in _rows(
-            tp, "SELECT t.name AS track, min(c.ts) AS first FROM counter c JOIN process_counter_track t "
-                "ON c.track_id = t.id GROUP BY t.name")}
+        first = {r["track"]: (r["ts"] / S, r["value"]) for r in _rows(
+            tp, "SELECT t.name AS track, c.ts, c.value FROM counter c JOIN process_counter_track t ON c.track_id = t.id "
+                "WHERE c.ts = (SELECT min(x.ts) FROM counter x JOIN process_counter_track y ON x.track_id = y.id "
+                "WHERE y.name = t.name)")}
     finally:
         tp.close()
-    off = {k: round(first[k] - t, 2) for k, t in FIRST.items() if k in first and abs(first[k] - t) > 1.0}
+    off = {k: round(first[k][0] - t, 2) for k, (t, tol) in FIRST.items() if k in first and abs(first[k][0] - t) > tol}
     assert set(FIRST) <= set(first) and not off, off
+    # the first summary's period starts at the first line: its value is the second line's closed seconds
+    assert first["gate closed s per summary gate=kv"][1] == pytest.approx(1.3)
 
 
 def _varying(orig):
