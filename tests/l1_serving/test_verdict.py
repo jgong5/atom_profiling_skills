@@ -409,7 +409,7 @@ def test_aggregated_servers_judge_decode_views_and_no_hand_off(aggregated):
 
 def test_aggregated_nics_are_the_decodes_and_no_p_to_d_bytes(aggregated):
     """An aggregated server's NICs are the AgentX decode rx / tx; its bytes per request are no P->D bytes."""
-    from hostview.cli import _rows, _tp
+    from hostview.query import _rows, _tp
 
     tp = _tp(aggregated[2])
     try:
@@ -635,7 +635,8 @@ def test_p10_without_the_engines_stage_shares_names_the_scale_and_carry():
 
 
 def test_launch_facts_order_and_runtime_rewrites():
-    from hostview import launchfacts as lf
+    import hostview  # noqa: F401 - puts runtime/ on sys.path
+    import launchfacts as lf
 
     f = lf.resolve(["--max-num-seqs=64"], AGENT_ROOT)
     assert f["max_num_seqs"] == {"value": 64, "source": "launch argv --max-num-seqs"}
@@ -653,7 +654,8 @@ def test_launch_facts_order_and_runtime_rewrites():
 
 
 def test_the_fallback_summary_is_the_agents():
-    from hostview import decode_index, launchfacts
+    import launchfacts
+    from hostview import decode_index
 
     spec = importlib.util.spec_from_file_location("sysprof_rt_agent_v", ROOT / "skills/l1-serving/runtime/atom_sysprof_agent.py")
     agent = importlib.util.module_from_spec(spec)
@@ -762,12 +764,12 @@ def cached_unpaired(tmp_path_factory):
 
 
 def _card_rows(trace: str) -> dict:
-    from hostview import cli
+    from hostview import query
 
-    tp = cli._tp(trace)
+    tp = query._tp(trace)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        return {(r["section"], r["item"]): r for r in cli._rows(tp, "SELECT * FROM atom_card")}
+        return {(r["section"], r["item"]): r for r in query._rows(tp, "SELECT * FROM atom_card")}
     finally:
         tp.close()
 

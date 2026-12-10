@@ -87,11 +87,11 @@ def _trace(sp, path, split_reply: bool, tp: bool = False) -> str:
 
 @pytest.fixture(params=[False, True], ids=["inline_reply", "split_reply"])
 def views(request, sp, tp_bin, tmp_path):
-    cli = sp.load("hostview.cli")
-    tp = cli._tp(_trace(sp, tmp_path / "t.pftrace", request.param))
+    query = sp.load("hostview.query")
+    tp = query._tp(_trace(sp, tmp_path / "t.pftrace", request.param))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        yield request.param, lambda sql: cli._rows(tp, sql)
+        yield request.param, lambda sql: query._rows(tp, sql)
     finally:
         tp.close()
 
@@ -149,11 +149,11 @@ def test_pdsend_reads_a_runners_sends(views):
 
 @pytest.fixture
 def tp_views(sp, tp_bin, tmp_path):
-    cli = sp.load("hostview.cli")
-    tp = cli._tp(_trace(sp, tmp_path / "t.pftrace", False, tp=True))
+    query = sp.load("hostview.query")
+    tp = query._tp(_trace(sp, tmp_path / "t.pftrace", False, tp=True))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        yield lambda sql: cli._rows(tp, sql)
+        yield lambda sql: query._rows(tp, sql)
     finally:
         tp.close()
 
@@ -230,13 +230,13 @@ def test_overlay_rows_say_when_no_overlay_names_them(sp, tp_bin, tmp_path, monke
         monkeypatch.setenv("ATOM_SYSPROF_OVERLAY", str(tmp_path / "ov"))
     else:
         monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
-    cli = sp.load("hostview.cli")
-    tp = cli._tp(_loads_trace(sp, tmp_path / "loads.pftrace"))
+    query = sp.load("hostview.query")
+    tp = query._tp(_loads_trace(sp, tmp_path / "loads.pftrace"))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        st = cli._rows(tp, "SELECT part, status, reason FROM atom_storeload_status WHERE part GLOB '*(overlay)'")
-        card = cli._rows(tp, "SELECT value, note FROM atom_card WHERE section = 'Store load' AND item = 'loads sent ahead (overlay)'")
-        lag = cli._rows(tp, "SELECT DISTINCT part FROM _atom_sl_lag WHERE part GLOB 'publish -> start*'")
+        st = query._rows(tp, "SELECT part, status, reason FROM atom_storeload_status WHERE part GLOB '*(overlay)'")
+        card = query._rows(tp, "SELECT value, note FROM atom_card WHERE section = 'Store load' AND item = 'loads sent ahead (overlay)'")
+        lag = query._rows(tp, "SELECT DISTINCT part FROM _atom_sl_lag WHERE part GLOB 'publish -> start*'")
     finally:
         tp.close()
     if overlay:
@@ -274,13 +274,13 @@ def _deployment_trace(sp, path) -> str:
 def test_health_and_the_card_read_the_deployments_nodes(sp, tp_bin, tmp_path):
     """KFD and node memory are a node's: a server key <node>/<server> is its node's, and an aggregated node (S<i>) is
     read too. The card's producer, hand-off and Store sections read not applicable where the deployment has none."""
-    cli = sp.load("hostview.cli")
-    tp = cli._tp(_deployment_trace(sp, tmp_path / "d.pftrace"))
+    query = sp.load("hostview.query")
+    tp = query._tp(_deployment_trace(sp, tmp_path / "d.pftrace"))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.health")
-        rec = cli._rows(tp, "SELECT node, kfd, kfd_sampled_s, memory FROM atom_health_recorded ORDER BY node")
+        rec = query._rows(tp, "SELECT node, kfd, kfd_sampled_s, memory FROM atom_health_recorded ORDER BY node")
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        card = cli._rows(tp, "SELECT section, item, value, note FROM atom_card WHERE section IN ('capacity', "
+        card = query._rows(tp, "SELECT section, item, value, note FROM atom_card WHERE section IN ('capacity', "
                              "'hand-off hold', 'PP head (replay)', 'Store load')")
     finally:
         tp.close()
@@ -295,7 +295,7 @@ def test_health_and_the_card_read_the_deployments_nodes(sp, tp_bin, tmp_path):
 def test_the_hold_names_the_absent_gauge_when_requests_finish(sp, tp_bin, tmp_path):
     """A producer whose scheduler finishes requests but exports neither the deferred-free gauge nor its legs: the
     hold reads not measured naming both metrics, never 'no finished requests'."""
-    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    writer, query = sp.load("hostview.trace.writer"), sp.load("hostview.query")
     w = writer.TraceWriter(str(tmp_path / "h.pftrace"))
     w.clock_identity(T0)
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
@@ -304,10 +304,10 @@ def test_the_hold_names_the_absent_gauge_when_requests_finish(sp, tp_bin, tmp_pa
     for k in range(-1, 12):
         w.counter(tr, T0 + k * S, 20.0)
     w.close()
-    tp = cli._tp(str(tmp_path / "h.pftrace"))
+    tp = query._tp(str(tmp_path / "h.pftrace"))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.hold")
-        (row,) = cli._rows(tp, "SELECT status, reason FROM atom_hold_status "
+        (row,) = query._rows(tp, "SELECT status, reason FROM atom_hold_status "
                                "WHERE part = 'hold per finished request (engine metrics)'")
     finally:
         tp.close()
@@ -318,7 +318,7 @@ def test_the_hold_names_the_absent_gauge_when_requests_finish(sp, tp_bin, tmp_pa
 
 def test_router_health_burst_seconds_need_a_run_queue(sp, tp_bin, tmp_path):
     """No run-queue series (no sched CSV): the router / client health row's run-queue burst seconds read n/a, not 0."""
-    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    writer, query = sp.load("hostview.trace.writer"), sp.load("hostview.query")
     w = writer.TraceWriter(str(tmp_path / "r.pftrace"))
     w.clock_identity(T0)
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
@@ -327,10 +327,10 @@ def test_router_health_burst_seconds_need_a_run_queue(sp, tp_bin, tmp_path):
     for k in range(10):
         w.counter(tr, T0 + k * S, 5.0)
     w.close()
-    tp = cli._tp(str(tmp_path / "r.pftrace"))
+    tp = query._tp(str(tmp_path / "r.pftrace"))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        (row,) = cli._rows(tp, "SELECT note FROM atom_card WHERE section = 'router / client health' AND item GLOB 'window (*'")
+        (row,) = query._rows(tp, "SELECT note FROM atom_card WHERE section = 'router / client health' AND item GLOB 'window (*'")
     finally:
         tp.close()
     assert "run-queue max router / API server / client n/a / n/a / n/a ms (n/a burst s)" in row["note"]
@@ -339,7 +339,7 @@ def test_router_health_burst_seconds_need_a_run_queue(sp, tp_bin, tmp_path):
 def test_the_hold_names_an_absent_finished_rate(sp, tp_bin, tmp_path):
     """A scheduler with the deferred-free gauge but no requests finished/s track: the hold names the absent metric,
     never 'no finished requests in the window'."""
-    writer, cli = sp.load("hostview.trace.writer"), sp.load("hostview.cli")
+    writer, query = sp.load("hostview.trace.writer"), sp.load("hostview.query")
     w = writer.TraceWriter(str(tmp_path / "f.pftrace"))
     w.clock_identity(T0)
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
@@ -348,10 +348,10 @@ def test_the_hold_names_an_absent_finished_rate(sp, tp_bin, tmp_path):
     for k in range(-1, 12):
         w.counter(tr, T0 + k * S, 3.0)
     w.close()
-    tp = cli._tp(str(tmp_path / "f.pftrace"))
+    tp = query._tp(str(tmp_path / "f.pftrace"))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.hold")
-        (row,) = cli._rows(tp, "SELECT status, reason FROM atom_hold_status "
+        (row,) = query._rows(tp, "SELECT status, reason FROM atom_hold_status "
                                "WHERE part = 'hold per finished request (engine metrics)'")
     finally:
         tp.close()

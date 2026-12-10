@@ -94,9 +94,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
+import launchfacts
 from hostview import CONTRACT
 from hostview import coverage as cov
-from hostview import launchfacts
 from hostview.aiperf import LOG, AiperfDir, Record
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, KitRun, Node, RunSource, open_run
 from hostview.trace.writer import TraceWriter, discard, node_pid
@@ -339,7 +339,7 @@ class RunImporter:
         w.slice(lane, _ns(self.t0), _ns(self.win[0]) - _ns(self.t0), "before window (warm-up)")
         args = self.src.point_args(self.point)
         w.slice(lane, _ns(self.win[0]), _ns(self.win[1]) - _ns(self.win[0]), "profiling window", args)
-        from hostview.cli import overlay_problems
+        from hostview.overlay import overlay_problems
 
         if overlay_problems():
             self.sources["overlay"] = "; ".join(overlay_problems())
@@ -373,8 +373,6 @@ class RunImporter:
     def _launches(self, lane: int) -> None:
         """One atom.launch instant per server, router and service: its launch snapshot (argv, filtered env, GPUs,
         log clock), or why there is none."""
-        from hostview.pointsum import server_gpus
-
         for s in self.src.servers():
             snap = self.src.launch(s["name"])
             loc = s.get("log") if isinstance(s.get("log"), dict) else {}
@@ -391,7 +389,7 @@ class RunImporter:
                             log_gmtoff=(snap.get("log_clock") or {}).get("gmtoff", ""))
                 if s["kind"] == "server" and argv:
                     try:
-                        args["server_gpus"] = server_gpus(argv)
+                        args["server_gpus"] = launchfacts.server_gpus(argv)
                     except ValueError:
                         pass
                     args.update(launchfacts.as_args(launchfacts.resolve(argv, snap.get("atom_root"))))
@@ -1639,8 +1637,7 @@ class RunImporter:
         if snap is None:
             return None
         argv = [str(x) for x in snap.get("argv") or []]
-        cfg = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--kv-transfer-config"), "")
-        cfg += "".join(a.partition("=")[2] for a in argv if a.startswith("--kv-transfer-config="))
+        cfg = launchfacts.option(argv, ("--kv-transfer-config",)) or ""
         store = bool((snap.get("env") or {}).get("ATOM_KV_OFFLOAD")) or "mooncake_store" in cfg
         return True if store else None if snap.get("env_partial") else False
 

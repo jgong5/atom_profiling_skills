@@ -41,6 +41,7 @@ import re
 import sys
 from pathlib import Path
 
+import launchfacts
 from hostview.aiperf import AiperfDir
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, SkillRun
 
@@ -82,28 +83,6 @@ def percentile_linear(values: list[float], pct: float) -> float:
     r = (len(v) - 1) * pct / 100
     lo, hi = math.floor(r), math.ceil(r)
     return float(v[lo] + (v[hi] - v[lo]) * (r - lo))
-
-
-def option(argv: list[str], names: tuple[str, ...], default: str | None = None) -> str | None:
-    """A flag's last value, '--flag value' or '--flag=value', '_' read as '-' (ATOM main's benchmark metadata
-    rule)."""
-    out = default
-    for i, a in enumerate(argv):
-        flag, eq, val = a.partition("=")
-        if flag.replace("_", "-") in names:
-            if eq:
-                out = val
-            elif i + 1 < len(argv):
-                out = argv[i + 1]
-    return out
-
-
-def server_gpus(argv: list[str]) -> int:
-    """tp x pp x (dp unless --enable-dp-attention) of one server's argv."""
-    tp = int(option(argv, ("-tp", "--tensor-parallel-size"), "1"))
-    pp = int(option(argv, ("-pp", "--pipeline-parallel-size"), "1"))
-    dp = int(option(argv, ("-dp", "--data-parallel-size"), "1"))
-    return tp * pp * (1 if any(a.replace("_", "-") == "--enable-dp-attention" for a in argv) else dp)
 
 
 def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
@@ -210,7 +189,7 @@ def _gpus(src: SkillRun, out: dict, notes: list[str]) -> None:
             missing.append(s["name"])
             continue
         try:
-            total += server_gpus(argv)
+            total += launchfacts.server_gpus(argv)
         except ValueError:
             missing.append(s["name"])
     if missing:

@@ -31,13 +31,12 @@ import re
 import statistics
 from pathlib import Path
 
+import launchfacts
+from hostview.query import _rows, _tp
+
 FULL_STEP_TOK = 16384.0  # tokens per step when the run dir does not say (older builds)
 BINDING_SHARE = 0.97  # binding stages: reference mean ms/step >= this x the heaviest stage's
 MATCH_DTOK, MATCH_DCTX, MATCH_MIN = 400.0, 40000.0, 3  # the matched check's window and its minimum matches
-
-
-def _rows(tp, sql: str) -> list[dict]:
-    return [dict(r.__dict__) for r in tp.query(sql)]
 
 
 def _include(tp) -> None:
@@ -59,11 +58,9 @@ def token_budget(run: str | None) -> tuple[float | None, str]:
         return None, ""
     snap = src.launch("prefill") if src else None
     argv = [str(x) for x in (snap or {}).get("argv") or []]
-    for i, a in enumerate(argv):
-        v = a.partition("=")[2] if a.startswith("--max-num-batched-tokens=") else (
-            argv[i + 1] if a == "--max-num-batched-tokens" and i + 1 < len(argv) else None)
-        if v and v.isdigit():
-            return float(v), snap["source"]
+    v = launchfacts.parse("max_num_batched_tokens", launchfacts.option(argv, ("--max-num-batched-tokens",)))
+    if v is not None:
+        return float(v), snap["source"]
     if src is not None and src.schema == "kit":
         try:
             m = re.search(r"P_MNBT=(\d+)", (Path(run) / "kit.env").read_text(errors="replace"))
@@ -131,7 +128,6 @@ def _sclk(tp) -> dict[int, float | None]:
 
 
 def _open(path: str):
-    from hostview.cli import _tp
 
     return _tp(path)
 

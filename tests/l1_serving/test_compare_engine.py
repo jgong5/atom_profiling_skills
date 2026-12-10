@@ -96,12 +96,6 @@ def test_node_roles_cover_aggregated_nodes_and_server_keys(sp):
                    "D1-c/decode1": ("D1", "c"), "R-r": ("R", "r")}
 
 
-def test_argv_map(sp):
-    compare = sp.load("hostview.compare")
-    assert compare._argv_map(["x", "--a=1", "--b", "2", "--c", "-tp", "8", "--n", "-1", "y"]) == {
-        "argv[0]": "x", "--a": "1", "--b": "2", "--c": "on", "-tp": "8", "--n": "-1", "argv[1]": "y"}
-
-
 def test_producer_work_rule_says_when_cached_tokens_are_absent(cmp):
     compare, run = cmp
     a, b = run("a"), run("b", cached=False)

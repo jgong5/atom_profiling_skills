@@ -42,6 +42,7 @@ import statistics
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
+from hostview.query import _rows, _tp
 from hostview.stagefit import token_budget
 
 LEDGER_VERSION = 1
@@ -65,10 +66,6 @@ _PASS = re.compile(r"\[\w+ (\d\d):(\d\d):(\d\d)\] Scheduled prefill batch: (\d+)
                    r"\(done: \[([^\]]*)\], new: \[([^\]]*)\]\)")
 _INFLIGHT = re.compile(r"ATOM_PP_MAX_INFLIGHT[ =](\d+)")
 _IPC_READY = "PP IPC sender ready"  # the engine's log line once a stage boundary runs over HIP IPC
-
-
-def _rows(tp, sql: str) -> list[dict]:
-    return [dict(r.__dict__) for r in tp.query(sql)]
 
 
 # -- linear algebra (stdlib) ----------------------------------------------------------------
@@ -495,12 +492,12 @@ _CT = re.compile(r"compacting NUMA node (\d+) did not finish in (\d+) s")
 
 LAUNCHER_GROUPS = {"owners_autosized": ("numa", "free_2m", "planned", "factor", "owners"),
                    "owners_fit": ("numa", "owners", "free_2m"), "owners": ("role", "host", "gib", "planned"),
-                   "host": ("host",)}  # the named groups each overlay pattern needs (cli.overlay_check)
+                   "host": ("host",)}  # the named groups each overlay pattern needs (overlay.overlay_check)
 
 
 def _launcher_patterns() -> dict[str, re.Pattern]:
     """The overlay's Store launcher line patterns (named groups; module docstring), {} without an overlay."""
-    from hostview.cli import overlay_logs
+    from hostview.overlay import overlay_logs
 
     return {k: re.compile(v) for k, v in overlay_logs("capacity").items()}
 
@@ -943,7 +940,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json")
     ap.add_argument("--md")
     args = ap.parse_args(argv)
-    from hostview.cli import _tp
 
     tp = _tp(args.trace)
     try:

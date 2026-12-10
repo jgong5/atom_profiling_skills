@@ -3,15 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """A server's launch facts the verdict reads: its seats (max_num_seqs), its CUDA-graph capture sizes and its token
-budget (max_num_batched_tokens), each with where it came from (stdlib only; ATOM is not imported).
+budget (max_num_batched_tokens), each with where it came from, and its GPU count; the one parser of a server's
+argv (``option``, ``flags``). Stdlib only (ATOM is not imported), so the runtime on the hosts can import it.
 
-``resolve`` takes each fact from the first source that has it (design C5):
+``resolve`` takes each fact from the first source that has it:
 
 1. the server's launch argv (a skill run's launch snapshot, a kit run's env.txt ARGS line);
 2. the servers' own ATOM tree, read from source by the agent's ``atom-root`` (the launch snapshot's
    ``atom_root.defaults``; an entry with ``miss`` is the agent's fallback, not a read);
 3. FALLBACK, ATOM main f8b83d0805's defaults (atom/model_engine/arg_utils.py:190-192, :610-613), the summary
-   SKILL.md prints. runtime/atom_sysprof_agent.py keeps the same table; a test holds the two equal.
+   SKILL.md prints. atom_sysprof_agent.py keeps the same table; a test holds the two equal.
 
 ``decode_shape`` applies what ATOM main does to them at run time: ``--enable-tbo all`` rounds the seats down to an
 even bound of min(max_num_seqs, max_num_batched_tokens // (k + 1)) (Config._even_decode_requests) and every capture
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 
 FALLBACK = {"max_num_seqs": 512, "cudagraph_capture_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 48, 64, 128, 256, 512],
             "max_num_batched_tokens": 16384}
@@ -33,16 +35,56 @@ FLAGS = {"max_num_seqs": "--max-num-seqs", "cudagraph_capture_sizes": "--cudagra
          "max_num_batched_tokens": "--max-num-batched-tokens"}
 
 
+_NUMBER = re.compile(r"-[\d.]+")  # '-1', '-0.5': a value, not a flag
+
+
+def _is_flag(a: str) -> bool:
+    return a.startswith("-") and not _NUMBER.fullmatch(a)
+
+
+def _pairs(argv: list[str], bare: str):
+    """(flag, value) per flag in argv order, '_' in a flag read as '-'; (None, token) per positional. A flag's value is
+    '--flag=value', else the next token when that is not a flag, else ``bare``."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if not _is_flag(a):
+            yield None, a
+        else:
+            flag, eq, val = a.partition("=")
+            if not eq:
+                val = bare
+                if i + 1 < len(argv) and not _is_flag(argv[i + 1]):
+                    val, i = argv[i + 1], i + 1
+            yield flag.replace("_", "-"), val
+        i += 1
+
+
 def option(argv: list[str], names: tuple[str, ...]) -> str | None:
-    """A flag's last value, '--flag value' or '--flag=value', '_' read as '-'; '' for a flag with no value; None
-    when absent."""
+    """The last value of any of ``names`` (spelt with '-'); '' for a flag with no value; None when absent."""
     out = None
-    for i, a in enumerate(argv):
-        flag, eq, val = a.partition("=")
-        if flag.replace("_", "-") in names:
-            nxt = argv[i + 1] if i + 1 < len(argv) else None
-            out = val if eq else nxt if nxt is not None and not nxt.startswith("--") else ""
+    for flag, val in _pairs(argv, ""):
+        if flag in names:
+            out = val
     return out
+
+
+def flags(argv: list[str]) -> dict[str, str]:
+    """The command line as {flag: its last value, 'on' when it has none} and {'argv[<i>]': the i-th positional}."""
+    out, pos = {}, 0
+    for flag, val in _pairs(argv, "on"):
+        if flag is None:
+            flag, pos = f"argv[{pos}]", pos + 1
+        out[flag] = val
+    return out
+
+
+def server_gpus(argv: list[str]) -> int:
+    """tp x pp x (dp unless --enable-dp-attention) of one server's argv (ATOM main's benchmark metadata rule); a size
+    that is not an integer raises ValueError."""
+    tp, pp, dp = (int(option(argv, names) or 1) for names in
+                  (("-tp", "--tensor-parallel-size"), ("-pp", "--pipeline-parallel-size"), ("-dp", "--data-parallel-size")))
+    return tp * pp * (1 if option(argv, ("--enable-dp-attention",)) is not None else dp)
 
 
 def parse(key: str, raw) -> int | list[int] | None:

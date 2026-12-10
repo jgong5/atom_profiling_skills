@@ -45,7 +45,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from hostview.cli import SQL_PKG, _rows, _tp
+from hostview.query import SQL_PKG, _rows, _tp
+from launchfacts import flags
 
 ENGINE = "engine"  # atom_metrics_engine's section
 TOK_GPU = "tok/s/GPU (AIPerf records, InferenceX method)"
@@ -861,25 +862,6 @@ def _env_items(ea: dict, eb: dict, pre: str = "") -> tuple[list[str], list[str]]
     return cfg, inst
 
 
-def _argv_map(argv: list[str]) -> dict[str, str]:
-    """A command line as {flag: value}: '--x=y' and '--x y' alike, a flag alone 'on', positionals 'argv[i]'."""
-    def flag(x: str) -> bool:
-        return x.startswith("-") and not re.fullmatch(r"-[\d.]+", x)
-
-    out, pos, i = {}, 0, 0
-    while i < len(argv):
-        a = argv[i]
-        if flag(a):
-            k, eq, v = a.partition("=")
-            if not eq and i + 1 < len(argv) and not flag(argv[i + 1]):
-                v, i = argv[i + 1], i + 1
-            out[k] = v if eq or v else "on"
-        else:
-            out[f"argv[{pos}]"], pos = a, pos + 1
-        i += 1
-    return out
-
-
 def _snapshot(d: dict) -> tuple[list[str], dict] | None:
     """An atom.launch instant's (argv, env); None when it carries no snapshot (config not read)."""
     if "argv" not in d:
@@ -932,7 +914,7 @@ def _config_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str], list[str]
             snap = _snapshot(skill.norm["launch"][alias[k]])
             if snap is None:
                 continue
-            ma, mb = (_argv_map(kargv[k]), _argv_map(snap[0])) if ka else (_argv_map(snap[0]), _argv_map(kargv[k]))
+            ma, mb = (flags(kargv[k]), flags(snap[0])) if ka else (flags(snap[0]), flags(kargv[k]))
             notes += _env_items(ma, mb, f"{k} argv: ")[0]
         return None, [], notes
     la, lb = a.norm.get("launch") or {}, b.norm.get("launch") or {}
@@ -947,7 +929,7 @@ def _config_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str], list[str]
         if sa is None or sb is None:
             unread.append(f"config not read: no launch snapshot for {name}")
             continue
-        c1 = _env_items(_argv_map(sa[0]), _argv_map(sb[0]), f"{name} argv: ")[0]
+        c1 = _env_items(flags(sa[0]), flags(sb[0]), f"{name} argv: ")[0]
         c2, i2 = _env_items(sa[1], sb[1], f"{name} env: ")
         cfg += c1 + c2
         inst += i2

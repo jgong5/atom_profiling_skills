@@ -41,8 +41,10 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from hostview import CONTRACT, decode_index, launchfacts, source_digest
+import launchfacts
+from hostview import CONTRACT, decode_index, source_digest
 from hostview import coverage as cov
+from hostview.query import _rows, _tp
 from hostview.stagefit import token_budget
 
 VERDICT_VERSION = 6  # the page's rules: bump when a criterion or the role rule changes
@@ -188,10 +190,6 @@ class Verdict:
         return any(n.startswith("S") for n in self.nodes) and not any(n[:1] in "PD" for n in self.nodes)
 
 
-def _rows(tp, sql: str) -> list[dict]:
-    return [dict(r.__dict__) for r in tp.query(sql)]
-
-
 # -- coverage and launch facts --------------------------------------------------------------
 def _instants(tp, name: str) -> list[dict]:
     """The debug args of every slice named ``name`` (instants), one dict each, in trace order."""
@@ -267,8 +265,6 @@ def _read_launch(tp, v: Verdict) -> None:
     keyed) the server's launch facts: name, argv, facts (launchfacts: seats, graph sizes, token budget with their
     sources), GPUs. A skill trace's atom.launch instants; a kit import writes none, so its run dir's env.txt ARGS
     lines (KitRun.launch); a fact no source gives is the fallback summary."""
-    from hostview.pointsum import server_gpus
-
     for a in _instants(tp, "atom.launch"):
         if a.get("kind") != "server" or not a.get("tag"):
             continue
@@ -289,7 +285,7 @@ def _read_launch(tp, v: Verdict) -> None:
         snap = src.launch(name) or {}
         argv = snap.get("argv") or []
         try:
-            gpus = server_gpus(argv) if argv else None
+            gpus = launchfacts.server_gpus(argv) if argv else None
         except ValueError:
             gpus = None
         v.launch[node] = {"name": name, "argv": argv, "gpus": gpus, "snapshot": snap.get("source") or "",
@@ -2374,7 +2370,6 @@ def _try_rows(tp, module: str, queries: dict[str, str]) -> dict:
 
 def _spans_read(path: str) -> dict:
     """A spans trace in its own trace processor (_spans_query)."""
-    from hostview.cli import _tp
 
     tp = _tp(path)
     try:
@@ -2943,7 +2938,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
           stage_ref: str | None = None, decode_ref: str | None = None, held_ok: float | None = None) -> Verdict:
     """One point's verdict; ``ceiling`` None takes the run's own (full-feed rate at F = 1, else the stage fit, else none);
     ``held_ok`` overrides D7's labelled default HELD_OK."""
-    from hostview.cli import _tp, overlay_check, overlay_problems
+    from hostview.overlay import overlay_check, overlay_problems
 
     spans_res: dict = {}
     th = None

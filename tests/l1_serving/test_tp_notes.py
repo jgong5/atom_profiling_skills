@@ -69,12 +69,12 @@ def _build(sp, path) -> tuple[str, list, dict]:
 
 @pytest.fixture
 def notes(sp, tp_bin, tmp_path):
-    cli = sp.load("hostview.cli")
+    query = sp.load("hostview.query")
     path, links, idx = _build(sp, tmp_path / "tp.pftrace")
-    tp = cli._tp(path)
+    tp = query._tp(path)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.tp_summary")
-        yield (lambda sql: cli._rows(tp, sql)), links, idx
+        yield (lambda sql: query._rows(tp, sql)), links, idx
     finally:
         tp.close()
 

@@ -34,6 +34,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from hostview.query import _rows, _tp
+
 MODULE = "atom.sessions"
 AVOIDABLE_COLS = ("requests", "computed", "small_growth", "at_floor", "rebuild_tok", "big_n", "big_tok")
 LEGACY_COLS = ("requests", "computed", "rebuild_tok", "big_n", "big_tok", "rebuild_share", "big_share", "avoidable_share")
@@ -97,16 +99,6 @@ def write_request_trace(records: list[tuple], out: str, window: tuple[int, int],
         w.slice(w.track(run, "run phases"), window[0], window[1] - window[0], "profiling window", {"conc": conc or 0})
         up = w.process(node_pid(510, 1), "client · requests (aiperf, one lane per in-flight slot)", ["role=client"], rank=5)
         return write_request_lanes(w, up, records)
-
-
-def _rows(tp, sql: str) -> list[dict]:
-    return [dict(r.__dict__) for r in tp.query(sql)]
-
-
-def _tp(trace: str):
-    from hostview.cli import _tp as open_tp
-
-    return open_tp(trace)
 
 
 def _meta(tp) -> dict:

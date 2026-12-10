@@ -149,26 +149,26 @@ def test_parity_serve(host):
 
 
 def test_parity_sql_modules(host, monkeypatch):
-    from hostview import cli
+    from hostview import query
 
     monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
     _, trace, _, card, _ = host
-    tp = cli._tp(str(trace))
+    tp = query._tp(str(trace))
     try:
         for module, family in SQL_MODULES.items():
-            sql = (cli.SQL_PKG / f"{module}.sql").read_text()
+            sql = (query.SQL_PKG / f"{module}.sql").read_text()
             tables = re.findall(r"CREATE PERFETTO (?:TABLE|VIEW) (atom_\w+)", sql)
             tp.query(f"INCLUDE PERFETTO MODULE atom.{module}")
-            n = sum(cli._rows(tp, f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in tables)
+            n = sum(query._rows(tp, f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in tables)
             assert tables and (n if family is None else _not_measured(card, family)), (module, n, family)
         tp.query("INCLUDE PERFETTO MODULE atom_overlay.patterns")  # the shipped overlay: its slot, no rows
-        assert cli._rows(tp, "SELECT count(*) AS n FROM atom_overlay_pattern")[0]["n"] == 0
+        assert query._rows(tp, "SELECT count(*) AS n FROM atom_overlay_pattern")[0]["n"] == 0
     finally:
         tp.close()
 
 
 def test_parity_card_sections(host, monkeypatch):
-    from hostview import cli
+    from hostview import query
 
     monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
     _, trace, _, card, _ = host
@@ -176,10 +176,10 @@ def test_parity_card_sections(host, monkeypatch):
         rows = [r for r in card if r["section"] == section]
         assert rows if family is None else _not_measured(card, family), section
         assert not [r for r in rows if r["value"].startswith("not ") and not r["note"]], section
-    tp = cli._tp(str(trace))  # export problems: one row per problem, and the fixture's export has none
+    tp = query._tp(str(trace))  # export problems: one row per problem, and the fixture's export has none
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.base")
-        assert cli._rows(tp, "SELECT count(*) AS n FROM atom_export_problem")[0]["n"] == 0
+        assert query._rows(tp, "SELECT count(*) AS n FROM atom_export_problem")[0]["n"] == 0
     finally:
         tp.close()
     assert not [r for r in card if r["section"] == "export problems"]

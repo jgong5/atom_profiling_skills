@@ -209,15 +209,6 @@ def test_coverage_instants_carry_family_scope_and_key():
     assert cov.device_timer_status("d", set(), False) == "present"
 
 
-@pytest.mark.parametrize("argv,n", [
-    (["-tp", "4", "-dp", "2"], 8), (["-tp", "4", "-dp", "2", "--enable-dp-attention"], 4),
-    (["--tensor-parallel-size=2", "--pipeline_parallel_size", "4"], 8), ([], 1)])
-def test_gpus_per_server_follow_the_argv_rule(argv, n):
-    from hostview.pointsum import server_gpus
-
-    assert server_gpus(argv) == n
-
-
 def test_count_events_splits_request_level_sub_request_and_outside():
     from hostview.pointsum import count_events
 

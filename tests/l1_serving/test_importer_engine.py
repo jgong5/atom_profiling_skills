@@ -124,7 +124,7 @@ def test_feed_rekey_keeps_capacity_and_stagefit_on_a_kit_run(kit_run, tmp_path):
     import os
 
     from hostview import capacity, stagefit
-    from hostview.cli import _rows, _tp
+    from hostview.query import _rows, _tp
     from hostview.legacy.kit_run import import_kit_run
 
     if not os.environ.get("ATOM_SYSPROF_TP_BIN"):
@@ -165,11 +165,11 @@ def test_card_and_compare_on_a_kit_trace(kit_run, tmp_path, sp, tp_bin):
     run, point = kit_run
     out = str(tmp_path / "kit.pftrace")
     import_kit_run(str(run), point, out)
-    cli, compare = sp.load("hostview.cli"), sp.load("hostview.compare")
-    tp = cli._tp(out)
+    query, compare = sp.load("hostview.query"), sp.load("hostview.compare")
+    tp = query._tp(out)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
-        card = {(r["section"], r["item"]): r for r in cli._rows(tp, "SELECT * FROM atom_card")}
+        card = {(r["section"], r["item"]): r for r in query._rows(tp, "SELECT * FROM atom_card")}
     finally:
         tp.close()
     kit_cause = sp.load("hostview.coverage").CAUSE_KIT  # an import-kit trace's coverage: the kit's keep-list

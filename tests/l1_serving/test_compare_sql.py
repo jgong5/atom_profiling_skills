@@ -21,12 +21,12 @@ def _linear(v: list[float], p: float) -> float:
 
 
 def _open(sp, path):
-    cli = sp.load("hostview.cli")
-    tp = cli._tp(path)
+    query = sp.load("hostview.query")
+    tp = query._tp(path)
     tp.query("INCLUDE PERFETTO MODULE atom.card")
     tp.query("INCLUDE PERFETTO MODULE atom.metrics")
     tp.query("INCLUDE PERFETTO MODULE atom.verdict")
-    return tp, (lambda sql: cli._rows(tp, sql))
+    return tp, (lambda sql: query._rows(tp, sql))
 
 
 @pytest.fixture

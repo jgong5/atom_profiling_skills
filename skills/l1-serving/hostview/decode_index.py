@@ -37,7 +37,8 @@ import json
 import re
 import statistics
 
-from hostview.launchfacts import FALLBACK
+from hostview.query import _rows, _tp
+from launchfacts import FALLBACK, flags
 
 MIN_N, MAX_N = 64, 128  # cells inside [MIN_N, MAX_N): see the module doc
 MIN_INTERVALS = 3  # 10 s intervals in a cell, node and reference side alike; peers: in the node's matched cells
@@ -54,10 +55,6 @@ MATCH = tuple(k for k, _ in CONFIG if k != "seats")  # seats cap N; they do not 
 # ATOM's EngineArgs defaults of the flags the verdict reads: an ARGS line without the flag ran them
 DEFAULTS = {"seats": str(FALLBACK["max_num_seqs"]),
             "graph_sizes": "[" + ",".join(map(str, FALLBACK["cudagraph_capture_sizes"])) + "]"}
-
-
-def _rows(tp, sql: str) -> list[dict]:
-    return [dict(r.__dict__) for r in tp.query(sql)]
 
 
 def _cells(tp, min_intervals: int) -> list[dict]:
@@ -78,27 +75,16 @@ def decode_config(run: str | None, node: str) -> dict | None:
         return None
     if not snap or snap.get("argv") is None:
         return None
-    args = "ARGS " + " ".join(str(x) for x in snap["argv"])
-    flags = {}
-    for part in re.split(r"\s+--(?=[A-Za-z])", args)[1:]:  # a value runs to the next flag: lists and JSON keep spaces
-        name, val = (re.split(r"[ =]", part.strip(), maxsplit=1) + [""])[:2]
-        flags[name.replace("_", "-")] = val.strip() or "on"
-    return {k: flags.get(f, DEFAULTS.get(k)) for k, f in CONFIG}
+    return config_from_argv([str(x) for x in snap["argv"]])
 
 
 def config_from_argv(argv: list[str], facts: dict | None = None) -> dict:
-    """decode_config from a launch argv (a skill run's atom.launch): each CONFIG flag as launched, "on" for a flag
-    without a value; seats and graph sizes from ``facts`` (launchfacts.resolve) when the argv lacks them."""
-    flags: dict[str, str] = {}
-    for i, a in enumerate(argv):
-        if not a.startswith("--"):
-            continue
-        name, eq, val = a[2:].partition("=")
-        nxt = argv[i + 1] if i + 1 < len(argv) else None
-        flags[name.replace("_", "-")] = val if eq else nxt if nxt is not None and not nxt.startswith("--") else "on"
-    out = {k: flags.get(f, DEFAULTS.get(k)) for k, f in CONFIG}
+    """A decode's config from its launch argv: each CONFIG flag as launched, "on" for a flag without a value, else
+    DEFAULTS or None; seats and graph sizes from ``facts`` (launchfacts.resolve) when the argv lacks them."""
+    given = flags(argv)
+    out = {k: given.get(f"--{f}", DEFAULTS.get(k)) for k, f in CONFIG}
     for k, fact in (("seats", "max_num_seqs"), ("graph_sizes", "cudagraph_capture_sizes")):
-        if dict(CONFIG)[k] not in flags and (facts or {}).get(fact):
+        if f"--{dict(CONFIG)[k]}" not in given and (facts or {}).get(fact):
             v = facts[fact]["value"]
             out[k] = "[" + ",".join(map(str, v)) + "]" if isinstance(v, list) else str(v)
     return out
@@ -211,7 +197,6 @@ def _slope(bins_: list[dict]) -> float:
 def build_reference(traces: list[str]) -> dict:
     """Pool every trace's decode cells into per-bin medians and record the decodes' config (JSON-able; see the
     module doc)."""
-    from hostview.cli import _tp
 
     sources, cells = [], []
     for i, trace in enumerate(traces):

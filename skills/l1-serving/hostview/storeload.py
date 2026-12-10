@@ -58,12 +58,12 @@ _FIELDS = {
     "unpack_ms": ("unpack", float),
     "total_ms": ("total", float),
 }
-FIELD_TYPES = {"int": int, "float": float, "str": str}  # an overlay field's type names (cli.overlay_check)
+FIELD_TYPES = {"int": int, "float": float, "str": str}  # an overlay field's type names (overlay.overlay_check)
 
 
 def fields() -> dict[str, tuple[str, type]]:
     """The line fields read: the public ones and the overlay's (module "storeload")."""
-    from hostview.cli import overlay_logs
+    from hostview.overlay import overlay_logs
 
     extra = {k: (v[0], FIELD_TYPES[v[1]]) for k, v in overlay_logs("storeload").get("fields", {}).items()}
     return {**_FIELDS, **extra}
