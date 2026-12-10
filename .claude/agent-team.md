@@ -1,7 +1,7 @@
 ---
 repo: jgong5/atom_profiling_skills
 integration_branch: main
-gate_task: python3 -m pytest tests -q
+gate_task: python3 tools/gate.py
 design_entry: docs/README.md
 remote: origin
 ---
