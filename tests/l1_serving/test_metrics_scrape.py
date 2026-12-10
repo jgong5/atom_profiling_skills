@@ -40,6 +40,9 @@ atom:request_queue_time_seconds_count 5
 atom:time_to_first_token_seconds_bucket{le="1.0"} 5
 atom:time_to_first_token_seconds_sum 2.5
 atom:time_to_first_token_seconds_count 5
+atom:inter_token_latency_seconds_bucket{le="0.02"} 9
+atom:decode_batch_size_bucket{le="8.0"} 2
+atom:decode_batch_size_count 2
 atom:prompt_tokens_created 1.7e9
 atom:itl_summary{quantile="0.9"} 0.02
 atom:itl_summary_sum 1.0
@@ -68,18 +71,22 @@ def test_keep_list_per_kind():
     assert got == {
         'atom:requests_running{engine="0"}': 3.0,
         'atom:prompt_tokens_total{engine="0"}': 1000.0,
-        'atom:request_queue_time_seconds_bucket{le="0.1"}': 4.0,  # one of the three bucket families
+        'atom:request_queue_time_seconds_bucket{le="0.1"}': 4.0,  # one of the bucket families
         'atom:request_queue_time_seconds_bucket{le="+Inf"}': 5.0,
         "atom:request_queue_time_seconds_sum": 0.7,
         "atom:request_queue_time_seconds_count": 5.0,
-        "atom:time_to_first_token_seconds_sum": 2.5,  # its buckets are not kept
+        'atom:time_to_first_token_seconds_bucket{le="1.0"}': 5.0,  # the p90 series L1 reads keep their buckets
+        "atom:time_to_first_token_seconds_sum": 2.5,
         "atom:time_to_first_token_seconds_count": 5.0,
+        'atom:inter_token_latency_seconds_bucket{le="0.02"}': 9.0,
+        "atom:decode_batch_size_count": 2.0,  # its buckets are not kept
         "atom:itl_summary_sum": 1.0,  # a summary's quantiles are not kept
         'atom:pd_kv_transfer_seconds_count{outcome="ok"}': 7.0,  # a sample timestamp is tolerated
         'atom:pd_kv_transfer_seconds_bucket{outcome="ok",le="0.5"}': 6.0,
     }
     assert metrics.parse(ROUTER_TEXT, "router") == {
         'mesh_router_requests_total{route="/v1/chat/completions"}': 42.0,
+        'mesh_router_ttft_seconds_bucket{le="1"}': 3.0,
         "mesh_router_ttft_seconds_sum": 1.5,
         "mesh_router_ttft_seconds_count": 3.0,
         "atom:unrelated_on_router": 1.0,

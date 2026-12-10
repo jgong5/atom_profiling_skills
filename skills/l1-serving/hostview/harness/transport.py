@@ -9,7 +9,7 @@ The skill names no ssh or docker: a prefix is whatever the user's site uses (``[
 hands the argv to a remote shell and a docker one does not, so every argv item is checked against SAFE_ARG and any
 other value (a server argv, a URL with a query, a regex) goes to the agent as one JSON object on stdin. Before the run
 dir exists (plan, check, init), the agent runs from stdin (``python3 -I -``), its options on the argv; nothing is
-written on the far side. The clock offset keeps D9's method: one session, a stamp loop, the smallest-RTT stamp of ten.
+written on the far side. The clock offset uses one session, a stamp loop, and the smallest-RTT stamp of ten.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ class Where:
         return out
 
     def clock(self, timeout: float = 60.0) -> dict:
-        """This place's clock minus the driver's: the stamp loop through the prefix (D9), a clock_offset row."""
+        """This place's clock minus the driver's: the stamp loop through the prefix, a clock_offset row."""
         if self.local:
             return {"host": self.label, "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"}
         session = subprocess.Popen(self.argv("stamp-loop"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -190,18 +190,24 @@ class Where:
         """<run_dir>/<subtree>... behind the prefix, unpacked into ``dest`` (regular files only)."""
         p = subprocess.Popen(self.argv("pack", *subtrees), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         late = _Deadline(p, timeout)
+        errs = []  # stderr is read alongside stdout: either pipe filling up while the other is read cannot stall it
+        reader = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
+        reader.start()
         try:
             with tarfile.open(fileobj=p.stdout, mode="r|*") as tf:
                 tf.extractall(dest, filter="data")
+            p.stdout.read()  # the end padding after the archive: the agent blocks writing it until it is read
         except tarfile.TarError as e:
             p.kill()
             p.wait()
+            reader.join()
             late.cancel()
             if late.fired:
                 raise AgentError(f"{self.label}: pack {subtrees}: no answer in {timeout:g} s") from None
-            raise AgentError(f"{self.label}: pack: {e}: {p.stderr.read().decode(errors='replace')[-500:]}") from None
-        err = p.stderr.read().decode(errors="replace")
+            raise AgentError(f"{self.label}: pack: {e}: {errs[0].decode(errors='replace')[-500:]}") from None
         p.wait()
+        reader.join()
+        err = errs[0].decode(errors="replace")
         late.cancel()
         if late.fired:
             raise AgentError(f"{self.label}: pack {subtrees}: no answer in {timeout:g} s")

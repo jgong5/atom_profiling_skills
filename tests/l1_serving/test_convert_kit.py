@@ -169,7 +169,7 @@ def test_cut_and_keep_rewrite_the_scrape_from_both_files(kit_run, tmp_path, monk
     assert {"t": kf.W0 + 5.1, "target": "decode0", "error": "timed out"} in rows
     tj = SkillRun(out).targets_json()
     assert (tj["store1"]["kind"], tj["store1"]["node"], tj["store0"]["kind"]) == ("mooncake", "P", "mooncake")
-    assert tj["prefill"]["keep"] == "kit; then atom.sysprof.keep/1 (convert-kit --keep)"
+    assert tj["prefill"]["keep"] == "kit; then atom.sysprof.keep/2 (convert-kit --keep)"
     how = SkillRun(out).manifest["converted_from"]["scrape"]
     assert how.startswith("rewritten: read ") and "torn 1" in how and "series dropped 4" in how
 
@@ -224,7 +224,7 @@ def test_the_keep_list_comes_with_the_package(tmp_path):
     r = subprocess.run([sys.executable, "-I", "-c", code, str(away)], capture_output=True, text=True,
                        timeout=60)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.split() == ["atom.sysprof.keep/1", "True", "True"]
+    assert r.stdout.split() == ["atom.sysprof.keep/2", "True", "True"]
 
 
 def test_the_converted_run_imports_as_the_kit_run(kit_run, tmp_path, monkeypatch):

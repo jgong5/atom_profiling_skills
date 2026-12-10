@@ -127,17 +127,12 @@ def _sclk(tp) -> dict[int, float | None]:
     return {r["stage"]: r["sclk_active"] for r in _rows(tp, "SELECT stage, sclk_active FROM atom_sf_stage")}
 
 
-def _open(path: str):
-
-    return _tp(path)
-
-
 def fit_reference(traces: list[str], labels: list[str] | None = None) -> dict:
     """Fit every stage (and the binding stages' mean) on the traces' pooled ok intervals.
     The result is the JSON ``ratio`` takes (``load_reference``)."""
     runs, pooled = [], []
     for i, path in enumerate(traces):
-        tp = _open(path)
+        tp = _tp(path)
         try:
             ident = identity(tp)
             ivs = [x for x in intervals(tp) if x["ctx_step"] is not None]
@@ -314,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     ref = load_reference(args.ref)
     for path, label in zip(paths, labels):
-        tp = _open(path)
+        tp = _tp(path)
         try:
             r = ratio(tp, ref)
         finally:
