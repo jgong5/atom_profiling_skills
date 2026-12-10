@@ -326,6 +326,8 @@ class Page(HTMLParser):
             self.refused.append(f"unparsed at end of file {self.rawdata[:40]!r}")
             self.rawdata = ""  # so html.parser 3.12.12 and later do not pass it on as data
         super().close()
+        if self.rawdata:  # html.parser before 3.12.12 can open a <style> in super().close() itself
+            self.refused.append(f"unparsed at end of file {self.rawdata[:40]!r}")
         if self._t:  # an element open at end of file still shows its text
             self.texts.append(tuple(self._t[:2]))
 
