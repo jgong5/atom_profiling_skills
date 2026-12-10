@@ -445,7 +445,9 @@ modes differ (...)`: the phases are not the same work across send modes.
 `verdict.md` / `verdict.json`: the limiting role (producer, decode or the
 P->D hand-off), every criterion (producer P*, decode D*, system S*,
 validity V*) with its value, target, status and an estimated tok/s gain,
-failing criteria ranked by gain, and the TTFT split.
+failing criteria ranked by gain, and the TTFT split. Each criterion's
+group, role, inputs, flags, lever and gain model are one row of
+`hostview/criteria.py: CRITERIA`, in the page's order.
 
 - **Producer ceiling.** Read from the run unless `--ceiling` is given: the
   capacity ledger's C when every stage's pass-time fit is good, else its

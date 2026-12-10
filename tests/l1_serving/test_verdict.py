@@ -706,7 +706,7 @@ def test_the_spare_s_gpu_split_comes_from_the_launch():
         v.nodes, v.binding_role, v.launch = ["D0-b", "P-a"], "decode", launch
         v.producer = {"stages": [{"F": 0.9}], "binding_stage": 0, "step_ratio": 1.0}
         v.decode = [{"node": "D0-b"}]
-        v.criteria = [verdict.Criterion("S9", "system", "producer spare", 0.3, "<= 0.15", False, "-", "M")]
+        v.criteria = [verdict.Criterion("S9", "producer spare", 0.3, "<= 0.15", False, "-", "M")]
         verdict._gains(v, {"infx": {"tok_s_gpu": 100.0}}, None)
         return v.criteria[0]
 
@@ -855,7 +855,7 @@ def test_d4_takes_the_engine_and_its_workers_from_the_decode_spans():
 
     v = _bare(verdict)
     v.decode = [{"node": "D0-a", "gap_ms": None, "fwd_why": "not measured", "device_not_compute": False}]
-    v.criteria.append(verdict.Criterion("D4", "decode", "D0-a", None, "", None, "", "n/a"))
+    v.criteria.append(verdict.Criterion("D4", "D0-a", None, "", None, "", "n/a"))
     split = [{"node": "D0-a", "role": "engine", "steps": 1000, "step_mean_ms": 20.0, "utid": 1, "host": 0.1,
               "step_untracked": 0.0, "gc": 0.0},
              {"node": "D0-a", "role": "model_worker", "steps": 1000, "compute_wait": 0.6, "idle": 0.2, "host": 0.1,

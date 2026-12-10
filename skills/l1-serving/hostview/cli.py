@@ -375,7 +375,8 @@ def main(argv: list[str] | None = None) -> int:
                                         "(default: $ATOM_SYSPROF_DECODE_REF)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_compare)
-    p = sub.add_parser("verdict", help="is the point bound by GPU compute alone: verdict.md + verdict.json")
+    p = sub.add_parser("verdict", help="is the point bound by GPU compute alone: verdict.md + verdict.json; each "
+                                       "criterion is one row of hostview/criteria.py: CRITERIA")
     p.add_argument("trace")
     p.add_argument("-o", "--out-dir", required=True)
     p.add_argument("--ceiling", type=float, default=None,
