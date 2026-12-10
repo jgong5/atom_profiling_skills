@@ -735,7 +735,7 @@ class Driver:
         """The read-only pre-check through the installed agents: each row said; the rows it fills join spec.toml and
         run.json, each noted; a refused row stops the run before any observer starts."""
         names, router = {x["name"] for x in self.spec["servers"]}, self.spec["router"]
-        rows = check(self.spec, self.hosts, self.nodes, self.growth_s)
+        rows, seen = check(self.spec, self.hosts, self.nodes, self.growth_s)
         for r in rows:
             self.say(f"pre-check [{ {True: 'ok', False: 'REFUSED', None: 'note'}[r['ok']]}] {r['what']}: {r['text']}")
         new = [x for x in self.spec["servers"] if x["name"] not in names]
@@ -749,8 +749,10 @@ class Driver:
             for n in self.m["nodes"]:
                 n["tag"] = tags[n["name"]]
             for x in [*new, *([new_router] if new_router else [])]:
+                also = seen[x["name"]]
                 self.note(f"pre-check: {x['name']} found on node {x['node']}, which has no [[server]] row: recorded "
-                          f"at {x['url']}")
+                          f"at {x['url']}" + (f"; node {', '.join(also)} of the same pid namespace saw it too, and "
+                                              f"/proc cannot tell which node runs it" if also else ""))
             self.save()
         refused = [f"{r['what']}: {r['text']}" for r in rows if r["ok"] is False]
         if refused:
@@ -848,8 +850,9 @@ def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict
     """Each server's (and the router's) discovered process by its URL port; errors per node; per node, the servers
     and routers found there that no row names (a process a row names through another node of the same pid namespace
     is named). A process several nodes of one pid namespace see goes to one node only, since the shared /proc cannot
-    tell which runs it: the first node without a [[server]] row, else the first node."""
-    out, errs, disc, named = {}, {}, {}, set()
+    tell which runs it: the first node without a [[server]] row, else the first node; its ``seen_from`` lists the
+    other nodes that saw it."""
+    out, errs, disc, named, listed = {}, {}, {}, set(), {}
     for n, w in nodes.items():
         try:
             disc[n] = w.call("discover", {"title_prefix": spec["record"]["title_prefix"]}, timeout=120)
@@ -875,9 +878,11 @@ def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict
         for k, procs in unnamed[n].items():
             for x in d.get(k, []):
                 key = (d.get("hostname"), d.get("pid_ns_inode"), x.get("pid"))
-                if key not in named:  # a process seen from several nodes of one pid namespace is listed once
-                    named.add(key)
-                    procs.append({**x, "pid_ns": d.get("pid_ns")})
+                if key in listed:  # a process seen from several nodes of one pid namespace is listed once
+                    listed[key]["seen_from"].append(n)
+                elif key not in named:
+                    listed[key] = {**x, "pid_ns": d.get("pid_ns"), "seen_from": []}
+                    procs.append(listed[key])
     return out, errs, unnamed
 
 
@@ -901,11 +906,12 @@ def draft_rows(found: dict, node: str, addr: str, taken: set[str]) -> tuple[list
     return servers, routers
 
 
-def fill(s: dict, found: dict[str, dict], unnamed: dict[str, dict]) -> list[dict]:
+def fill(s: dict, found: dict[str, dict], unnamed: dict[str, dict]) -> tuple[list[dict], dict[str, list[str]]]:
     """The servers and routers no row names. On a node with no [[server]] row each server, and the first router when
     the spec has no [router], joins ``s`` and ``found`` as a written row; every other one is a note row giving its
-    drafted row. The URL host is 127.0.0.1 on a host with no exec prefix, else the host's name."""
-    rows, taken = [], {x["name"] for x in [*s["servers"], *s["services"]]}
+    drafted row. The URL host is 127.0.0.1 on a host with no exec prefix, else the host's name. Also returns, per
+    written row's name, the other nodes that saw its process."""
+    rows, taken, seen = [], {x["name"] for x in [*s["servers"], *s["services"]]}, {}
     written, prefix = {x["node"] for x in s["servers"]}, {h["name"]: h["exec"] for h in s["hosts"]}
     for nd in s["nodes"]:
         n, u = nd["name"], unnamed.get(nd["name"]) or {}
@@ -913,17 +919,17 @@ def fill(s: dict, found: dict[str, dict], unnamed: dict[str, dict]) -> list[dict
         for row, proc in zip(servers, u.get("servers", [])):
             if n not in written:
                 s["servers"].append(row)
-                found[row["name"]] = proc
+                found[row["name"]], seen[row["name"]] = proc, proc["seen_from"]
             else:
                 rows.append(_row(f"{row['name']} not recorded", None, f"found on node {n}, whose [[server]] rows do "
                                  f"not name it: to record it add the [[server]] row {json.dumps(row)}"))
-        for row in routers:
+        for row, proc in zip(routers, u.get("routers", [])):
             if n not in written and s["router"] is None:
-                s["router"] = {"name": "router", **row}
+                s["router"], seen["router"] = {"name": "router", **row}, proc["seen_from"]
             else:
                 rows.append(_row(f"router on {n} not recorded", None, f"no row names it: to record it give the "
                                  f"[router] row {json.dumps(row)}"))
-    return rows
+    return rows, seen
 
 
 def plan(s: dict) -> dict:
@@ -971,10 +977,12 @@ def _row(what: str, ok, text: str) -> dict:
     return {"what": what, "ok": ok, "text": text}
 
 
-def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: float = 10.0) -> list[dict]:
+def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
+          growth_s: float = 10.0) -> tuple[list[dict], dict[str, list[str]]]:
     """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused:
     the run cannot go on) or None (a note, said why). The servers and router ``fill`` adds to ``s`` are checked as
-    written rows. The spans dir's growth over ``growth_s`` s sizes the run's disk need."""
+    written rows; with the rows it returns ``fill``'s other nodes per added row. The spans dir's growth over
+    ``growth_s`` s sizes the run's disk need."""
     rec, ld = s["record"], s["load"]
     rows: list[dict] = []
     for n, w in nodes.items():
@@ -988,7 +996,8 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
     found, errs, unnamed = discover(s, nodes)
     for n, e in errs.items():
         rows.append(_row(f"discover {n}", None, e))
-    rows += fill(s, found, unnamed)
+    filled, seen = fill(s, found, unnamed)
+    rows += filled
     for x in s["servers"]:
         name = x["name"]
         f = found.get(name)
@@ -1074,7 +1083,7 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
                              "not measured: no GPU found (sysfs drm and KFD topology)"))
         except (AgentError, ValueError) as e:
             rows.append(_row(f"host {h} Python", False, f"{h} not reachable: {e}"))
-    return rows
+    return rows, seen
 
 
 def analysis_rows() -> list[dict]:

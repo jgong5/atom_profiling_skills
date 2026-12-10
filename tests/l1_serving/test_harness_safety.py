@@ -210,6 +210,7 @@ def test_remote_discovery_fills_a_node_without_rows_and_notes_the_rest(H, env, c
     assert m["router"]["metrics"] == "http://B:29000/metrics"
     for name, url in (("prefill", "http://B:8001"), ("decode1", "http://B:8002"), ("router", "http://B:30000")):
         assert any(f"{name} found on node N1" in x and url in x for x in m["notes"]), name
+    assert not any("N0" in x for x in m["notes"] if "found on node N1" in x)  # N0 saw other pids
     for name in ("prefill", "decode1"):
         assert f"pre-check [ok] {name} hook: armed" in out and f"pre-check [ok] {name} GPUs: 1" in out
     assert {n["name"]: n["tag"] for n in m["nodes"]} == {"N0": "S0", "N1": "P"}
@@ -238,9 +239,9 @@ def test_remote_discovery_leaves_out_a_process_another_node_names(H, env):
     assert [x["name"] for x in rj(dr.root / "run.json")["servers"]] == ["srv"]
 
 
-def _shared_ns(H, env, servers, procs):
+def _shared_ns(H, env, servers, procs, routers=()):
     """N0@A and N1@B, both behind an exec prefix, read one pid namespace (the simulated hosts)."""
-    seen = {"hostname": "h", "pid_ns_inode": 7, "servers": procs, "routers": []}
+    seen = {"hostname": "h", "pid_ns_inode": 7, "servers": procs, "routers": list(routers)}
     dr = driver(H, env, hosts=[{"name": "A", "exec": ["ssh", "A"]}, {"name": "B", "exec": ["ssh", "B"]}],
                 nodes=[{"name": "N0", "host": "A"}, {"name": "N1", "host": "B"}], servers=servers,
                 load={"url": "http://A:8001", "node": "N0"})
@@ -253,10 +254,19 @@ def _shared_ns(H, env, servers, procs):
 
 def test_remote_discovery_fills_a_process_two_bare_nodes_share_once(H, env):
     m = _shared_ns(H, env, [], [_server(20, 8001, "prefill"), _server(21, 8002, "decode")])
-    # /proc cannot tell which node runs it: the first node without a row takes it
+    # /proc cannot tell which node runs it: the first node without a row takes it, and its note names the other
     assert [(x["name"], x["node"], x["url"]) for x in m["servers"]] == [("prefill", "N0", "http://A:8001"),
                                                                          ("decode0", "N0", "http://A:8002")]
     assert {n["name"]: n["tag"] for n in m["nodes"]} == {"N0": "P", "N1": "N1"}
+    for name in ("prefill", "decode0"):
+        assert any(f"{name} found on node N0" in x and "node N1 of the same pid namespace" in x
+                   for x in m["notes"]), name
+
+
+def test_remote_discovery_fills_a_shared_router_once(H, env):
+    m = _shared_ns(H, env, [], [], [{"pid": 22, "port": 30000, "prometheus_port": 29000}])
+    assert m["router"]["node"] == "N0"
+    assert any("router found on node N0" in x and "node N1 of the same pid namespace" in x for x in m["notes"])
 
 
 def test_remote_discovery_fills_a_shared_process_on_the_bare_node(H, env, capsys):
@@ -266,6 +276,7 @@ def test_remote_discovery_fills_a_shared_process_on_the_bare_node(H, env, capsys
     assert [(x["name"], x["node"], x["url"]) for x in m["servers"]] == [("srv", "N0", "http://A:8001"),
                                                                          ("decode0", "N1", "http://B:8002")]
     assert "not recorded" not in capsys.readouterr().out
+    assert any("decode0 found on node N1" in x and "node N0 of the same pid namespace" in x for x in m["notes"])
 
 
 # -- the run directory SkillRun reads --------------------------------------------------------------------------------
