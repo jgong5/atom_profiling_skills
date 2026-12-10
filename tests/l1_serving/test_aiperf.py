@@ -178,17 +178,25 @@ def test_client_health_writes_no_zeros_for_what_it_could_not_parse(kit_run, tmp_
 
 
 def test_the_source_digest_covers_the_shared_aiperf_log(tmp_path):
+    _digest_moves_with(tmp_path, "shared/aiperf_log.py")
+
+
+def test_the_source_digest_covers_the_runtime_launch_facts(tmp_path):
+    _digest_moves_with(tmp_path, "skills/l1-serving/runtime/launchfacts.py")
+
+
+def _digest_moves_with(tmp_path, edited):
     import shutil
     from pathlib import Path
 
     from hostview import source_digest
 
     root = Path(__file__).resolve().parents[2]
-    away = tmp_path / "skills" / "l1-serving" / "hostview"  # the repository's layout
-    shutil.copytree(root / "skills" / "l1-serving" / "hostview", away, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(root / "shared", tmp_path / "shared", ignore=shutil.ignore_patterns("__pycache__"))
+    for d in ("skills/l1-serving/hostview", "skills/l1-serving/runtime", "shared"):  # the repository's layout
+        shutil.copytree(root / d, tmp_path / d, ignore=shutil.ignore_patterns("__pycache__"))
+    away = tmp_path / "skills" / "l1-serving" / "hostview"
     before = source_digest(away)
     assert before == source_digest()
-    with open(tmp_path / "shared" / "aiperf_log.py", "a") as f:
+    with open(tmp_path / edited, "a") as f:
         f.write("\n")
     assert source_digest(away) != before
