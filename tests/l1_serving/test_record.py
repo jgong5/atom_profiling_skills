@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import harness_fixture as hf
@@ -41,10 +42,13 @@ def test_record_in_the_background_writes_the_host_layout(tmp_path):
         assert r.returncode == 3 and "--confirm" in r.stderr and not run.exists()  # no consent: nothing created
         rec = subprocess.Popen([*record, "--confirm", "--wait-s", "120", "--growth-s", "0.5"], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        state, end = run / "host" / "state.json", time.monotonic() + 120
+        while not (state.exists() and "aiperf_started" in rj(state)):  # the recorder waits for the user's AIPerf
+            assert rec.poll() is None and time.monotonic() < end, "the recorder never waited for AIPerf"
+            time.sleep(0.1)
         aiperf = subprocess.Popen([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
                                    "--benchmark-duration", "2", "--output-artifact-dir", str(adir)],
-                                  env=dict(os.environ, FAKE_AIPERF_DELAY="6"), stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         assert rec.wait(timeout=240) == 0, (run / "host" / "record.log").read_text()  # it ends by itself
         assert aiperf.wait(timeout=60) == 0
     finally:
