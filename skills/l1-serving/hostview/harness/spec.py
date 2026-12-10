@@ -7,8 +7,9 @@ which exec prefixes. Stdlib only.
 
 ``load(path)`` returns the spec as plain dicts with every default filled in, or raises SpecError listing each problem.
 Tables: [run] [gate] [record] [load], arrays [[host]] [[node]] [[server]] [[service]], one [router]. Unknown keys
-are refused, so a typo never runs as a default. ``resolve`` sets the run dir ``hostview record`` was given as each
-host's and node's default run dir. ``dump`` writes a spec back as TOML (``hostview init`` and the recording's copy).
+are refused, so a typo never runs as a default. A [[host]] or [[node]] ``run_dir`` names the directory that holds
+that place's recordings, as the place sees it, with or without a shared file system; ``resolve`` gives each recording
+its own directory there. ``dump`` writes a spec back as TOML (``hostview init`` and the recording's copy).
 """
 
 from __future__ import annotations
@@ -242,13 +243,15 @@ def load(path: str | Path) -> dict:
 
 
 def resolve(spec: dict, run_dir: str | Path, base: str | Path | None = None) -> dict:
-    """A copy whose hosts and nodes without a run dir of their own take ``run_dir``; every run dir is made absolute
-    against ``base`` (the working directory)."""
+    """A copy for the recording into ``run_dir``: a host or node with a run dir of its own (or its host's) records
+    into ``<that dir>/<name of run_dir>``, one without into ``run_dir``. Every run dir is made absolute against
+    ``base`` (the working directory). Not idempotent: the recording's resolved copy is used as written."""
     s = copy.deepcopy(spec)
     base = Path(base or os.getcwd())
+    name = Path(base, run_dir).resolve().name
     for rows in (s["hosts"], s["nodes"]):
         for r in rows:
-            r["run_dir"] = str(base / r.get("run_dir", run_dir))
+            r["run_dir"] = str(base / r["run_dir"] / name if "run_dir" in r else base / run_dir)
     return s
 
 

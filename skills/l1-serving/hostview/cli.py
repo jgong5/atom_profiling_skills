@@ -186,13 +186,16 @@ def _driver_for(root: Path, spec_path: str | None):
     if m is None:
         raise SystemExit(f"{root}: no run.json")
     sp = spec_path or m.get("spec_path")
-    if not sp or not Path(sp).exists():
+    stand_in = not sp or not Path(sp).exists()
+    if stand_in:
         sp = str(root / "spec.toml")
         print(f"the original spec is gone: {sp} stands in", file=sys.stderr)
     spec = _load(sp)
     if spec is None:
         raise SystemExit(2)
-    return Driver(specmod.resolve(spec, root.parent, m.get("cwd")), root, spec_path=sp)
+    if not stand_in:  # the stand-in is the recording's resolved copy
+        spec = specmod.resolve(spec, root.parent, m.get("cwd"))
+    return Driver(spec, root, spec_path=sp)
 
 
 def cmd_status(a) -> int:
