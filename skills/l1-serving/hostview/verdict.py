@@ -36,7 +36,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +54,7 @@ M_CEIL = "not measured: no producer ceiling (no full-feed intervals and no stage
 AVOIDABLE_OK = TH["avoidable_compute"]  # P8: avoidable compute (draft window rebuild + big prefix losses) per computed token
 ACCOUNT_OK = TH["account_unexplained"]  # S2: unexplained, and E-only / n.a. buckets, each at most this share of the limiting GPU's wall
 FIT_OK_R2 = TH["fit_r2"]  # the capacity ledger's pass-time fit predicts a stage's time from this R2 (its FIT_MIN_R2)
-# P10-P12 (spans trace, atom.headreplay): what the PP head costs
+# P10-P12 (spans, atom.headreplay): what the PP head costs
 HEAD_SHARE_OK = TH["head_share"]  # P10: head share, points of the stage-0 GPU's wall
 HEAD_GIL_OFF = TH["head_gil_off_cpu"]  # P11: the head main thread busy but off CPU, share of its samples ...
 HEAD_GIL_EXCESS = TH["head_gil_off_cpu.excess"]  # ... with another head thread on CPU this much above the base rate
@@ -88,7 +87,6 @@ PR = "producer running (prefill)"
 NA_AGG = "not applicable: aggregated server: no P/D hand-off"
 GATE_UNM = "gate unmeasured"  # a fed interval no gate summary covers: its loss is no gate's
 F_UPPER = "F includes upstream wait"  # the pp-stage interim (atom_v_stage_busy_iv): F is an upper bound
-NO_SPANS = "not measured: no spans trace given (--spans)"
 NO_STORE = "not applicable: no Store in the deployment"
 # the trace's node tags: process names '<node> · <role>', less the per-server keys of a node with several servers
 NODES_SQL = ("SELECT DISTINCT substr(name, 1, instr(name, ' · ') - 1) AS node FROM process "
@@ -170,8 +168,8 @@ class Verdict:
     store: dict = field(default_factory=dict)  # Store capacity (usable / plan) and stranded objects
     hold: dict = field(default_factory=dict)  # hand-off hold per finished request (both definitions) and its split
     storeload: dict = field(default_factory=dict)  # Store load per request (atom.storeload) and the load threads' split
-    head: dict = field(default_factory=dict)  # the PP head's cost (spans trace, atom.headreplay): share, GIL, blocks
-    pace: dict = field(default_factory=dict)  # P5's pacing call (spans trace): which stage and resource paces
+    head: dict = field(default_factory=dict)  # the PP head's cost (spans, atom.headreplay): share, GIL, blocks
+    pace: dict = field(default_factory=dict)  # P5's pacing call (spans): which stage and resource paces
     tool: dict = field(default_factory=dict)  # tool version and source digest
     schema: str = "skill"  # the trace's run_schema (atom.contract)
     coverage: dict = field(default_factory=dict)  # (family, scope) -> 'present' | status text (atom.coverage)
@@ -1590,10 +1588,10 @@ T4 = (f"pool util <= {TH['pd_send']:g}, queue <= {_QW}write (same stage), transf
 PD_ENGINE = "engine metrics (atom:pd_send_phase_seconds, ms/send ratio of means)"
 
 
-def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> tuple[bool | None, str, str]:
+def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict) -> tuple[bool | None, str, str]:
     """S4's queue vs write, from the first source that has it: the engine's pd-send phase series, then the
     tracepoints' exact sends (atom_tp_pd_send_stage), then the spans' send summary (atom_pd_send_summary: the detail
-    window, a send process's sends only). spans_pd: the spans trace's rows (None: no spans trace). (ok, text, source;
+    window, a send process's sends only). spans_pd: the trace's atom.pdsend rows ({}: none read). (ok, text, source;
     the source names why each one was not used when none was)."""
     st = [r for r in hold.get("pdsend") or [] if r["queue_ms"] is not None and r["write_ms"] is not None]
     if st:  # queue against the same stage's write
@@ -1620,7 +1618,7 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
     why.append("tracepoints: " + (
         f"fewer than {TP_MIN_PAIRED} paired sends on every stage ({sum(r.get('paired') or 0 for r in rows)} in all)"
         if rows else "no send paired in the window" if v.tp else "no tracepoint notes (ROCm/ATOM#4348)"))
-    rows = (spans_pd or {}).get("summary") or []
+    rows = spans_pd.get("summary") or []
     # stages with listener-span queues: one from the tracepoints alone is the source above, without its floor
     sp = [r for r in rows if (r.get("queue_source") or "").startswith("spans") and r["queue_mean_ms"] is not None
           and r["xfer_mean_ms"] is not None]
@@ -1631,8 +1629,7 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
                 f"{ws['xfer_mean_ms']:.1f} ms" + (f", queue > {_QW}send on {', '.join(over)}" if over else f", queue <= {_QW}send on every stage"),
                 "spans (atom_pd_send_summary over the detail window: a send process's sends, queue = listener submit -> "
                 "worker, send = the whole pd.xfer; the engine's series and tracepoints absent)")
-    why.append("spans: " + ("no spans trace given (--spans)" if spans_pd is None else
-                            f"not read ({spans_pd['error']})" if spans_pd.get("error") else
+    why.append("spans: " + (f"not read ({spans_pd['error']})" if spans_pd.get("error") else
                             "no pd.xfer span in the detail window" if not rows else
                             "no send paired with a listener submit span; the queues there come from the tracepoints "
                             "(read above)" if any(r.get("queue_source") for r in rows) else
@@ -1640,7 +1637,7 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
     return None, f"queue vs write {cov.PD_SEND_UNMEASURED}", "; ".join(why)
 
 
-def _s4(v: Verdict, hold: dict, spans_pd: dict | None) -> Criterion:
+def _s4(v: Verdict, hold: dict, spans_pd: dict) -> Criterion:
     """S4 on a P/D run with a hand-off summary: pool utilization, queue vs write (_pd_queue_write names its source),
     transfer p99; GB/req shown, never judged."""
     s = hold.get("summary") or {}
@@ -1672,8 +1669,8 @@ def _s4(v: Verdict, hold: dict, spans_pd: dict | None) -> Criterion:
                      + ("; not judged: " + "; ".join(f"{k} not measured ({why[k]})" for k in unm) if unm and ok is None else ""))
 
 
-def _s4_again(v: Verdict, hold: dict, spans_pd: dict | None) -> None:
-    """S4 once the spans trace is read (its tracepoints and send summary are later sources than the run trace's)."""
+def _s4_again(v: Verdict, hold: dict, spans_pd: dict) -> None:
+    """S4 once the trace's spans are read (their send summary is a later source than the engine's and the tracepoints')."""
     if not any(c.id == "S4" and c.scope == "pd-send" and c.source.startswith("atom_agentx_pdsend_stage, atom_agentx_summary;")
                for c in v.criteria):
         return
@@ -1874,9 +1871,9 @@ def _storeload_text(v: Verdict) -> str:
 
 
 def _storeload_busy_text(busy: dict) -> str:
-    """S10's evidence from a spans trace: the Store load threads' busy split (stack samples, atom_storeload_busy)."""
+    """S10's evidence from the trace's spans: the Store load threads' busy split (stack samples, atom_storeload_busy)."""
     per = busy["threads"] / busy["stages"] if busy.get("stages") else busy["threads"]
-    return (f"load threads (samples, spans trace): {busy['busy_threads'] or 0:.2f} of {per:g} busy a stage, "
+    return (f"load threads (samples, spans): {busy['busy_threads'] or 0:.2f} of {per:g} busy a stage, "
             f"fence on the forward stream {busy['fence'] or 0:.0%} + slot wait {busy['slot_wait'] or 0:.0%} of busy, get "
             f"{busy['get'] or 0:.0%}, host work off-CPU {busy['host_offcpu'] or 0:.0%}; levers it points at: unpack in place "
             "(no staged fence), the stage's forward stream depth")
@@ -1948,9 +1945,6 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                         ", ".join(f"{k} {x * 100:.2f}" for k, x in sorted(named.items(), key=lambda kv: -kv[1]))
                         + " (points); no full-feed intervals: the floor and the gates are not split (S5 overlaps)"
                         + (low + "; not judged" if up and not bad else low)))
-        C(Criterion("P5", "all stages", None,
-                    f"no stage host-paced; in-forward launch gaps <= {TH['host_paced_own.launch_gaps']:.0%}", None,
-                    "atom_pp_pacing (spans)", "n/a", f"{NO_SPANS}: engine metrics cannot tell host from device pacing"))
         side = [(s["stage"], s["side_work"], s["side_work_upper"]) for s in p["stages"] if s["side_work"] is not None]
         if up:  # busy - F - R with F + R read as one upper bound: the R-based criterion is skipped
             C(Criterion("P6", "all stages", None, T_P6, None,
@@ -2021,13 +2015,6 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
     else:
         C(Criterion("P8", "computed", None, f"<= {AVOIDABLE_OK:.0%} avoidable compute", None,
                     "atom.sessions (request slices or records in the window)", "n/a", v.why.get("avoidable", "")))
-    if p:
-        C(Criterion("P9", "processes", None, T_P9, None,
-                    "atom_proc_gc_span (spans)", "n/a", f"{NO_SPANS}; engine GC pauses: {v.why['engine gc']}"))
-        for i, t in (("P10", f"PP head holds the stage-0 GPU idle < {HEAD_SHARE_OK:g} pts of its wall"),
-                     ("P11", f"head main thread busy off-CPU < {HEAD_GIL_OFF:g} of its samples"),
-                     ("P12", f"block accounting < {HEAD_BLOCKS_OK:g} of the head main thread's wall")):
-            C(Criterion(i, "PP head", None, t, None, "atom.headreplay (spans)", "n/a", NO_SPANS))
     for d in v.decode:
         n = d["node"]
         nobusy = (d.get("busy_why") or _absent(v, "gpus") or _absent(v, "node telemetry")
@@ -2054,7 +2041,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
             C(Criterion("D4", n, round(d["gap_share"], 4), T_D4,
                         True if small else None, "atom_v_decode_iv (wall - target forward)", "M",
                         f"gap {d['gap_ms']:.2f} ms = draft + sampling + host"
-                        + ("" if small else "; not judged: its host part not measured (no decode spans: --spans)")))
+                        + ("" if small else "; not judged: its host part not measured (no decode spans in the trace)")))
         pk = d["parked_share"]
         C(Criterion("D5", n, None if pk is None else round(pk, 4), f"<= {TH['parked_share']:g} of resident seats",
                     None if pk is None else pk <= TH["parked_share"], "atom_v_decode_iv (waiting_kv / resident)", "M" if pk is not None else "n/a",
@@ -2143,7 +2130,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         C(Criterion("S4", "pd-send", None, t4, None, "atom_agentx_pdsend_stage, atom_agentx_summary", "n/a",
                     f"not measured: no hand-off summary ({_engine_why(v, 'pd-send-phase')})"))
     if s and not v.aggregated:
-        C(_s4(v, hold, None))
+        C(_s4(v, hold, {}))
     if p:
         _gate_criteria(v, C)
         _hold(v, hold)
@@ -2249,8 +2236,6 @@ NEED_LABEL = {"pp-stage": "producer stage intervals", "forward-steps": "decode s
 def _need(v: Verdict, key: str) -> str:
     """A need's status: 'present', else why the trace lacks it (the producer's and the decodes' intervals by their
     why, an engine family by why the trace lacks its track, another coverage key by its row)."""
-    if key == "spans":
-        return NO_SPANS
     if key == "pp-stage":
         return "present" if v.producer else v.why.get("producer") or "not measured: no producer stage intervals"
     if key == "forward-steps":
@@ -2339,20 +2324,10 @@ def _try_rows(tp, module: str, queries: dict[str, str]) -> dict:
         return {"error": f"{type(e).__name__}: {e}"}
 
 
-def _spans_read(path: str) -> dict:
-    """A spans trace in its own trace processor (_spans_query)."""
-
-    tp = _tp(path)
-    try:
-        return _spans_query(tp)
-    finally:
-        tp.close()
-
-
-def _spans_query(tp, run_trace: bool = False) -> dict:
-    """Everything the page reads from a spans trace: P5 / P9's inputs, its tracepoint notes, the hand-off's steps
-    (atom.hold), the Store load threads (atom.storeload) and the PP head (atom.headreplay). ``run_trace``: the spans
-    trace is the run trace (profile analyze's), whose tracepoint notes the page has read already."""
+def _spans_query(tp) -> dict:
+    """Everything the page reads from the hook's spans in the trace: P5 / P9's inputs, the hand-off's steps
+    (atom.hold), the Store load threads (atom.storeload) and the PP head (atom.headreplay). The trace's tracepoint
+    notes are the run's own (_tp_read)."""
     d: dict = {}
     tp.query("INCLUDE PERFETTO MODULE atom.stages")
     d["split"] = _rows(tp, "SELECT process, role, stage, host + other_wait + gc + step_untracked AS own, steps, "
@@ -2364,10 +2339,6 @@ def _spans_query(tp, run_trace: bool = False) -> dict:
                          "LEFT JOIN thread_track tt ON s.track_id = tt.id")
     d["aligned"] = _try_rows(tp, "atom.verdict", {"rows": "SELECT stage, sum(f * dt) / sum(dt) AS F, sum(dt) AS dt, "
                                                           "count(*) AS n FROM atom_v_stage_iv GROUP BY stage"}).get("rows", [])
-    tv = Verdict(run="", point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
-    if not run_trace:
-        _tp_read(tp, tv, "spans trace")
-    d["tp"], d["tp_notes"] = tv.tp, tv.notes
     d["hold"] = _try_rows(tp, "atom.hold", {
         "status": "SELECT * FROM atom_hold_status", "split": "SELECT * FROM atom_hold_split",
         "path": "SELECT * FROM atom_hold_path", "phase": "SELECT * FROM atom_hold_gauge_phase"})
@@ -2391,25 +2362,22 @@ def _spans_query(tp, run_trace: bool = False) -> dict:
 
 
 def _spans(d: dict, v: Verdict) -> None:
-    """P5 (host pacing) and P9 (GC) from a spans trace (export-run of a run with the hook; its window is the detail cut).
+    """P5 (host pacing) and P9 (GC) from the hook's spans in the trace (its window is the detail cut).
     P5: per stage the busiest loop's own host work (the PP head's main thread on stage 0, the runner, a stage
-    EngineCore) against its device compute F over the same window (the spans trace's own engine intervals; the
+    EngineCore) against its device compute F over the same window (the trace's own engine intervals; the
     whole window's F only when it has none). P9: GC per producer process (any thread's collection stops the process
     under the GIL); loop spans without a GC slice read 0. Without loop spans P5 / P9 are not measured, with the reason.
     Then the hand-off's steps (the hold's split), the Store load threads (S10) and the PP head (P10-P12)."""
     split, gc, win, cnt, aligned = d["split"], d["gc"], d["win"], d["cnt"], d["aligned"]
-    if not v.tp and d.get("tp"):
-        v.tp = d["tp"]
-    v.notes += d.get("tp_notes") or []
     ws = f"{win[0]['s']:.0f} s detail window" if win else "detail window"
-    why = (f"not measured: the spans trace has {cnt[0]['n'] or 0:,} slices, {cnt[0]['thread_n'] or 0:,} on threads"
+    why = (f"not measured: the trace has {cnt[0]['n'] or 0:,} slices, {cnt[0]['thread_n'] or 0:,} on threads"
            " (a partial export, or one without the hook's spans)") if cnt else "not measured: no slices"
     if aligned:
         F = {r["stage"]: r["F"] for r in aligned}
         fsrc = f"F over the same window ({aligned[0]['n']} engine intervals, {aligned[0]['dt']:.0f} s)"
     elif v.producer:
         F = {s["stage"]: s["F"] for s in v.producer.get("stages", [])}
-        fsrc = "F over the whole window (the spans trace has no engine intervals: windows not aligned)"
+        fsrc = "F over the whole window (the trace has no engine intervals in its detail window)"
         if v.producer.get("F_upper"):
             fsrc += f"; {F_UPPER}: an upper bound"
     else:  # no stage device compute: a stage busy on the host cannot be read against it
@@ -2439,8 +2407,10 @@ def _spans(d: dict, v: Verdict) -> None:
                f"{', '.join(map(str, sorted(unread)))} ({v.producer['F_source'] if upper else v.why.get('producer') or 'no engine interval of it'})"
                if unread and not paced else "")))
     else:
-        v.criteria.append(Criterion("P5", "all stages", None, "no stage host-paced", None,
-                                    f"atom_pp_stage_split ({ws})", "n/a", why))
+        v.criteria.append(Criterion("P5", "all stages", None,
+                                    f"no stage host-paced; in-forward launch gaps <= {TH['host_paced_own.launch_gaps']:.0%}",
+                                    None, f"atom_pp_stage_split ({ws})", "n/a",
+                                    f"{why}: engine metrics cannot tell host from device pacing"))
     if gc:
         g = gc[0]
         over = [r for r in gc if r["gc"] > TH["gc_share"]]
@@ -2457,7 +2427,8 @@ def _spans(d: dict, v: Verdict) -> None:
                                     f"no GC slice on a producer process; {len(split)} loop threads have spans"))
     else:
         v.criteria.append(Criterion("P9", "processes", None, T_P9, None,
-                                    f"atom_proc_gc_span ({ws})", "n/a", why.replace("not measured", "not measured (no GC slices)")))
+                                    f"atom_proc_gc_span ({ws})", "n/a", why.replace("not measured", "not measured (no GC slices)")
+                                    + f"; engine GC pauses: {v.why['engine gc']}"))
     _hold_spans(d.get("hold") or {}, v, ws)
     sl = d.get("storeload") or {}
     allst = [r for r in sl.get("busy") or [] if r["stage"] is None and r["threads"]]
@@ -2480,7 +2451,7 @@ def _spans(d: dict, v: Verdict) -> None:
 def _decode_spans(d: dict, v: Verdict) -> None:
     """D4 from decode spans: the step (its EngineCore), the TP workers' wait for the GPU and for the next step (the host
     gap: rpc.dequeue.wait), the EngineCore's own host phases (its workers wait meanwhile, the GPU is not fed); per step,
-    over the spans trace's window. A decode without spans keeps D4 from the engine metrics."""
+    over the trace's detail window. A decode without spans keeps D4 from the engine metrics."""
     rows, win = (d.get("decode") or {}).get("split") or [], d["win"][0]["s"] if d.get("win") else None
     ws = f"{win:.0f} s detail window" if win else "detail window"
     for x in v.decode:
@@ -2543,7 +2514,7 @@ def _hold_spans(h: dict, v: Verdict, ws: str) -> None:
 
 
 def _head_criteria(h: dict, v: Verdict, ws: str) -> None:
-    """P10-P12 from atom.headreplay (spans trace): the PP head holding the stage-0 GPU, its GIL contention, its block
+    """P10-P12 from atom.headreplay (the trace's spans): the PP head holding the stage-0 GPU, its GIL contention, its block
     accounting; each not measured with the module's reason."""
     st = {r["item"]: r for r in h.get("status") or []}
     err = h.get("error")
@@ -2798,26 +2769,12 @@ def _reprice_padding(v: Verdict) -> None:
             d["pad_note"] = f"priced at the reference slope {rb:.3f} ms/row (the run's {b:.3f} is steepened by a slow node)"
 
 
-def build(trace: str, ceiling: float | None = None, spans: str | None = None, register: str | None = None,
-          stage_ref: str | None = None, decode_ref: str | None = None, held_ok: float | None = None) -> Verdict:
+def build(trace: str, ceiling: float | None = None, register: str | None = None, stage_ref: str | None = None,
+          decode_ref: str | None = None, held_ok: float | None = None) -> Verdict:
     """One point's verdict; ``ceiling`` None takes the run's own (full-feed rate at F = 1, else the stage fit, else none);
-    ``held_ok`` overrides D7's labelled default HELD_OK."""
-    from hostview.overlay import overlay_check, overlay_problems
+    ``held_ok`` overrides D7's labelled default HELD_OK. The hook's spans, when recorded, are in the same trace."""
+    from hostview.overlay import overlay_problems
 
-    spans_res: dict = {}
-    th = None
-    same = bool(spans) and Path(spans).resolve() == Path(trace).resolve()  # profile analyze: one trace, a detail cut
-    if spans and not same:  # the spans trace in its own trace processor, beside the run trace's queries
-
-        def read_spans() -> None:
-            try:
-                spans_res["d"] = _spans_read(spans)
-            except Exception as e:  # noqa: BLE001 - re-raised below, in the caller's thread
-                spans_res["error"] = e
-
-        overlay_check()  # once, here: the spans thread and this one would both run the check
-        th = threading.Thread(target=read_spans, name="verdict-spans", daemon=True)
-        th.start()
     tp = _tp(trace)
     ref = None
     try:
@@ -2867,8 +2824,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
             except Exception as e:  # noqa: BLE001 - V3 stands without its cause
                 v.notes.append(f"Store shrink cause not computed: {type(e).__name__}: {e}")
         _storeload_log(tp, v)
-        if same:
-            spans_res["d"] = _spans_query(tp, run_trace=True)
+        sd = _spans_query(tp)
     finally:
         tp.close()
     _ceiling(v, ceiling, ref)
@@ -2877,14 +2833,9 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
     _criteria(v, hold, pj, ceiling)
     _validity(v)
     _device_time(v)
-    if th:
-        th.join()
-        if "error" in spans_res:
-            raise spans_res["error"]
-    if spans:
-        _spans(spans_res["d"], v)  # P9-P12 read spans alone; P5 says when F is not measured
-        _decode_spans(spans_res["d"], v)
-        _s4_again(v, hold, spans_res["d"].get("pdsend") or {})
+    _spans(sd, v)  # P9-P12 read spans alone; P5 says when F is not measured
+    _decode_spans(sd, v)
+    _s4_again(v, hold, sd.get("pdsend") or {})
     _order(v)
     _tp_criteria(v)
     if not v.invalid and not v.unjudged:  # no gains or levers on a role the metrics cannot judge
@@ -3112,8 +3063,7 @@ def _health_md(v: Verdict) -> list[str]:
 
 
 def main_verdict(args) -> int:
-    v = build(args.trace, getattr(args, "ceiling", None), getattr(args, "spans", None), getattr(args, "register", None),
-              getattr(args, "stage_ref", None), getattr(args, "decode_ref", None), getattr(args, "held_ok", None))
+    v = build(args.trace, getattr(args, "ceiling", None), getattr(args, "register", None), getattr(args, "stage_ref", None), getattr(args, "decode_ref", None), getattr(args, "held_ok", None))
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     judged = not v.invalid and not v.unjudged  # else the role the metrics read is only binding_role_as_read

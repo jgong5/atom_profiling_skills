@@ -310,8 +310,8 @@ def _drain(path: Path, host: str, proc: tuple) -> None:
         os.close(fd)
 
 
-def _mojo(path: Path, pid: int) -> None:
-    """austin's MOJO (v3) of the MainThread every 20 ms over the window, every other sample off-CPU, with
+def _mojo(path: Path, pid: int, thread: str = "MainThread") -> None:
+    """austin's MOJO (v3) of one thread every 20 ms over the window, every other sample off-CPU, with
     austin_tap's index: its JSON header, then (end offset, CLOCK_BOOTTIME ns) a sample."""
     from hostview.sampling import mojo as mj
 
@@ -333,7 +333,7 @@ def _mojo(path: Path, pid: int) -> None:
            + b"\n"]
     for k in range(n):
         idle = k % 2
-        data += bytes([mj.STACK]) + vi(pid) + vi(0) + b"MainThread\0" + (defs if k == 0 else b"")
+        data += bytes([mj.STACK]) + vi(pid) + vi(0) + thread.encode() + b"\0" + (defs if k == 0 else b"")
         data += b"".join(bytes([mj.FRAME_REF]) + vi(f) for f in ((1, 4) if idle else (1, 2, 3)))
         data += bytes([mj.METRIC_TIME]) + vi(step_us) + bytes([mj.IDLE]) * idle
         idx.append(struct.pack("<QQ", len(data), int((hf.W0 + hf.OFF_A) * hf.S) - M2E + (k + 1) * step_us * 1000))

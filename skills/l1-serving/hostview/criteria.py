@@ -6,7 +6,7 @@
 
 A row names the criterion's group (V validity, P producer, D decode, one row per decode node, S system, C demand),
 its role on the page, the scope of the row when no input made it, the target's name in ``atom_threshold``, the inputs
-it needs (coverage keys, and ``spans`` for the spans trace: a row no input made names the missing ones), its flags,
+it needs (coverage keys: a row no input made names the missing ones), its flags,
 its lever (register topic words, or a fixed text) and its gain model. ``verdict.py`` builds each criterion from its
 row, fills, orders, judges, prices and maps them by the table.
 
@@ -26,7 +26,7 @@ from hostview import coverage as cov
 from hostview.query import thresholds
 
 FLAGS = ("kernel", "structural", "validity")  # never decides; listed apart (a topology lever); a confound, never a lever
-NEEDS = (*cov.FAMILY_KEY, "spans")
+NEEDS = tuple(cov.FAMILY_KEY)
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class Row:
     role: str  # producer, decode, system, demand
     scope: str  # the scope of the row when no input made it
     target: str | None  # the target's name in atom_threshold (its other parts: <name>.<part>); None: no target
-    needs: tuple[str, ...] = ()  # coverage keys (or 'spans') whose absence leaves the row with no value
+    needs: tuple[str, ...] = ()  # coverage keys whose absence leaves the row with no value
     flags: tuple[str, ...] = ()  # of FLAGS
     lever: tuple[str, ...] | str = ()  # register topic words (a row whose text holds one is a lever), or a fixed text
     gain: Callable | None = None  # (context, criterion) -> (tok/s/GPU or None, basis)
@@ -116,7 +116,7 @@ def _p9(k, c):
     pace = k.v.pace
     pc = pace.get("pacer")
     if pc == "device" or (pc and pc.startswith("device time")):
-        return 0.0, f"no wall-time gain: stage {pace['stage']}'s device paces the pipeline (spans trace)"
+        return 0.0, f"no wall-time gain: stage {pace['stage']}'s device paces the pipeline (spans)"
     return k.stage(float(c.value)), "GC of the worst process removed, upper bound" + ("" if pc else " (pacing not judged)")
 
 
@@ -254,7 +254,7 @@ def _c(k, c):  # the loop scales with C until its first side is full
 
 
 # -- the table ----------------------------------------------------------------------------------
-_SPANS_P = ("spans", "pp-stage")
+_SPANS_P = ("hook", "pp-stage")
 _GATES = ("pp-stage", "prefill-admission")
 _DEC = ("forward-steps",)
 
@@ -284,7 +284,7 @@ CRITERIA: tuple[Row, ...] = (
     Row("D6", "D", "decode", "decode", "decode_slow_index", _DEC, lever=("慢节点",), gain=_d6),
     Row("D7", "D", "decode", "decode", "held_ok", _DEC, gain=_d7, handoff=7),
     Row("S2", "S", "system", "window", "account_unexplained", ("pp-stage", "forward-steps"),
-        lever="measurement: per-step spans of the producer and decode (--spans)", gain=_gap),
+        lever="measurement: per-step spans of the producer and decode (span mode)", gain=_gap),
     Row("S3", "S", "system", "window", "degraded_minutes", ("pd-send-phase",), lever=("交接塌陷",), handoff=1),
     Row("S4", "S", "system", "window", "pd_send", ("pd-send-phase",), lever=("交接塌陷", "pd-send", "P->D"), gain=_s4,
         handoff=3),

@@ -345,7 +345,7 @@ def test_s3_and_s4_need_their_signals(skill):
     pd = f"not measured: needs atom:pd_send_phase_seconds {PR}"
     assert s4.note.endswith(
         f"; not judged: pool util not measured ({pd}); queue vs write not measured (engine metrics {pd}; tracepoints: "
-        "no tracepoint notes (ROCm/ATOM#4348); spans: no spans trace given (--spans)); transfer p99 not measured (no "
+        "no tracepoint notes (ROCm/ATOM#4348); spans: no pd.xfer span in the detail window); transfer p99 not measured (no "
         "decode atom:pd_kv_transfer_seconds quantiles)")
     assert f"; queue vs write {NEEDS};" in s4.note and not v.tp  # no engine phases, no tracepoints: both named
 
@@ -395,14 +395,51 @@ def test_a_placeholder_s10_keeps_the_store_load_busy_note(aggregated, monkeypatc
             "host_offcpu": 0.1}
     real = verdict._spans_query
 
-    def query(tp, run_trace=False):
-        return {**real(tp, run_trace), "storeload": {"busy": [busy]}}
+    def query(tp):
+        return {**real(tp), "storeload": {"busy": [busy]}}
 
     monkeypatch.setattr(verdict, "_spans_query", query)
     trace = aggregated[2]
-    s10 = _by(verdict.build(trace, spans=trace), "S10")
+    s10 = _by(verdict.build(trace), "S10")
     assert s10.value is None
     assert s10.note.endswith(f"; {verdict._storeload_busy_text({**busy, 'stages': 0})}")
+
+
+def test_one_trace_with_the_hook_s_spans_judges_host_pacing_and_the_store_load_threads(tmp_path):
+    """The run with a drain file per hooked process and the runners' Store load thread sampled, exported once: the
+    verdict of that one trace judges P5 and gives S10 the load threads' busy split."""
+    _need_tp()
+    import test_parity as par
+    from hostview import verdict
+
+    run = sf.build(tmp_path / "runs")
+    _json(run / "run.json", lambda d: {**d, "record": {"austin": "/usr/bin/austin"}})
+    for node, procs in (("P", sf.PROCS_P), ("D0", sf.PROCS_D0)):
+        for proc in procs:
+            if proc[7] in par.LOOPS:
+                par._drain(run / "nodes" / node / "spans" / f"spans-{proc[6]}.bin", sf.HOST_A, proc)
+            if proc[7] == "model_worker":
+                par._mojo(run / "nodes" / node / "samples" / f"{proc[6]}.mojo", proc[6], "offload-load-0")
+    v = verdict.build(_export(run, tmp_path / "run.pftrace"))
+    p5 = _by(v, "P5")
+    assert p5.passed is True and p5.value == pytest.approx(0.375, abs=0.01)
+    assert p5.source.startswith("atom_pp_stage_split (")
+    busy = v.storeload["busy"]
+    assert busy["threads"] and _by(v, "S10").note.endswith(f"; {verdict._storeload_busy_text(busy)}")
+
+
+def test_without_the_hook_s_spans_host_pacing_is_not_measured_naming_them(skill, tmp_path):
+    from hostview import cli
+
+    v, md, trace = skill
+    p5, p9 = _by(v, "P5"), _by(v, "P9")
+    assert (p5.value, p5.passed, p9.value, p9.passed) == (None, None, None, None)
+    assert "without the hook's spans" in p5.note and "in-forward launch gaps <= 1%" in p5.target
+    assert p5.note.endswith(": engine metrics cannot tell host from device pacing")
+    assert "without the hook's spans" in p9.note and f"; engine GC pauses: {v.why['engine gc']}" in p9.note
+    assert "--spans" not in md and not [c.id for c in v.criteria if "--spans" in c.note + c.source]
+    with pytest.raises(SystemExit):  # the verdict takes one trace
+        cli.main(["verdict", trace, "-o", str(tmp_path), "--spans", trace])
 
 
 def test_aggregated_nics_are_the_decodes_and_no_p_to_d_bytes(aggregated):
@@ -476,7 +513,7 @@ def test_the_page_and_json_render(skill, pr, tmp_path):
 
     for trace in (skill[2], pr[2]):
         out = tmp_path / Path(trace).stem
-        args = SimpleNamespace(trace=trace, out_dir=str(out), ceiling=None, spans=None, register=None, stage_ref=None,
+        args = SimpleNamespace(trace=trace, out_dir=str(out), ceiling=None, register=None, stage_ref=None,
                                decode_ref=None, held_ok=None)
         assert verdict.main_verdict(args) == 0
         js = json.loads((out / "verdict.json").read_text())
@@ -496,7 +533,7 @@ def _s4_verdict(verdict, tp_rows: list[dict]):
     v.producer = {"handoff": {"finished_per_s": 5.0, "deferred_free": None}, "segments": {}}
     verdict._hold(v, {"legs": {"send": 1.0}, "pdsend": []})
     v.tp = {"source": "run trace", "pd_send": tp_rows}
-    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, None))
+    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, {}))
     verdict._tp_criteria(v)
     return v
 
@@ -514,7 +551,7 @@ def test_s4_and_the_hold_take_queue_vs_write_from_the_tracepoints():
     (s4,) = v.criteria
     assert s4.passed is None and s4.note.startswith(f"util 0.40; queue vs write {NEEDS}; GB/req ")
     assert s4.note.endswith("; not judged: queue vs write not measured (engine metrics not measured: engine why; "
-                            "tracepoints: no send paired in the window; spans: no spans trace given (--spans))")
+                            "tracepoints: no send paired in the window; spans: no pd.xfer span in the detail window)")
     assert v.hold["rows"][2:] == [{"part": f"pd-send queue + write: {NEEDS} (the rest of the hold not split either)",
                                    "s": None, "confidence": "n/a"}]
     v = _s4_verdict(verdict, [_tp_stage(0, 40, 3.0, 5.0), _tp_stage(1, 40, 9.0, 4.0), _tp_stage(2, 5, 99.0, 1.0)])

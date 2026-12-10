@@ -4,7 +4,7 @@
 
 """``hostview analyze RUN_DIR [--cut auto|full|A:B]``: a recording (``<run_dir>/host``) into L1's timeline,
 ``artifacts/l1_timeline.pftrace.gz`` (export-run, with a counter track per panel of ``inputs/report-data.json``), and
-``artifacts/host/``: the card, the verdict (the trace as its own --spans: its window is the detail cut), the export
+``artifacts/host/``: the card, the verdict (its window is the detail cut), the export
 log, analysis.json and host.json, the findings' ``host`` block. Each step but host.json is a child process.
 
 --cut auto exports the middle 120 s of the phase's window in detail (the whole window aggregated), full the whole
@@ -120,7 +120,7 @@ def analyze(root: Path, *, cut: str | None = None) -> dict:
     cmds = {"export": [*py, "export-run", str(root), "--point", point, "-o", str(trace),
                        *(["--cut", f"{info['cut'][0]:g}:{info['cut'][1]:g}"] if info["cut"] else [])],
             "card": [*py, "card", str(trace)],
-            "verdict": [*py, "verdict", str(trace), "-o", str(out), "--spans", str(trace)]}  # its window is the cut
+            "verdict": [*py, "verdict", str(trace), "-o", str(out)]}
     files = {"export": out / "export.log", "card": out / "card.md", "verdict": out / "verdict.log"}
     info["steps"] = {}
     for step in STEPS:

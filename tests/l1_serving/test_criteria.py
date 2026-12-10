@@ -28,7 +28,7 @@ def test_criterion_declared_once(tp_bin, tmp_path, monkeypatch):
     monkeypatch.setattr(criteria, "CRITERIA", tuple(rows))
 
     out = tmp_path / "out"
-    args = SimpleNamespace(trace=trace, out_dir=str(out), ceiling=None, spans=None, register=None, stage_ref=None,
+    args = SimpleNamespace(trace=trace, out_dir=str(out), ceiling=None, register=None, stage_ref=None,
                            decode_ref=None, held_ok=None)
     assert verdict.main_verdict(args) == 0
     js = json.loads((out / "verdict.json").read_text())
@@ -98,7 +98,7 @@ def test_a_row_no_input_made_names_its_engine_families_and_keeps_its_target():
     v.why = {"producer": "not measured: P", "decode": "not measured: D", "engine gc": "in the trace (atom.gc, the card)"}
     verdict._complete(v)
     by = {c.id: c for c in v.criteria}
-    assert by["P9"].note == (f"{verdict.NO_SPANS}; producer stage intervals: not measured: P; "
+    assert by["P9"].note == ("not measured: no hook coverage row in the trace; producer stage intervals: not measured: P; "
                              "engine GC pauses: in the trace (atom.gc, the card)")
     assert by["S5"].note == f"not measured: P; gate seconds: {verdict._engine_why(v, 'prefill-admission')}"
     assert verdict.REIMPORT in by["S5"].note

@@ -382,7 +382,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--held-ok", type=float, default=None,
                    help=f"D7's decode prefix held threshold (default {thresholds()['held_ok']:g}, calibrated on one "
                         "workload, not derived)")
-    p.add_argument("--spans", help="a spans trace of the same point (export-run --cut): judges host pacing (P5) and GC (P9)")
     p.add_argument("--register", help="a register Markdown file: each failing criterion names the rows (levers) it maps to")
     p.add_argument("--stage-ref", help="atom.stagefit reference JSON: per-token ratio of the producer stages (P7)")
     p.add_argument("--decode-ref", help="decode_index reference JSON: decode node speed index (D6)")

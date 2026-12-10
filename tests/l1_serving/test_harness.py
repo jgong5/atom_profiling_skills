@@ -233,7 +233,7 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
     assert "| tracepoints | M-PR | not measured: needs atom.utils.tracepoints (ROCm/ATOM#4348 (open))" in card
     # two servers on node S0-A: each its own launch facts and decode views, keyed per server
     vj = rj(art / "verdict.json")
-    assert "spans_status" in vj["storeload"]  # profile analyze gave the trace as its own --spans
+    assert "spans_status" in vj["storeload"]  # the verdict reads the spans from its one trace
     assert any(n.startswith("engine tracepoints (") and "ROCm/ATOM#4348 (open)" in n for n in vj["notes"])
     assert {k: x["name"] for k, x in vj["launch_facts"].items()} == {"S0-A/srv0": "srv0", "S0-A/srv1": "srv1"}
     assert "S0-A/srv0" in {d["node"] for d in vj["decode"]} <= {"S0-A/srv0", "S0-A/srv1"}
