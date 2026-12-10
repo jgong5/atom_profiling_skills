@@ -883,8 +883,9 @@ def _row(what: str, ok, text: str) -> dict:
 
 
 def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: float = 10.0) -> list[dict]:
-    """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused)
-    or None (not judged, said why). The spans dir's growth over ``growth_s`` s sizes the run's disk need."""
+    """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused:
+    the run cannot go on) or None (a note, said why). The spans dir's growth over ``growth_s`` s sizes the run's disk
+    need."""
     rec, ld = s["record"], s["load"]
     rows: list[dict] = []
     for n, w in nodes.items():
@@ -897,12 +898,12 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
             rows.append(_row(f"run dir from {n}", False, f"{n} not reachable: {e}"))
     found, errs = discover(s, nodes)
     for n, e in errs.items():
-        rows.append(_row(f"discover {n}", False, e))
+        rows.append(_row(f"discover {n}", None, e))
     for x in s["servers"]:
         name = x["name"]
         f = found.get(name)
         if not f:
-            rows.append(_row(f"{name} process", False, f"no process on port {specmod.port_of(x.get('url'))} on node "
+            rows.append(_row(f"{name} process", None, f"no process on port {specmod.port_of(x.get('url'))} on node "
                              f"{x['node']}"))
             continue
         kv = (f.get("kv") or {}).get("role")
@@ -922,7 +923,7 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
                          f"(relaunch with 'hostview env' or continue) [{hook.get('why')}]"))
         try:
             ar = nodes[x["node"]].call("atom-root", {"pid": f["pid"]}, timeout=180)
-            rows.append(_row(f"{name} Python", bool(ar.get("python_ok")), f"Python {ar.get('python')} "
+            rows.append(_row(f"{name} Python", True if ar.get("python_ok") else None, f"Python {ar.get('python')} "
                              + ("(>= 3.12)" if ar.get("python_ok") else "< 3.12: the hook records nothing in it")))
             ia = ar.get("interactivity") or {}
             rows.append(_row(f"{name} atom-root", None if not ar.get("root") else True,
@@ -935,7 +936,7 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
                 nodes[x["node"]].call("log-offset", {"path": x["log"]})
                 rows.append(_row(f"{name} log", True, x["log"]))
             except (AgentError, ValueError) as e:
-                rows.append(_row(f"{name} log", False, f"{x['log']}: {e}"))
+                rows.append(_row(f"{name} log", None, f"{x['log']}: {e}"))
         elif x.get("log_exec"):
             rows.append(_row(f"{name} log", None, f"log_exec {' '.join(x['log_exec'])}: run after the phase"))
         else:
@@ -965,10 +966,10 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
             try:
                 c = nodes[n].call("caps", {"austin": rec["austin"], "pid": pid})
                 a = c.get("austin") or {}
-                rows.append(_row(f"austin on {n}", bool(c.get("ptrace_ok") and a.get("ok")),
+                rows.append(_row(f"austin on {n}", True if c.get("ptrace_ok") and a.get("ok") else None,
                                  f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
             except (AgentError, ValueError) as e:
-                rows.append(_row(f"austin on {n}", False, str(e)))
+                rows.append(_row(f"austin on {n}", None, str(e)))
     for h, w in hosts.items():
         try:
             f = w.call("host-facts", {"name": h}, timeout=120)

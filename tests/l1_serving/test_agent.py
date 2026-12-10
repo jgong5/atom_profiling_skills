@@ -183,8 +183,9 @@ def test_install_through_ssh_then_docker_without_shell_or_shared_fs(tmp_path, pr
     for p in sorted(RUNTIME.glob("*.py")):
         atomprof.install_file(prefixes(), p, far / "runtime" / p.name, python=PY)
         assert (far / "runtime" / p.name).read_bytes() == p.read_bytes()
-    facts = call("host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
+    facts = call("--sys", tmp_path / "nosys", "host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
     assert (facts["name"], facts["python"].count(".")) == ("A", 2) and facts["clk_tck"] > 0
+    assert facts["gpus"] == []  # listed from --sys, not this host's /sys
     assert isinstance(facts["clock"]["tm_gmtoff"], int) and facts["pid_ns"] in ("host", "container", "unknown")
     assert (far / "hosts").exists() is False  # printed; written only with --out
 

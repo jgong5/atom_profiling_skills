@@ -12,7 +12,7 @@ Fields and their sources:
                      AIPerf host's clock (SkillRun.window shifts it by that host's offset); window_source says
                      when the profiling phase's range stands in (no successful record)
   phase_ns           server_metrics_export.json phase_time_ranges, else the dated phase lines of logs/aiperf.log
-  conc               profile_export_aiperf.json (input_config.phases, else run_info.cli_command), else the harness's
+  conc               profile_export_aiperf.json (input_config.phases, else run_info.cli_command)
   completed, errors  the successful / failed profiling records; null without one (records_status: M-REC)
   cancelled          only the phase-complete line of the AIPerf log (a cancelled request leaves no record)
   tok_s              interactivity.agentic_throughput (the InferenceX method) of inputs/atom/interactivity.py, the
@@ -27,7 +27,7 @@ Fields and their sources:
                      events_outside_window (a line before the slice's first stamp too); sub-request transfer lines
                      (SUB_EVENTS) in transfer_sub_failures, in the window; null when no server log was read
                      (events_status: M-LOG) or there is no window
-  log_slices, aiperf_argv, aiperf_rc, status, stop_rule: the recorder's (run.json's phase record)
+  log_slices, status: the recorder's (run.json's phase record)
 """
 
 from __future__ import annotations
@@ -106,8 +106,7 @@ def count_events(lines, w0: float, w1: float) -> tuple[dict, int, dict]:
 
 
 def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
-    """The phase's summary, labelled ``point``; ``harness``: conc, aiperf_argv, aiperf_rc, status, stop_rule,
-    log_slices ({server: {path, start, end, t0}})."""
+    """The phase's summary, labelled ``point``; ``harness``: status, log_slices ({server: {path, start, end, t0}})."""
     h = harness or {}
     d = src.aiperf_dir(point)
     ad = AiperfDir(d) if d is not None else None
@@ -133,8 +132,6 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     if not win and "profiling" in out["phase_ns"]:
         out["window_source"] = "the profiling phase's range (no successful profiling record)"
     c, csrc = ad.concurrency() if ad is not None else (None, "")
-    if c is None and h.get("conc") is not None:
-        c, csrc = int(h["conc"]), "the harness's concurrency"
     out["conc"], out["conc_source"] = c, csrc or "not measured: no concurrency"
     out["completed"] = len([r for r in prof if r.error is None]) if prof else None
     out["errors"] = len([r for r in prof if r.error is not None]) if prof else None
@@ -167,7 +164,7 @@ def summarize(src: SkillRun, point: str, harness: dict | None = None) -> dict:
     out["topo"] = "".join(f"{roles.count(r)}{k}" for r, k in (("prefill", "p"), ("decode", "d"), ("standalone", "s"))
                           if roles.count(r))
     _events(src, point, out, h, win or out["phase_ns"].get("profiling"))
-    for k in ("log_slices", "aiperf_argv", "aiperf_rc", "status", "stop_rule"):
+    for k in ("log_slices", "status"):
         out[k] = h.get(k)
     out["status"] = out["status"] or ("ok" if prof else "no records")
     out["notes"] = notes
