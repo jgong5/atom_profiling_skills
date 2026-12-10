@@ -13,8 +13,9 @@ CONTRACT = "atom.sysprof.v0"
 
 
 def source_digest(root=None) -> str:
-    """The first 16 hex of a sha256 over the package's .py and .sql files (path and bytes, sorted): which source
-    wrote a page, also from a copy outside git."""
+    """The first 16 hex of a sha256 over the package's .py and .sql files (path and bytes, sorted), then the
+    repository's ``shared/aiperf_log.py`` that ``aiperf.py`` reads: which source wrote a page, also from a copy
+    outside git that keeps the repository layout."""
     import hashlib
     from pathlib import Path
 
@@ -22,4 +23,5 @@ def source_digest(root=None) -> str:
     h = hashlib.sha256()
     for f in sorted(p for p in root.rglob("*") if p.suffix in (".py", ".sql") and "__pycache__" not in p.parts):
         h.update(f.relative_to(root).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+    h.update(b"shared/aiperf_log.py\0" + (root.resolve().parents[2] / "shared" / "aiperf_log.py").read_bytes() + b"\0")
     return h.hexdigest()[:16]

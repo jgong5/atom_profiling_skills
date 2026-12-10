@@ -175,3 +175,20 @@ def test_client_health_writes_no_zeros_for_what_it_could_not_parse(kit_run, tmp_
     assert "logs/aiperf.log: no line in range in a known format (not parsed)" in note
     assert "router.log: 0 lines in range" in note
 
+
+
+def test_the_source_digest_covers_the_shared_aiperf_log(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from hostview import source_digest
+
+    root = Path(__file__).resolve().parents[2]
+    away = tmp_path / "skills" / "l1-serving" / "hostview"  # the repository's layout
+    shutil.copytree(root / "skills" / "l1-serving" / "hostview", away, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(root / "shared", tmp_path / "shared", ignore=shutil.ignore_patterns("__pycache__"))
+    before = source_digest(away)
+    assert before == source_digest()
+    with open(tmp_path / "shared" / "aiperf_log.py", "a") as f:
+        f.write("\n")
+    assert source_digest(away) != before
