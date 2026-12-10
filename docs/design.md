@@ -2284,7 +2284,7 @@ measured intervals (`stages.sql: atom_stage_fr`, replacing
 `pp.sql: atom_pp_stage`'s own); the decode slope
 `decode_bins.sql: atom_decode_slope`, which capacity's upper-batch fit
 reads through a start-share parameter; the TTFT split
-`requests.sql: atom_ttft_split` (the tracepoint chain when present, else
+`tp_summary.sql: atom_ttft_split` (the tracepoint chain when present, else
 Little's law over the queue counters, over the phase's requests); the
 degraded hand-off minutes `agentx.sql: atom_agentx_degraded_minute` beside
 the collapse views; the token budget from `launchfacts.resolve` only, its

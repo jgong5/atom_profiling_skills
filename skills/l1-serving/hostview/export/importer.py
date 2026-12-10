@@ -689,7 +689,7 @@ class RunImporter:
     def _kfd_evictions(self, n: Node) -> None:
         """kfd-<host>.csv -> per GPU process 'kfd evicted share' (each sample interval, mean over its GPUs; 0 where
         not sampled) and its 'kfd sampled' spans, the node's 'kfd sampler' spans (any GPU process sampled) and
-        'kfd evictions' slices (a process's runs of minutes > 1% evicted, whole csv); layout in atom.health.
+        'kfd evictions' slices (a process's runs of minutes evicted > KFD_EVICTED, whole csv); layout in atom.health.
         A CSV with '#tick' lines (written on change, a zero too): a delta across a gap counts when the ticks cover
         it, a process's sampled time is its tick coverage too, and its mean is over every GPU it was seen on.
         A host shared by nodes: a node takes the processes it named; its first node the ones no node named."""
@@ -850,8 +850,8 @@ class RunImporter:
 
     @staticmethod
     def _eviction_runs(minutes: dict[int, float]) -> list[tuple[int, int, float]]:
-        """(first minute, last minute, evicted s) of each run of minutes > 1% evicted, gaps <= 2 minutes."""
-        hot = sorted(m for m, s in minutes.items() if s > 0.6)
+        """(first minute, last minute, evicted s) of each run of minutes evicted > KFD_EVICTED, gaps <= 2 minutes."""
+        hot = sorted(m for m, s in minutes.items() if s > 60 * KFD_EVICTED)
         runs: list[list[int]] = []
         for m in hot:
             if runs and m - runs[-1][1] <= 3:

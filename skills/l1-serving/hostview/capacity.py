@@ -376,13 +376,15 @@ def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, floor: se
 # -- part 3: closed loop --------------------------------------------------------------------
 def _decode_model(tp) -> dict | None:
     """Decode step time vs batch: the run's decode slope over the intervals at >= DECODE_FIT_FROM of each node's mean
-    batch (atom_decode_slope: the range the bound extrapolates from); N0 = mean batch, t0 = mean wall ms/step
-    (step-weighted, mean over nodes)."""
+    batch (atom_decode_slope: the range the bound extrapolates from), the forward's, else the wall's (no device
+    timer); N0 = mean batch, t0 = mean wall ms/step (step-weighted, mean over nodes)."""
     rows = [r for r in _rows(tp, "SELECT node, dt, steps_per_s, rows_per_s, batches_per_s FROM atom_v_decode_iv")
             if r["steps_per_s"] and r["rows_per_s"] and r["batches_per_s"]]
     tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
     sl = _rows(tp, f"SELECT * FROM atom_decode_slope({DECODE_FIT_FROM})")[0]
-    if not rows or sl["beta_ms_per_row"] is None:
+    fwd = sl["beta_ms_per_row"] is not None
+    slope = sl["beta_ms_per_row"] if fwd else sl["wall_beta_ms_per_row"]
+    if not rows or slope is None:
         return None
     nodes = sorted({r["node"] for r in rows})
     n0, t0 = [], []
@@ -391,8 +393,9 @@ def _decode_model(tp) -> dict | None:
         w = [r["steps_per_s"] * r["dt"] for r in rr]
         n0.append(sum(r["rows_per_s"] / r["batches_per_s"] * x for r, x in zip(rr, w)) / sum(w))
         t0.append(sum(r["dt"] for r in rr) / sum(w) * 1e3)
-    return {"slope_ms_per_row": sl["beta_ms_per_row"], "N0": statistics.fmean(n0), "t0_ms": statistics.fmean(t0),
-            "nodes": len(nodes), "intervals": sl["intervals"]}
+    return {"slope_ms_per_row": slope, "N0": statistics.fmean(n0), "t0_ms": statistics.fmean(t0),
+            "slope_source": "TP rank 0's forward" if fwd else "the wall per step (no forward: the device timer is off)",
+            "nodes": len(nodes), "intervals": sl["intervals" if fwd else "wall_intervals"]}
 
 
 def _decode_at(dm: dict | None, r: float) -> tuple[float, float]:
@@ -851,6 +854,10 @@ def render_md(led: dict) -> str:
                    + ("not measured" if sp is None else f"{sp:.2f} s") + f" of it); {lp.get('regime', '')}."), "",
               "| bound | req/s | new tok/s | vs now |", "|---|---|---|---|"]
         L += [f"| {k} | {x['req_s']:.2f} | {x['new_tok_s']:,.0f} | {x['gain']:+.1%} |" for k, x in lp["bounds"].items()]
+        if lp.get("decode"):
+            d = lp["decode"]
+            L += ["", f"Decode slows along {d['slope_source']}: {d['slope_ms_per_row']:.4f} ms a row ({d['intervals']} "
+                      "intervals, atom_decode_slope)."]
         L += ["", "Knee N* (a ceiling's req/s x the cycle without the producer queue; decode unchanged - slowing): " + "; ".join(
             f"{k} {x['decode unchanged']:.0f}" + (f"-{x['decode slows']:.0f}" if x.get("decode slows") else "")
             for k, x in lp["knee"].items())]

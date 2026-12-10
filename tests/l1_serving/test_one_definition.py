@@ -252,21 +252,26 @@ from types import SimpleNamespace as N
 sys.path[:0] = json.loads(sys.argv[2])
 from hostview import query
 query.SQL_PKG = Path(sys.argv[1])
-from hostview import capacity, cli, compare, criteria
+from hostview import capacity, cli, compare, criteria, verdict
 from hostview.export import importer
 k = N(prod=True, fb=0.5, tok=100.0, stage=lambda x: x)
+v = N(health={"kfd_nodes": ["P-a"], "memory": {}, "memory_missing": [], "gpu_processes": {"P-a": 1},
+              "evicted": [{"node": "P-a", "process": "p", "share": 0.03, "onset_epoch": None}]}, notes=[])
+verdict._health_notes(v)
 out = io.StringIO()
 with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
     cli.main(["verdict", "-h"])
 print(json.dumps({"p1": criteria._p1(k, None), "p7": criteria._p7(k, N(value=1.06)), "fit_r2": capacity.FIT_MIN_R2,
                   "store": capacity.STORE_SHORT, "slow": compare.SLOW, "v1": compare.V1_SHARE,
-                  "kfd": importer.KFD_EVICTED, "help": " ".join(out.getvalue().split())}))
+                  "kfd": importer.KFD_EVICTED, "help": " ".join(out.getvalue().split()), "note": v.notes[0],
+                  "runs": importer.RunImporter._eviction_runs({0: 1.0, 1: 1.5})}))
 """
 
 
 def test_one_definition_every_reader_takes_its_row(tmp_path):
     """With the table's rows moved, P1's and P7's gains, the capacity ledger's fit and Store cut-offs, compare's slow
-    node and V1 cut-offs, the importer's kfd count and the --held-ok help read the moved values."""
+    node and V1 cut-offs, the importer's kfd count and eviction runs, the verdict's eviction note and the --held-ok
+    help read the moved values."""
     moved = {"stage_f": 0.93, "per_token_vs_reference": 1.07, "fit_r2": 0.7, "store_usable_share": 0.9,
              "decode_slow_index": 1.05, "kfd_evicted_share": 0.02, "held_ok": 0.6}
     pkg = _moved_sql(tmp_path, moved)
@@ -277,6 +282,8 @@ def test_one_definition_every_reader_takes_its_row(tmp_path):
     assert (r["fit_r2"], r["store"], r["v1"], r["kfd"]) == (0.7, 0.9, 0.02, 0.02)
     assert r["slow"] == {"producer": 1.07, "decode": 1.05}
     assert "(default 0.6, calibrated on one workload" in r["help"]
+    assert "1 of 1 GPU processes above 2% of the window" in r["note"]
+    assert r["runs"] == [[1, 1, 1.5]]  # a minute is in a run past 2% of it (1.2 s), so minute 0's 1 s is not
 
 
 @pytest.mark.parametrize("cut", [0.05, 0.5])
@@ -386,9 +393,10 @@ def test_one_definition_card_and_verdict_flag_the_same_gpu_active_share(tmp_path
         "PP stage device time is not compute (GPU idle inside the forward)" if flagged else "PP stage paced by its device (GPU)"]
 
 
-def _send_trace(path: Path, queue_x: float) -> str:
+def _send_trace(path: Path, queue_x: float, build_cpu: float | None = None) -> str:
     """A stage-0 pd-send process over a 60 s window: 40 sends of 10 ms, each queued queue_x x its write by its
-    listener span (the xfer's queue_ms) and by its tracepoints (pd.submit -> pd.exec; pd.exec -> pd.done, ok)."""
+    listener span (the xfer's queue_ms) and by its tracepoints (pd.submit -> pd.exec; pd.exec -> pd.done, ok). With
+    build_cpu, each send clocks build_cpu x 5 ms of CPU and holds a 5 ms pd.build."""
     from hostview.trace.writer import TraceWriter
 
     t0, write = 1_800_000_000 * S, 10_000_000
@@ -399,7 +407,10 @@ def _send_trace(path: Path, queue_x: float) -> str:
     worker, listener = w.thread(p, 100, 101, "pd-send-worker_0"), w.thread(p, 100, 102, "mooncake-listener")
     for j in range(40):
         t = t0 + (j + 1) * S
-        w.slice(worker, t, write, "pd.xfer", {"queue_ms": queue_x * write / 1e6})
+        cpu = {} if build_cpu is None else {"cpu_ms": 5.0 * build_cpu, "offcpu_ms": 10.0 - 5.0 * build_cpu}
+        w.slice(worker, t, write, "pd.xfer", {"queue_ms": queue_x * write / 1e6, **cpu})
+        if build_cpu is not None:
+            w.slice(worker, t + write // 10, write // 2, "pd.build")
         for tr, ts, name, kind, b in ((listener, t - int(queue_x * write), "pd.submit", 8, 8),
                                       (worker, t, "pd.exec", 9, 8), (worker, t + write, "pd.done", 10, 1)):
             w.instant(tr, ts, name, {"tp": kind, "a": 5000 + j, "b": b, "instance": 77}, category="tp")
@@ -417,16 +428,99 @@ def test_one_definition_card_flags_a_send_queued_over_its_write(tmp_path, tp_bin
     assert flagged == ({41, 53} if queue_x > 1 else set()), flagged
 
 
+@pytest.mark.parametrize("cut", [0.3, 0.6])
+def test_one_definition_pd_build_view_and_card_read_one_row(tmp_path, tp_bin, monkeypatch, cut):
+    """Sends whose pd.build is on CPU at most 0.4 of its wall: atom_pd_build_cpu's verdict and the card's finding 44
+    both read the pd_build_cpu row, at the table's 0.6 and moved to 0.3."""
+    from hostview import query
+
+    monkeypatch.setattr(query, "SQL_PKG", _moved_sql(tmp_path, {"pd_build_cpu": cut}))
+    trace = _send_trace(tmp_path / "build.pftrace", 0.8, build_cpu=0.4)
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.pdsend_detail")
+        rows = query._rows(tp, "SELECT build_cpu_max, verdict FROM atom_pd_build_cpu WHERE grp = -1")
+    finally:
+        tp.close()
+    waits = 0.4 < cut
+    assert rows == [{"build_cpu_max": pytest.approx(0.4),
+                     "verdict": "pd.build waits more than it runs (GIL or run queue)" if waits else "pd.build may be CPU-bound"}]
+    assert (44 in {o for o, _ in _card(trace)}) == waits
+
+
+def _fit_trace(path: Path) -> str:
+    """A producer with one PP stage over 180 s of 10 s scrapes: in each 30 s interval j its GPU ms/step is
+    10 + 0.01 tok/step + 0.001 ctx/step plus a residual of at most 0.5 ms (10 passes and 10 steps a second)."""
+    from hostview.trace.writer import TraceWriter
+
+    tok, ctx, res = (100, 200, 300, 400, 500, 600), (1000, 3000, 2000, 5000, 4000, 6000), (0.5, -0.5, 0.3, -0.3, 0.2, -0.2)
+    w = TraceWriter(str(path))
+    w.clock_identity(0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), 0, 180 * S, "profiling window", {})
+    sch = w.process(2, "P-a · scheduler (engine metrics)", ["node=P-a"], 1)
+    st = w.process(3, "P-a · PP stage 0 (engine metrics)", ["node=P-a"], 2)
+    series = {(sch, "prefill passes/s"): lambda j: 10.0, (sch, "prefill computed tok/s"): lambda j: 10.0 * tok[j],
+              (sch, "prefill context tok/s"): lambda j: 10.0 * ctx[j], (st, "steps/s"): lambda j: 10.0,
+              (st, "device: compute share"): lambda j: (10 + 0.01 * tok[j] + 0.001 * ctx[j] + res[j]) / 100}
+    for (up, name), fn in series.items():
+        tr = w.counter_track(up, name, "")
+        for k in range(19):
+            w.counter(tr, k * 10 * S, fn(min(k // 3, 5)))
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("cut", [0.5, 0.999])
+def test_one_definition_capacity_card_reads_the_fit_row(tmp_path, tp_bin, monkeypatch, cut):
+    """The card's 30 s pass-time fit is POOR past the fit_r2 row: not at 0.5, and at 0.999 over a fit that
+    explains most but not all of the stage's time."""
+    from hostview import query
+
+    monkeypatch.setattr(query, "SQL_PKG", _moved_sql(tmp_path, {"fit_r2": cut}))
+    tp = query._tp(_fit_trace(tmp_path / "fit.pftrace"))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        (fit,) = query._rows(tp, "SELECT n, r2 FROM atom_cap_fit30")
+        (row,) = query._rows(tp, "SELECT note FROM atom_card WHERE ord = 1801")
+    finally:
+        tp.close()
+    assert fit["n"] == 6 and 0.8 < fit["r2"] < 0.999, fit
+    assert row["note"].startswith("POOR FIT (R2 < 0.999)") == (cut == 0.999), row
+
+
+@pytest.mark.parametrize("cut", [0.01, 0.02])
+def test_one_definition_eviction_view_and_card_read_one_row(tmp_path, tp_bin, monkeypatch, cut):
+    """A GPU process evicted 1.5% of minute 1 and 6% of minute 2 (2.5% of the window): its first minute above the
+    kfd_evicted_share row is 1 at 1%, 2 at 2%, and card finding 9 names that row."""
+    from hostview import query
+
+    monkeypatch.setattr(query, "SQL_PKG", _moved_sql(tmp_path, {"kfd_evicted_share": cut}))
+    trace = _window_trace(tmp_path / "kfd.pftrace", 180.0,
+                          {"kfd evicted share": [(0, 0.0), (60 * S, 0.015), (120 * S, 0.06)]}, "P-a · gpu proc")
+    first = 1 if cut == 0.01 else 2
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.health")
+        (ev,) = query._rows(tp, "SELECT share, first_minute FROM atom_health_eviction")
+    finally:
+        tp.close()
+    assert (ev["share"], ev["first_minute"]) == (pytest.approx(0.025), first)
+    (row,) = [r for (o, _), r in _card(trace).items() if o == 9]
+    assert f"first minute above {100 * cut:g}%: {first} " in row["value"], row["value"]
+
+
 # -- one view per fact -----------------------------------------------------------------------------
-def _engine_trace(path: Path, tracks: dict[str, dict[str, list]], requests=()) -> str:
-    """A 600 s window with engine-metric processes ('P-h1 · <role> (engine metrics)': {track: (ts s, value) points})
-    and client request slices (ts s, dur s, args)."""
+def _engine_trace(path: Path, tracks: dict[str, dict[str, list]], requests=(), notes=None, conc=None) -> str:
+    """A 600 s window (at concurrency conc) with engine-metric processes ('P-h1 · <role> (engine metrics)': {track:
+    (ts s, value) points}), client request slices (ts s, dur s, args) and tracepoint notes ({process: {thread:
+    [(ts s, kind, a, b, seq_key)]}})."""
     from hostview.trace.writer import TraceWriter
 
     t0 = 1_800_000_000 * S
     w = TraceWriter(str(path))
     w.clock_identity(t0)
-    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), t0, 600 * S, "profiling window", {})
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), t0, 600 * S, "profiling window",
+            {"conc": conc} if conc else {})
     for i, (proc, tr) in enumerate(tracks.items()):
         up = w.process(100 + i, proc, [f"node={proc.split(' · ')[0]}"], 10 + i)
         for name, pts in tr.items():
@@ -436,6 +530,14 @@ def _engine_trace(path: Path, tracks: dict[str, dict[str, list]], requests=()) -
     lane = w.track(w.process(3, "client · requests (aiperf, one lane per in-flight slot)", ["role=client"], 3), "slot")
     for ts, dur, args in requests:
         w.slice(lane, t0 + int(ts * S), int(dur * S), "request", args)
+    for i, (proc, threads) in enumerate((notes or {}).items()):
+        pid = 200 + 10 * i
+        up = w.process(pid, proc, [f"node={proc.split(' · ')[0]}", f"pid={pid}"], pid)
+        for j, (name, rows) in enumerate(threads.items()):
+            tr = w.thread(up, pid, pid + j, name)
+            for ts, kind, a, b, seq in rows:
+                w.instant(tr, t0 + round(ts * S), kind, {"tp": 0, "a": a, "b": b, "instance": pid,
+                                                         **({"seq_key": seq} if seq else {})}, category="tp")
     w.close()
     return str(path)
 
@@ -463,6 +565,8 @@ def test_one_definition_stage_f_is_one_view(tmp_path, tp_bin):
     v = verdict.build(trace)
     assert {s["stage"]: (s["F"], s["R"]) for s in v.producer["stages"]} == {
         0: (pytest.approx(0.6), pytest.approx(0.1)), 1: (pytest.approx(f1), pytest.approx(0.05))}
+    # the scheduler's feed over its own seconds, not over the binding stage's (which missed a scrape)
+    assert (v.producer["computed_tok_s"], v.producer["passes_per_s"]) == (pytest.approx(1000.0), pytest.approx(1.0))
     tp = query._tp(trace)
     try:
         for m in ("pp", "capacity"):
@@ -558,25 +662,112 @@ def test_one_definition_the_ttft_split_reads_the_phases_requests(tmp_path, tp_bi
     assert v.ttft["segments"]["producer queue (incl. Store-load waits)"] == pytest.approx(0.5) == s["p_queue_s"]
 
 
-def test_one_definition_capacity_reads_the_decode_slope(tmp_path, tp_bin):
-    """A decode whose forward grows 0.05 ms a row and its wall 0.07 (the gap grows too): the capacity ledger's
-    decode model takes the run's forward slope (atom_decode_slope), as the verdict's D3 does, not its own wall fit."""
-    from hostview import capacity, query, verdict
+# One request chain (s): P queues 0.2, prefills 0.5, hands off; the send waits 0.1 for its ask, queues 0.05 and
+# writes 0.1; D lands it 0.05 later and decodes its first token 0.1 after that (P arrive -> D first token 1.1 s).
+_CHAIN = {
+    "P-h1 · EngineCore_PP0 (head)": {"MainThread": [(100.0, "req.arrive", 42, 0, 1), (100.2, "req.admit", 42, 1000, 1),
+                                                    (100.7, "d.first", 42, 0, 1), (100.71, "pd.handoff", 42, 77, 1)]},
+    "P-h1 · pd-send pp0": {"listener": [(100.8, "pd.submit", 77, 4, 0)],
+                           "worker": [(100.85, "pd.exec", 77, 4, 0), (100.95, "pd.done", 77, 1, 0)]},
+    "D0-h2 · EngineCore": {"MainThread": [(100.72, "req.arrive", 9, 0, 2), (100.73, "d.recv", 77, 9, 2),
+                                          (101.0, "d.landed", 9, 500 << 32 | 1000, 2), (101.1, "d.first", 9, 0, 2)]},
+}
+_LITTLE = {"P-h1 · scheduler (engine metrics)": {  # Little: producer queue 1.5 / 3 = 0.5 s, running 1.5 / 3
+    "request queue seconds/s": _every(-1, 61, 1.5), "requests queued/s": _every(-1, 61, 3.0),
+    "requests_running": _every(-1, 61, 1.5), "requests finished/s": _every(-1, 61, 3.0),
+    "requests_parked_kv_load": _every(-1, 61, 0.0)},
+    "D0-h2 · decode engine (engine metrics)": {"request queue seconds/s": _every(-1, 61, 0.9),
+                                                "requests queued/s": _every(-1, 61, 3.0)}}
 
+
+def _split_and_loop(trace: str) -> tuple[dict, dict, dict]:
+    """atom_ttft_split, the hand-off summary and the closed loop of a trace."""
+    from hostview import query
+
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.capacity")
+        return tuple(query._rows(tp, f"SELECT * FROM {t}")[0]
+                     for t in ("atom_ttft_split", "atom_agentx_summary", "atom_cap_loop"))
+    finally:
+        tp.close()
+
+
+def test_one_definition_the_ttft_split_takes_the_tracepoint_chain(tmp_path, tp_bin):
+    """A complete request chain in the window beside the queue counters: the verdict's split, the hand-off summary
+    and the closed loop read the chain's means (producer queue 0.2 s), not Little's (0.5 s)."""
+    from hostview import verdict
+
+    trace = _engine_trace(tmp_path / "chain.pftrace", _LITTLE, [(100, 10, {"ttft_ms": 1200.0})], _CHAIN, conc=8)
+    split, summary, loop = _split_and_loop(trace)
+    v = verdict.build(trace)
+    assert split["source"] == v.ttft["source"] == "tracepoints"
+    assert v.ttft["segments"] == {"producer queue (incl. Store-load waits)": pytest.approx(0.2),
+                                  "producer running (prefill)": pytest.approx(0.5),
+                                  "decode queue excl. P->D transfer": pytest.approx(0.15),
+                                  "P->D transfer": pytest.approx(0.15), "first decode step": pytest.approx(0.1)}
+    assert (summary["p_queue_s"], summary["d_xfer_s"]) == (pytest.approx(0.2), pytest.approx(0.15))
+    assert (loop["producer_queue_s"], loop["producer_running_s"]) == (pytest.approx(0.2), pytest.approx(0.5))
+
+
+def test_one_definition_the_closed_loop_reads_the_ttft_split(tmp_path, tp_bin):
+    """No requests_running and no request parked on a Store load: the split and the closed loop both leave the
+    producer's running time not measured (never 0 s) and measure a park of 0 s."""
+    tracks = {k: {t: x for t, x in tr.items() if t != "requests_running"} for k, tr in _LITTLE.items()}
+    trace = _engine_trace(tmp_path / "little.pftrace", tracks, [(100, 10, {"ttft_ms": 1200.0})], conc=8)
+    split, _summary, loop = _split_and_loop(trace)
+    assert split["source"] == "little"
+    for r in (split, loop):
+        assert (r["producer_queue_s"], r["producer_running_s"], r["store_park_s"]) == (pytest.approx(0.5), None, 0.0)
+
+
+def _decode_trace(path: Path, forward: bool) -> str:
+    """A decode whose wall grows 0.07 ms a row and, with forward, its forward 0.05 (the gap grows too)."""
     n = {k: 64 + 4 * (k % 16) for k in range(-1, 62)}
     sps = {k: 1000 / (12 + 0.07 * n[k]) for k in n}
-    tr = {"decode steps/s": sps, "gpu forwards/s (tp_rank 0)": sps, "decode batches/s (dp_rank 0)": sps,
-          "gpu forward share (tp_rank 0)": {k: (10 + 0.05 * n[k]) * sps[k] / 1000 for k in n},
+    tr = {"decode steps/s": sps, "decode batches/s (dp_rank 0)": sps,
           "decode batch rows/s (dp_rank 0)": {k: n[k] * sps[k] for k in n}}
-    trace = _engine_trace(tmp_path / "dec.pftrace", {"D0-h2 · decode engine (engine metrics)": {
+    if forward:
+        tr |= {"gpu forwards/s (tp_rank 0)": sps,
+               "gpu forward share (tp_rank 0)": {k: (10 + 0.05 * n[k]) * sps[k] / 1000 for k in n}}
+    return _engine_trace(path, {"D0-h2 · decode engine (engine metrics)": {
         name: [(10.0 * k, x) for k, x in pts.items()] for name, pts in tr.items()}})
+
+
+def _decode_model(trace: str) -> dict:
+    from hostview import capacity, query
+
     tp = query._tp(trace)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.verdict")
-        dm = capacity._decode_model(tp)
+        return capacity._decode_model(tp)
     finally:
         tp.close()
+
+
+def test_one_definition_capacity_reads_the_decode_slope(tmp_path, tp_bin):
+    """The capacity ledger's decode model takes the run's forward slope (atom_decode_slope), as the verdict's D3
+    does, not its own wall fit."""
+    from hostview import verdict
+
+    trace = _decode_trace(tmp_path / "dec.pftrace", forward=True)
+    dm = _decode_model(trace)
     assert dm["slope_ms_per_row"] == pytest.approx(0.05) == verdict.build(trace).decode[0]["beta_ms_per_row"]
+    assert dm["slope_source"] == "TP rank 0's forward"
+
+
+def test_one_definition_capacity_falls_back_to_the_wall_slope(tmp_path, tp_bin):
+    """Without the device timer (no forward share) the decode model takes the wall's slope from the same view, so
+    the closed loop keeps its 'decode slows' bounds and knee."""
+    from hostview import capacity
+
+    dm = _decode_model(_decode_trace(tmp_path / "dec.pftrace", forward=False))
+    assert dm["slope_ms_per_row"] == pytest.approx(0.07) and dm["slope_source"].startswith("the wall per step")
+    lp = {"conc": 64.0, "finished_per_s": 2.0, "latency_s": 20.0, "ttft_s": 2.0, "z_s": 12.0, "producer_queue_s": 1.0,
+          "producer_running_s": 0.5, "store_park_s": None, "inflight": 40.0, "think_per_req_s": 0.0, "follow_ups": 0,
+          "requests": 100}
+    loop = capacity._loop(lp, dm, {"A": 5000.0}, 1000.0)
+    assert "queue 0, decode slows" in loop["bounds"] and loop["knee"]["A"]["decode slows"] is not None
 
 
 def test_one_definition_the_small_pass_cut_follows_the_token_budget():

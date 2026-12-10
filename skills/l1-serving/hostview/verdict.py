@@ -377,8 +377,9 @@ def _producer(tp, v: Verdict) -> None:
     step, step_src = _token_budget(v)
     # passes beyond full steps on the binding stage: x the run's own per-pass fixed cost (_p3_fit) = P3
     excess = sum(max(0.0, passes.get(r["ts"], 0.0) - tok.get(r["ts"], 0.0) / step) for r in by[b])
-    tok_s = sum(tok.values()) / T
-    pas_s = sum(passes.values()) / T
+    feed_s = sum(f["dt"] for f in feed.values())  # the feed's own seconds: a stage that missed a scrape does not inflate it
+    tok_s = sum(tok.values()) / feed_s if feed_s else 0.0
+    pas_s = sum(passes.values()) / feed_s if feed_s else 0.0
     v.producer = {
         "F_upper": upper, "F_source": _f_upper_text(v) if upper else "atom:pp_stage_seconds_total part gpu_forward",
         "full_step_tok": step, "full_step_source": step_src,
@@ -873,17 +874,19 @@ def _quantiles(tp) -> dict[str, dict[str, float]]:
 
 # -- TTFT -----------------------------------------------------------------------------------
 def _ttft(tp, v: Verdict) -> None:
-    """Mean TTFT by segment over the phase's requests (atom_ttft_split: producer queue, producer running = prefill,
-    decode queue of which the P->D transfer, the Store-load park inside the queue) and one decode step; their sum
-    against the client's mean TTFT."""
+    """Mean TTFT by segment over the phase's requests (atom_ttft_split: the tracepoint chains' means when the window
+    holds one, else Little's law: producer queue, producer running = prefill, decode queue of which the P->D
+    transfer, the Store-load park inside the queue) and the first decode (the chains', else one decode step); their
+    sum against the client's mean TTFT."""
     if v.aggregated:
         v.why["ttft"] = "not applicable: aggregated server: the split is the P/D path's (producer queue, P->D transfer)"
         return
-    tp.query("INCLUDE PERFETTO MODULE atom.requests")
+    tp.query("INCLUDE PERFETTO MODULE atom.tp_summary")
     t = _rows(tp, "SELECT * FROM atom_ttft_split")[0]
     miss = [k for k, x in (("the producer's queue time (atom:request_queue_time_seconds of the prefill server)",
                             t["producer_queue_s"]),
-                           ("the producer's finished requests (atom:requests_finished_total)", t["producer_running_s"]),
+                           ("the producer's running and finished requests (atom:requests_running, "
+                            "atom:requests_finished_total)", t["producer_running_s"]),
                            ("the decode queue time (atom:request_queue_time_seconds of a decode server)", t["decode_queue_s"]),
                            ("client TTFT (request slices: " + (_cov_status(v, "records") or "none in the window") + ")",
                             t["client_mean_s"])) if x is None]
@@ -891,7 +894,9 @@ def _ttft(tp, v: Verdict) -> None:
         v.why["ttft"] = "not measured: " + "; ".join(miss) + " not in the trace"
         v.notes.append(f"TTFT split: {v.why['ttft']}")
         return
-    step = sum(d["wall_ms"] for d in v.decode) / len(v.decode) / 1000 if v.decode else None  # None: no decode steps
+    step = t["first_decode_s"]
+    if step is None and v.decode:  # Little's split: one decode step
+        step = sum(d["wall_ms"] for d in v.decode) / len(v.decode) / 1000
     # no P->D transfer series: the transfer stays inside the decode queue segment, unsplit (never a 0 s transfer)
     seg = {PQ: t["producer_queue_s"], PR: t["producer_running_s"], "decode queue excl. P->D transfer": t["decode_queue_s"],
            "P->D transfer": t["pd_transfer_s"], "first decode step": step}
@@ -901,7 +906,7 @@ def _ttft(tp, v: Verdict) -> None:
     if t["pd_transfer_s"] is None:
         un["P->D transfer"] = ("not measured (no atom:pd_kv_transfer_seconds of a decode server): inside the decode "
                                "queue segment")
-    v.ttft = {"client_mean_s": client, "requests": t["requests"], "segments": seg, "sum_s": tot, "closure": tot / client - 1,
+    v.ttft = {"source": t["source"], "client_mean_s": client, "requests": t["requests"], "segments": seg, "sum_s": tot, "closure": tot / client - 1,
               "store_load_wait_s_E": t["store_park_s"], "unmeasured": un}
 
 
@@ -1283,7 +1288,7 @@ def _health_notes(v: Verdict) -> None:
     for n in sorted({r["node"] for r in h["evicted"] if r["share"] > EVICTED_OK}):
         rs = [r for r in h["evicted"] if r["node"] == n and r["share"] > EVICTED_OK]
         first = min(rs, key=lambda r: r["onset_epoch"] or float("inf"))
-        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above 1% of the window, "
+        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above {EVICTED_OK:.0%} of the window, "
                        f"{_onset(first)}; worst {rs[0]['process']} {rs[0]['share']:.1%}")
     for n, m in sorted(h["memory"].items()):
         rates = [f"{label} {m[k]['mean']:.2f}/s (max {m[k]['max']:.0f})" for k, label in MEM_RATES if k in m]
@@ -2152,7 +2157,8 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         gap = [k for k in un if k != "P->D transfer"]
         ok = (abs(t["closure"]) <= TH["ttft_closure"] and pq <= pr) if not gap else (False if pq > pr else None)
         C(Criterion("S6", "TTFT", round(t["closure"], 4), t6, ok,
-                    "atom_ttft_split (queue times, Little; the phase's requests)", "D",
+                    "atom_ttft_split (" + ("the tracepoint chains' means" if t["source"] == "tracepoints"
+                                          else "queue times, Little") + "; the phase's requests)", "D",
                     f"client {t['client_mean_s']:.2f} s = " + " + ".join(f"{k} {x:.2f}" if x is not None else f"{k} {un[k]}"
                                                                      for k, x in sg.items())
                     + f" = {t['sum_s']:.2f} s ({t['closure']:+.1%})"

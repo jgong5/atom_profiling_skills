@@ -21,6 +21,8 @@ INCLUDE PERFETTO MODULE atom.verdict;
 INCLUDE PERFETTO MODULE atom.stages;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.agentx;
+INCLUDE PERFETTO MODULE atom.tp_summary;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Every head scrape per producer node (also the import's pad before and after the window): passes, new
 -- and context tokens in [ts, ts_next).
@@ -117,8 +119,7 @@ FROM k JOIN e USING (stage)
 ORDER BY k.stage;
 
 -- One row: the closed loop. C = the point's concurrency; client: finished per s, mean in service,
--- latency and TTFT; producer: queue s (request_queue_time, counts a request parked on a Store
--- load), running s and Store-load park s (Little: running / parked over finished per s); think
+-- latency and TTFT; producer: queue s, running s and Store-load park s (atom_ttft_split); think
 -- s per request (follow-up turns' think over all requests); the bound with the producer queue gone
 -- (decode unchanged), A's req/s (finished per s x A / measured) and the knee N*; the bound and the knee are
 -- NULL when more requests are in service than C (Z < 0: requests overlap, not a closed loop of C).
@@ -129,20 +130,13 @@ CREATE PERFETTO TABLE atom_cap_loop(
   measured_over_bound DOUBLE
 ) AS
 WITH c AS (SELECT CAST(EXTRACT_ARG(arg_set_id, 'debug.conc') AS DOUBLE) AS conc FROM slice WHERE name = 'profiling window' LIMIT 1),
-m AS (  -- an absent series stays NULL (sum over no row), never 0
-  SELECT sum(iif(track = 'request queue seconds/s', mean, NULL)) AS q_s, sum(iif(track = 'requests queued/s', mean, NULL)) AS q_n,
-    sum(iif(track = 'requests_running', mean, NULL)) AS run, sum(iif(track = 'requests finished/s', mean, NULL)) AS fin,
-    sum(iif(track = 'requests_parked_kv_load', mean, NULL)) AS parked
-  FROM atom_proc_counter_mean WHERE role = 'scheduler (engine metrics)'
-),
 th AS (SELECT count(*) AS n, sum(iif(follow_up, 1, 0)) AS fu, sum(iif(follow_up, think_s, 0)) AS think FROM atom_agentx_turn),
 x AS (
   SELECT c.conc, s.finished_per_s, s.inflight, s.latency_mean_s AS lat, s.ttft_mean_s AS ttft,
     (c.conc - s.inflight) / s.finished_per_s AS z, th.think / th.n AS think_req, th.fu, th.n,
-    iif(m.q_n > 0, m.q_s / m.q_n, NULL) AS pq, iif(m.fin > 0, m.run / m.fin, NULL) AS prun,
-    iif(m.fin > 0, m.parked / m.fin, NULL) AS park,
+    t.producer_queue_s AS pq, t.producer_running_s AS prun, t.store_park_s AS park,
     (SELECT measured_over_a FROM atom_cap_a) AS share
-  FROM c, atom_agentx_summary s, m, th
+  FROM c, atom_agentx_summary s, atom_ttft_split t, th
   WHERE c.conc > 0 AND s.finished_per_s > 0
 )
 SELECT conc, finished_per_s, inflight, lat AS latency_s, ttft AS ttft_s, z AS z_s, think_req AS think_per_req_s,
@@ -166,7 +160,7 @@ FROM atom_cap_a
 UNION ALL
 SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', f.stage),
   printf('%.1f ms + %.3f us/new tok + %.1f ns/ctx tok; R2 %.3f', f.a_ms, f.b_us, f.c_ns, f.r2),
-  iif(f.r2 < 0.8, 'POOR FIT (R2 < 0.8): the stage''s time does not follow its tokens; ', '')
+  iif(f.r2 < atom_th('fit_r2'), printf('POOR FIT (R2 < %g): the stage''s time does not follow its tokens; ', atom_th('fit_r2')), '')
     || printf('%d intervals; a +- %.1f ms, b +- %.3f us; tok/step %,d..%,d, ctx/step %,d..%,d (valid there); '
     || 'corr(tok, ctx) %.2f', f.n, f.se_a_ms, f.se_b_us, CAST(f.tok_min AS INT), CAST(f.tok_max AS INT),
     CAST(f.ctx_min AS INT), CAST(f.ctx_max AS INT), f.corr_tok_ctx)
