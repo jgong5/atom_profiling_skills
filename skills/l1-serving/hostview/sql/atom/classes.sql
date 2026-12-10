@@ -6,7 +6,7 @@
 -- detail window, atom.ledger's over the full window). No other module: it reads no slices.
 
 -- Span name (and parent name) -> class, first match by prio. Names are the
--- attach catalogs' labels (hostview/attach/catalog.py). A rule with
+-- attach catalogs' labels (runtime/atom_sysprof_catalog.py). A rule with
 -- unless_span applies only to traces without a span of that name (an older
 -- catalog that did not split the wait out). rpc.dequeue's own time (the
 -- unpickle of the batch: the worker's end of dispatch) is host. ATOM main's

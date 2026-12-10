@@ -30,8 +30,9 @@ from __future__ import annotations
 import glob
 import json
 import os
-import struct
 from dataclasses import dataclass, field
+
+from drain import DRAIN_GLOB, drain_pid
 
 _PATH_FIELDS = {"drain": "spans", "mojo": "mojo", "threads_csv": "threads_csv", "proc_csv": "proc_csv"}
 
@@ -69,23 +70,6 @@ def _pid_of(key: str) -> int | None:
         return int(key.rsplit("-", 1)[-1])
     except ValueError:
         return None
-
-
-def drain_pid(path: str) -> int | None:
-    """A drain file's writer pid: from its first header (the drainer writes "ATSPANF1",
-    the base size, then an HDR1 whose fixed part holds the pid at byte 28), else from
-    the name (spans-<host>-<pid>-<start_ticks>.bin or v1 spans-<host>-<pid>.bin)."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(32)
-        if head[:8] == b"ATSPANF1" and head[12:16] == b"HDR1" and len(head) == 32:
-            return struct.unpack_from("<I", head, 28)[0]
-    except OSError:
-        pass
-    parts = os.path.basename(path)[: -len(".bin")].split("-")
-    if len(parts) >= 4 and parts[-1].isdigit() and parts[-2].isdigit():
-        return int(parts[-2])
-    return int(parts[-1]) if parts[-1].isdigit() else None
 
 
 class NodeDir:
@@ -148,7 +132,7 @@ class NodeDir:
             return r
 
         files = sorted((f for d in (os.path.join(self.path, "spans"), *self.extra_spans)
-                        for f in glob.glob(os.path.join(d, "spans-*.bin"))), key=os.path.getmtime)
+                        for f in glob.glob(os.path.join(d, DRAIN_GLOB))), key=os.path.getmtime)
         for f in files:  # only where procs.jsonl names no drain file
             if f in named or (pid := drain_pid(f)) is None:
                 continue

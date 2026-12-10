@@ -25,7 +25,7 @@ def sp():
     """The host view's modules (sp.load(name) imports one of them); check and catalog loaded."""
     return types.SimpleNamespace(
         check=importlib.import_module("hostview.attach.check"),
-        catalog=importlib.import_module("hostview.attach.catalog"),
+        catalog=importlib.import_module("atom_sysprof_catalog"),
         load=importlib.import_module,
     )
 

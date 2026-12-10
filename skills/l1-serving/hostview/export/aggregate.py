@@ -52,7 +52,7 @@ from array import array
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from hostview.attach.spans import CLIPPED, RESUMED, decode
+from atom_sysprof_spans import CLIPPED, RESUMED, decode
 from hostview.trace.writer import _TE, TraceWriter
 
 S = 1_000_000_000

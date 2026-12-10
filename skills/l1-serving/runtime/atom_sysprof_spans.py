@@ -35,7 +35,7 @@ What it does:
     the return value `_rv` at PY_RETURN), one ARG record each; decode() hangs them on the
     slice (Slices.args_of / arg_map). Targets without args keep the plain callbacks.
   * tracepoint notes: arming a role also arms the engine tree's tracepoint module,
-    atom.utils.tracepoints, else atom.sysprof.tp (older trees), when it has one
+    atom.utils.tracepoints, when it has one
     (note(kind, a, b) at the engine's own call sites): one NOTE record (time, tp
     kind, thread slot) and two (NOTE_A, NOTE_B: a, b) a note; decode() returns them
     as "notes" (Notes). Kinds 32-34, so decoders older than notes skip them.
@@ -65,7 +65,6 @@ import bisect
 import contextlib
 import gc
 import importlib.abc
-import importlib.util
 import inspect
 import itertools
 import json
@@ -83,32 +82,20 @@ import types
 import zlib
 from array import array
 
-try:
-    from . import catalog as _catalog
-except ImportError:  # standalone: the catalog sits next to this file
-    _here = os.path.dirname(os.path.abspath(__file__))
-    for _name in ("atom_sysprof_catalog.py", "catalog.py"):
-        _path = os.path.join(_here, _name)
-        if os.path.exists(_path):
-            _spec = importlib.util.spec_from_file_location("atom_sysprof_catalog", _path)
-            _catalog = importlib.util.module_from_spec(_spec)
-            _spec.loader.exec_module(_catalog)
-            break
-    else:
-        raise ImportError(f"sysprof spans: no atom_sysprof_catalog.py next to {__file__}") from None
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import atom_sysprof_catalog as _catalog
+from drain import (BASE, HDR, HDR_JSON_MAX, HDR_MAGIC, REC, THR, THR_OFF, THR_SLOTS,
+                   drain_name, read_header, scan, write_block, write_header, write_records)
 
 # record: ts_ns (or thread-CPU ns for CPU_*), seq32, fid (GC: generation / collected), kind, thread slot
-REC = struct.Struct("<qIHBB")
 ENTER, EXIT, GC_START, GC_STOP, YIELD, RESUME, CPU_ENTER, CPU_EXIT = 1, 2, 3, 4, 5, 6, 7, 8
 ARG0, ARGS_MAX = 9, 3  # kinds ARG0.. ARG0+2: a span's int64 args, the value in the ts field
 # a tp note: NOTE (ts, fid = tp kind), then NOTE_A / NOTE_B (a / b in the ts field, fid = NOTE's seq & 0xFFFF)
 NOTE, NOTE_A, NOTE_B = 32, 33, 34
 _NOTE_CHECK = struct.Struct("<qqH")  # a, b, kind: packed into a scratch before any ring slot is claimed
-HDR = struct.Struct("<8sIIIIqqqI")  # magic, version, pid, rec_size, nrec, mono0, real0, boot0, json_len
-HDR_JSON_MAX = 60 * 1024
-THR = struct.Struct("<qQ48s")  # native tid, ident, name
-THR_OFF, THR_SLOTS = 64 * 1024, 256
-BASE = THR_OFF + THR_SLOTS * THR.size  # records start here (80 KiB)
 _GEN_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 DEFAULT_RECORDS = 1 << 22
 
@@ -806,7 +793,7 @@ def _write_anchor(json_len: int | None = None) -> None:
     mm = _S["mm"]
     if json_len is None:
         json_len = HDR.unpack_from(mm, 0)[-1]
-    HDR.pack_into(mm, 0, b"ATSPAN01", 1, os.getpid(), REC.size, _S["nrec"],
+    HDR.pack_into(mm, 0, HDR_MAGIC, 1, os.getpid(), REC.size, _S["nrec"],
                   time.perf_counter_ns(), time.time_ns(), time.clock_gettime_ns(time.CLOCK_BOOTTIME),
                   json_len)
 
@@ -820,7 +807,7 @@ def _refresh_title() -> bool:
     return True
 
 
-TP_MODULES = ("atom.utils.tracepoints", "atom.sysprof.tp")  # ATOM's, then an older tree's patch
+TP_MODULES = ("atom.utils.tracepoints",)
 
 
 def _tp_module():
@@ -966,14 +953,6 @@ def _start_ticks() -> int:
         return time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
 
 
-def drain_name(host: str, pid: int, start_ticks: int) -> str:
-    """The drain file of one process life: spans-<host>-<pid>-<start_ticks>.bin.
-    start_ticks (/proc/<pid>/stat field 22) differs for a pid's next life, so a reused
-    pid never appends to an old life's file (v1 files, spans-<host>-<pid>.bin, could
-    hold several lives: decode() reads one). Readers parse it against the known host;"""
-    return f"spans-{host}-{pid}-{start_ticks}.bin"
-
-
 def _start_drainer(out_dir: str) -> None:
     os.makedirs(out_dir, exist_ok=True)
     path = _S["drain_path"]
@@ -982,20 +961,6 @@ def _start_drainer(out_dir: str) -> None:
     t = threading.Thread(target=_drain_loop, args=(path, stop), name="sysprof-drain", daemon=True)
     t.start()
     _S["drain_thread"] = t
-
-
-def _append(fd: int, buf: bytes, good: int) -> int:
-    """Append buf whole or not at all: a failed or short write (ENOSPC, NFS) is cut
-    back to `good`, the size after the last whole chunk. -> the new good size."""
-    try:
-        n = os.write(fd, buf)
-    except OSError:
-        n = -1
-    if n != len(buf):
-        with contextlib.suppress(OSError):
-            os.ftruncate(fd, good)
-        raise OSError(f"short write ({n} of {len(buf)} B at {good})" if n >= 0 else f"write failed at {good}")
-    return good + n
 
 
 _PLANE0 = bytes(range(256))
@@ -1087,7 +1052,7 @@ def _drain_loop(path: str, stop: threading.Event, overlap: int = 256) -> None:
             if fd is None:
                 f = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
                 try:
-                    good = _append(f, b"ATSPANF1" + struct.pack("<I", BASE), os.fstat(f).st_size)
+                    good = write_block(f)
                 except OSError:
                     os.close(f)
                     raise
@@ -1095,7 +1060,7 @@ def _drain_loop(path: str, stop: threading.Event, overlap: int = 256) -> None:
                 continue
             hdr = mm[HDR.size:BASE]
             if hdr != seen:  # 80 KiB compare in C, once a second
-                good = _append(fd, b"HDR1" + mm[:BASE], good)
+                good = write_header(fd, mm, good)
                 seen = hdr
             n = int(repr(_SEQ)[6:-1])  # "count(N)": the next seq to be handed out
             lo = max(last - overlap if hold is None else min(last - overlap, hold), n - nrec, 0)
@@ -1106,8 +1071,7 @@ def _drain_loop(path: str, stop: threading.Event, overlap: int = 256) -> None:
                 m = min(n - k, nrec - i)
                 chunks.append((k, mm[BASE + i * REC.size:BASE + (i + m) * REC.size]))
                 k += m
-            good = _append(fd, b"REC1" + mm[:HDR.size] + struct.pack("<qq", lo, n) + b"".join(c for _k, c in chunks),
-                           good)
+            good = write_records(fd, mm, lo, n, chunks, good)
             try:
                 hold = _first_unpacked(chunks, max(last, lo))
             except Exception as exc:  # noqa: BLE001 - never expected; the drain goes on with the overlap
@@ -1173,10 +1137,6 @@ FLAGS = ("", "unwound", "clipped", "resumed")  # Slices.flag codes -> the old fl
 UNWOUND, CLIPPED, RESUMED = 1, 2, 3
 _NO_CPU = -(1 << 63)
 _M32 = 0xFFFFFFFF
-_REC_HEAD = 4 + HDR.size + 16  # "REC1", the fixed header, lo, hi
-_FILE_MAGIC, _HDR_MAGIC = b"ATSPANF1", b"ATSPAN01"
-
-
 class Slices:
     """Decoded slices as array columns (~30 B a slice, no Python object per slice).
     Reads as the tuples decode() always returned, by index or iteration:
@@ -1295,111 +1255,6 @@ def _tp_names(meta: dict) -> dict[int, str]:
     return out
 
 
-def _find_magic(fd: int, start: int, size: int) -> int:
-    """Offset of the next b"ATSPANF1" at or after start, else -1."""
-    pos = start
-    while pos < size:
-        buf = os.pread(fd, min(1 << 22, size - pos), pos)
-        i = buf.find(_FILE_MAGIC)
-        if i >= 0:
-            return pos + i
-        if pos + len(buf) >= size or len(buf) <= 8:
-            return -1
-        pos += len(buf) - 7
-    return -1
-
-
-_SCAN_BLOCK = 4 << 20
-
-
-def _scan(fd: int, size: int, st: dict) -> list[dict]:
-    """Pass 1, fixed parts only: per life (one ATSPANF1 block) its HDR1 offsets and
-    REC1 chunks [body, records readable, lo, hi, mono, real, boot]. A cut or torn
-    chunk keeps its whole records; a later life (a v1 file: a reused pid appended after
-    a torn chunk) is found by its magic; anything else ends the scan (st truncated /
-    corrupt say where)."""
-    lives: list[dict] = []
-    life, pos, end_ok = None, 0, 0
-    blk_at, blk = 0, b""  # chunk heads from 4 MiB reads: a pread each costs a round trip on NFS
-    while pos < size:
-        if not blk_at <= pos <= blk_at + len(blk) - _REC_HEAD:
-            blk_at, blk = pos, os.pread(fd, _SCAN_BLOCK, pos)
-        head = blk[pos - blk_at:pos - blk_at + _REC_HEAD]
-        bad = None
-        if head[:8] == _FILE_MAGIC and len(head) >= 12:
-            life = {"start": pos, "base": struct.unpack_from("<I", head, 8)[0], "hdrs": [], "chunks": [],
-                    "pid": None}
-            lives.append(life)
-            pos = end_ok = pos + 12
-            continue
-        tag = head[:4]
-        if life is None:
-            bad = "not a drain file (no ATSPANF1 block)"
-        elif tag == b"HDR1":
-            pid = struct.unpack_from("<I", head, 16)[0] if len(head) >= 20 else None
-            if pos + 4 + life["base"] > size:
-                bad = "header chunk cut"
-            elif head[4:12] != _HDR_MAGIC or (life["pid"] is not None and pid != life["pid"]):
-                bad = "header chunk not this life's"
-            else:
-                life["pid"] = pid
-                life["hdrs"].append(pos)
-                pos = end_ok = pos + 4 + life["base"]
-                continue
-        elif tag == b"REC1" and len(head) == _REC_HEAD:
-            h = HDR.unpack_from(head, 4)
-            lo, hi = struct.unpack_from("<qq", head, 4 + HDR.size)
-            if (h[0] != _HDR_MAGIC or h[3] != REC.size or not 0 <= lo <= hi or hi - lo > max(h[4], 1)
-                    or (life["pid"] is not None and h[2] != life["pid"])):
-                bad = "record chunk header not this life's"
-            else:
-                life["pid"] = h[2]
-                body = pos + _REC_HEAD
-                n = max(0, min(hi - lo, (size - body) // REC.size))
-                life["chunks"].append([body, n, lo, hi, h[5], h[6], h[7]])
-                end_ok = body + n * REC.size
-                if n == hi - lo:
-                    pos = end_ok
-                    continue
-                bad = f"record chunk cut after {n} of {hi - lo} records"
-        else:
-            bad = "chunk cut in its tag or fixed header" if len(head) < _REC_HEAD else f"unknown chunk tag {tag!r}"
-        # A torn chunk can hide a later life's start (v1 file names): look for it from
-        # the start of this life's last chunk.
-        last = -3
-        if life is not None:
-            last = max([life["start"], *life["hdrs"], *(c[0] - _REC_HEAD for c in life["chunks"])])
-        nxt = _find_magic(fd, last + 4, size)
-        st["corrupt"].append(f"{pos}: {bad}" + (f"; next life at {nxt}" if nxt >= 0 else ""))
-        if nxt < 0 or nxt == pos:
-            st["truncated"] = size - end_ok
-            break
-        if life is not None:  # what lies past the next life's magic is not this life's
-            life["hdrs"] = [p for p in life["hdrs"] if p + 4 + life["base"] <= nxt]
-            life["chunks"] = [c for c in life["chunks"] if c[0] <= nxt]
-            for c in life["chunks"]:
-                c[1] = min(c[1], (nxt - c[0]) // REC.size)
-        pos = end_ok = nxt
-    return lives
-
-
-def _read_header(fd: int, life: dict):
-    """The life's last readable header: (meta, fixed tuple, raw bytes) or Nones (a copy
-    taken mid-rewrite is torn: the one before it is used)."""
-    for pos in reversed(life["hdrs"]):
-        raw = os.pread(fd, life["base"], pos + 4)
-        if len(raw) < HDR.size:
-            continue
-        h = HDR.unpack_from(raw, 0)
-        try:
-            meta = json.loads(raw[HDR.size:HDR.size + h[-1]])
-        except ValueError:
-            continue
-        if isinstance(meta, dict):
-            return meta, h, raw
-    return None, None, None
-
-
 def _count_enters(fd: int, chunks: list, upto: int, pats: dict[bytes, str], out: dict) -> None:
     """ENTER records of the FIFO fids in chunks[:upto] (each seq counted once, from the
     last chunk holding it), found by bytes.find: no Python object per record."""
@@ -1508,13 +1363,13 @@ def _decode_fd(fd: int, out: dict, t_range, pad_ns: int, life: int | None, heade
         st["corrupt"].extend(scan_cache["corrupt"])
         st["truncated"] = scan_cache["truncated"]
     else:
-        lives = _scan(fd, os.fstat(fd).st_size, st)
+        lives = scan(fd, os.fstat(fd).st_size, st)
         if scan_cache is not None:
             scan_cache.update(lives=lives, corrupt=list(st["corrupt"]), truncated=st["truncated"])
     if not lives:
         st["error"] = st["error"] or ("empty file" if not st["corrupt"] else "not a drain file")
         return
-    headers = [_read_header(fd, lf) for lf in lives]
+    headers = [read_header(fd, lf) for lf in lives]
     for lf, (meta, _h, _raw) in zip(lives, headers, strict=True):
         ch = lf["chunks"]
         st["lives"].append({"pid": lf["pid"], "start_ticks": (meta or {}).get("start_ticks"), "chunks": len(ch),

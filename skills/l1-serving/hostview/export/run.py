@@ -54,7 +54,7 @@ from pathlib import Path
 
 from hostview import CONTRACT
 from hostview import coverage as cov
-from hostview.attach.spans import decode
+from atom_sysprof_spans import decode
 from hostview.export import naming
 from hostview.export.aggregate import POOL_TID0, aggregate_spans, write_aggregates
 from hostview.export.nodedir import NodeDir, ProcRec, node_dirs

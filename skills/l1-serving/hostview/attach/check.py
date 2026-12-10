@@ -29,10 +29,7 @@ import sysconfig
 from dataclasses import dataclass, field
 from pathlib import Path
 
-try:
-    from . import catalog as _catalog
-except ImportError:  # run as a file next to the catalog
-    import catalog as _catalog  # type: ignore[no-redef]
+import atom_sysprof_catalog as _catalog
 
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCS, ast.ClassDef, ast.Lambda)

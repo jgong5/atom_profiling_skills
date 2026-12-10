@@ -46,7 +46,7 @@ from array import array
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from hostview.attach.spans import _NO_CPU, CLIPPED, FLAGS, decode
+from atom_sysprof_spans import _NO_CPU, CLIPPED, FLAGS, decode
 from hostview.export.nodedir import ProcRec
 from hostview.export.tpnotes import TpNotes
 from hostview.sampling.mojo import resolve_tid

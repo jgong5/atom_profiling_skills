@@ -19,12 +19,6 @@ SKILL = Path(__file__).resolve().parents[2] / "skills" / "l1-serving"
 ATOM_ROOT_ENV = "ATOM_SYSPROF_ATOM_ROOT"
 
 
-def test_runtime_copies_match_the_package():
-    # the hook deploys runtime/; the package imports attach/: one source, two copies
-    for runtime, package in (("atom_sysprof_catalog.py", "catalog.py"), ("atom_sysprof_spans.py", "spans.py")):
-        assert (SKILL / "runtime" / runtime).read_bytes() == (SKILL / "hostview/attach" / package).read_bytes()
-
-
 def test_catalog_resolves_on_the_atom_tree(sp):
     root = os.environ.get(ATOM_ROOT_ENV, "")
     if not root or not (Path(root) / "atom" / "model_engine").is_dir():
@@ -251,7 +245,7 @@ def test_check_arg_rules_are_the_hooks(sp, tmp_path):
         "genexp": "missing"}
     assert got["same.code"].why == "same code as ok" and "more than 3 args" in got["many"].why
     # the oracle is the hook itself: its lookup and its arg compiler on the same source
-    spans = sp.load("hostview.attach.spans")
+    spans = sp.load("atom_sysprof_spans")
     assert (sp.check.ARGS_MAX, sp.check._ARG_RESERVED, sp.check._ARG_TOKEN.pattern) == (
         spans.ARGS_MAX, spans._ARG_RESERVED, spans._ARG_TOKEN.pattern)
     mod = types.ModuleType("atom.n")

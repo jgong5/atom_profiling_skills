@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Tracepoint notes (``atom.sysprof.tp``) -> instants on their threads' tracks, with flows.
+"""Tracepoint notes (``atom.utils.tracepoints``) -> instants on their threads' tracks, with flows.
 
 ``write_process`` hands each process's decoded notes in its range to the export's one
 ``TpNotes`` (``add``); ``write`` puts them out once every process is in, so flows can
@@ -39,14 +39,60 @@ from __future__ import annotations
 
 import bisect
 import itertools
+import zlib
 from array import array
 from collections import Counter, defaultdict
 
-from hostview import tp as T
+# The kinds, names and key() of ATOM's atom.utils.tracepoints, held equal to it by a test.
+REQ_ARRIVE = 1
+REQ_ADMIT = 2
+PP_BATCH = 3
+PP_STAGE_RECV = 4
+PP_STAGE_DONE = 5
+RPC_ENQ = 6
+RPC_DEQ = 7
+PD_SUBMIT = 8
+PD_EXEC = 9
+PD_DONE = 10
+D_LANDED = 11
+D_FIRST = 12
+PD_HANDOFF = 13
+D_RECV = 14
+PD_NOTIFY = 15
 
-SEQ_A = frozenset({T.REQ_ARRIVE, T.REQ_ADMIT, T.D_LANDED, T.D_FIRST, T.PD_HANDOFF})  # a is a seq.id
-SEQ_B = frozenset({T.D_RECV})  # b is
-SEND = (T.PD_SUBMIT, T.PD_EXEC, T.PD_DONE)
+NAMES = {
+    REQ_ARRIVE: "req.arrive",
+    REQ_ADMIT: "req.admit",
+    PP_BATCH: "pp.batch",
+    PP_STAGE_RECV: "pp.stage_recv",
+    PP_STAGE_DONE: "pp.stage_done",
+    RPC_ENQ: "rpc.enq",
+    RPC_DEQ: "rpc.deq",
+    PD_SUBMIT: "pd.submit",
+    PD_EXEC: "pd.exec",
+    PD_DONE: "pd.done",
+    D_LANDED: "d.landed",
+    D_FIRST: "d.first",
+    PD_HANDOFF: "pd.handoff",
+    D_RECV: "d.recv",
+    PD_NOTIFY: "pd.notify",
+}
+
+
+def key(*parts) -> int:
+    """A signed 64-bit id of `parts` (each as its str(), so 7 and "7" agree),
+    the same in every process and run, unlike hash(); 0 if one cannot be made."""
+    try:
+        data = "\x1f".join(map(str, parts)).encode()
+        k = zlib.crc32(data) << 32 | zlib.crc32(data[::-1])
+    except Exception:  # noqa: BLE001 - a part whose str() raises
+        return 0
+    return k - (1 << 64) if k >> 63 else k
+
+
+SEQ_A = frozenset({REQ_ARRIVE, REQ_ADMIT, D_LANDED, D_FIRST, PD_HANDOFF})  # a is a seq.id
+SEQ_B = frozenset({D_RECV})  # b is
+SEND = (PD_SUBMIT, PD_EXEC, PD_DONE)
 FLOW0 = 1 << 56  # flow ids from here: the trace has no other flows
 SLACK_NS = 1_000_000_000  # a match may sit this far after the note it answers (clock error)
 PP_SLACK_NS = 1_000_000  # pp.batch after the stage's recv: the head's fan-out send, then its note (one node)
@@ -93,8 +139,8 @@ class TpNotes:
         li = self._life_of.get(path)
         if li is None:
             li = self._life_of[path] = len(self.lives)
-            self.lives.append({"node": node_idx, "tag": tag, "names": {**T.NAMES, **nt.names},
-                               "instance": T.key(meta.get("host"), meta.get("pid"), meta.get("start_ticks"))})
+            self.lives.append({"node": node_idx, "tag": tag, "names": {**NAMES, **nt.names},
+                               "instance": key(meta.get("host"), meta.get("pid"), meta.get("start_ticks"))})
         inst = self.lives[li]["instance"]
         m2e, (t0, t1) = spans["mono_to_epoch"] + self.shift_ns, t_range
         n_in = n_out = n_thread = 0
@@ -112,7 +158,7 @@ class TpNotes:
             self.kind.append(kind)
             self.a.append(a)
             self.b.append(b)
-            self.seq.append(T.key(inst, a) if kind in SEQ_A else T.key(inst, b) if kind in SEQ_B else 0)
+            self.seq.append(key(inst, a) if kind in SEQ_A else key(inst, b) if kind in SEQ_B else 0)
             self.life.append(li)
             n_in += 1
         st = spans["stats"]
@@ -140,21 +186,21 @@ class TpNotes:
             k = kind[i]
             if seq[i]:
                 by_seq[seq[i]].append(i)
-            if k == T.PD_HANDOFF:
+            if k == PD_HANDOFF:
                 handoff[b[i]].append(i)
-            elif k == T.D_RECV:
+            elif k == D_RECV:
                 if seq[i] not in recv_seen:  # the request's first: a re-admission notes it again
                     recv_seen.add(seq[i])
                     recv[a[i]].append(i)
             elif k in SEND:
                 sends[a[i]][life[i]][b[i] >> 32][k].append(i)
-            elif k == T.D_LANDED:
+            elif k == D_LANDED:
                 landed[seq[i]].append(i)
-            elif k in (T.PP_BATCH, T.PP_STAGE_RECV, T.PP_STAGE_DONE) and a[i] > 0:
+            elif k in (PP_BATCH, PP_STAGE_RECV, PP_STAGE_DONE) and a[i] > 0:
                 node = self.lives[life[i]]["node"]
-                if k == T.PP_BATCH:
+                if k == PP_BATCH:
                     pp_batch[(node, a[i])].append(i)
-                elif k == T.PP_STAGE_RECV:
+                elif k == PP_STAGE_RECV:
                     pp_recv[(node, a[i])].append(i)
                 else:
                     pp_done[(life[i], a[i])].append(i)
@@ -170,7 +216,7 @@ class TpNotes:
             for per_rank in sends.get(key, {}).values():
                 last = None  # (the stage's last done, its d.recv)
                 for per_kind in per_rank.values():
-                    subs, exs, dns = per_kind[T.PD_SUBMIT], per_kind[T.PD_EXEC], per_kind[T.PD_DONE]
+                    subs, exs, dns = per_kind[PD_SUBMIT], per_kind[PD_EXEC], per_kind[PD_DONE]
                     first = (subs or exs or dns)[0]
                     r = _before(rs, ts, ts[first])
                     src = r if r is not None else _before(hs, ts, ts[first])
@@ -230,16 +276,16 @@ class TpNotes:
             args = {"tp": k, "a": a, "b": b, "instance": self.lives[self.life[i]]["instance"]}
             if self.seq[i]:
                 args["seq_key"] = self.seq[i]
-            if k == T.D_LANDED:
+            if k == D_LANDED:
                 args["hit_tokens"], args["prompt_tokens"] = b >> 32, b & 0xFFFFFFFF
             elif k in SEND:  # consumer TP rank << 32 | blocks (ok on pd.done)
-                args["ctp"], args["ok" if k == T.PD_DONE else "blocks"] = b >> 32, b & 0xFFFFFFFF
+                args["ctp"], args["ok" if k == PD_DONE else "blocks"] = b >> 32, b & 0xFFFFFFFF
             name = self.lives[self.life[i]]["names"].get(k) or f"tp.{k}"
             w.instant(self.track[i], self.ts[i], name, args, flows=out_f.get(i, ()),
                       terminating_flows=in_f.get(i, ()), category=CATEGORY)
         by_kind = Counter(self.kind)
         notes = [f"tp notes: {n} instants from {len(self.lives)} processes ("
-                 + ", ".join(f"{T.NAMES.get(k, k)} {c}" for k, c in sorted(by_kind.items())) + "); flows "
+                 + ", ".join(f"{NAMES.get(k, k)} {c}" for k, c in sorted(by_kind.items())) + "); flows "
                  + (", ".join(f"{w_} {c}" for w_, c in sorted(drawn.items())) or "none")]
         if against:
             notes.append("tp flows not drawn (end not after start: clock error or note placement): "

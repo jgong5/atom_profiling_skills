@@ -24,7 +24,7 @@ def _build(sp, path) -> tuple[str, list, dict]:
     """A P head, a pd-send process (a listener and two workers), a D EngineCore and a PP stage 1 on one P node;
     transfer K written by consumer TP ranks 0 and 1 (each its own submit / exec / done, crossing on the workers),
     transfer K2 in an older patch's format, one PP pass. Returns (trace, links, the note index by name)."""
-    T = sp.load("hostview.tp")
+    T = sp.load("hostview.export.tpnotes")
     writer = sp.load("hostview.trace.writer")
     TpNotes = sp.load("hostview.export.tpnotes").TpNotes
     K, K2 = T.key("10.0.0.1", 7000, 42), T.key("10.0.0.1", 7000, 43)
@@ -123,3 +123,14 @@ def test_pp_batch_before_the_fan_out_has_no_negative_transit(notes):
     assert (r["stage"], r["rows"]) == (1, 3) and r["transit_ms"] == pytest.approx(0.05) and r["transit_ms"] >= 0
     assert r["fwd_ms"] == pytest.approx(9.95)
     assert (i["batch"], i["recv"], "pp.recv") in links
+
+
+def test_constants_equal_atom(sp):
+    atom = pytest.importorskip("atom.utils.tracepoints")
+    decoder = sp.load("hostview.export.tpnotes")
+    assert decoder.NAMES == atom.NAMES
+    for name in atom.NAMES.values():
+        symbol = name.upper().replace(".", "_")
+        assert getattr(decoder, symbol) == getattr(atom, symbol)
+    for parts in [(), (7,), ("node", 42, 123)]:
+        assert decoder.key(*parts) == atom.key(*parts)

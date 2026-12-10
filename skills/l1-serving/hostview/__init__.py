@@ -9,6 +9,11 @@ trace processor SQL (the ``atom`` PerfettoSQL package under ``sql/``).
 Importing this package must stay cheap: no torch, no ``atom.utils``.
 """
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "runtime"))
+
 CONTRACT = "atom.sysprof.v0"
 
 
@@ -17,7 +22,6 @@ def source_digest(root=None) -> str:
     repository's ``shared/aiperf_log.py`` that ``aiperf.py`` reads: which source wrote a page, also from a copy
     outside git that keeps the repository layout."""
     import hashlib
-    from pathlib import Path
 
     root = Path(root or Path(__file__).parent)
     h = hashlib.sha256()

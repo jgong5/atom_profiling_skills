@@ -2,8 +2,8 @@
 -- Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 -- Copyright (c) 2026 ATOM Project Contributors
 --
--- atom.tp: the engine's tracepoint notes (atom.utils.tracepoints, ROCm/ATOM#4348 (open), or an older tree's
--- atom.sysprof.tp patch; export/tpnotes.py writes them as instants of category 'tp' on the thread that noted
+-- atom.tp: the engine's tracepoint notes (atom.utils.tracepoints, ROCm/ATOM#4348 (open);
+-- export/tpnotes.py writes them as instants of category 'tp' on the thread that noted
 -- them, args a, b, tp (the kind), instance (the noting process life), seq_key). a / b by kind:
 -- req.arrive (seq.id, key(request id)), req.admit (seq.id, tokens to compute on P; on D the tokens it must
 -- receive), pp.batch (batch seq, rows), pp.stage_recv (batch seq, stage), pp.stage_done (batch seq),
