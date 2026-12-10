@@ -335,9 +335,8 @@ BROKEN_PAGES = [
         ('<?xml-stylesheet href="https://example.com/a.css"?>', "'<?xml-stylesheet href=\"https://example.c'"),
         ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'"),
         ("<style></ style>{}body{background:url(https://example.com/a.png)}</style>",
-         "'</ style>{}body{background:url(https://e'")]),
-    (page_edit("</h1>", "</h1><![foo[ x ]]>"),
-     "overview.html: unknown status keyword 'foo' in marked section"),
+         "'</ style>{}body{background:url(https://e', <style> holds '()/'"),
+        ("<![foo[ x ]]>", "'<![foo[ x ]]>'")]),
 ]
 
 
