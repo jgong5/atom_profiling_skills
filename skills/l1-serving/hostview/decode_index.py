@@ -38,7 +38,7 @@ import re
 import statistics
 
 from hostview.query import _rows, _tp
-from launchfacts import FALLBACK, flags
+from launchfacts import FALLBACK, option
 
 MIN_N, MAX_N = 64, 128  # cells inside [MIN_N, MAX_N): see the module doc
 MIN_INTERVALS = 3  # 10 s intervals in a cell, node and reference side alike; peers: in the node's matched cells
@@ -81,10 +81,10 @@ def decode_config(run: str | None, node: str) -> dict | None:
 def config_from_argv(argv: list[str], facts: dict | None = None) -> dict:
     """A decode's config from its launch argv: each CONFIG flag as launched, "on" for a flag without a value, else
     DEFAULTS or None; seats and graph sizes from ``facts`` (launchfacts.resolve) when the argv lacks them."""
-    given = flags(argv)
-    out = {k: given.get(f"--{f}", DEFAULTS.get(k)) for k, f in CONFIG}
+    given = {k: option(argv, (f"--{f}",)) for k, f in CONFIG}
+    out = {k: DEFAULTS.get(k) if v is None else v or "on" for k, v in given.items()}
     for k, fact in (("seats", "max_num_seqs"), ("graph_sizes", "cudagraph_capture_sizes")):
-        if f"--{dict(CONFIG)[k]}" not in given and (facts or {}).get(fact):
+        if given[k] is None and (facts or {}).get(fact):
             v = facts[fact]["value"]
             out[k] = "[" + ",".join(map(str, v)) + "]" if isinstance(v, list) else str(v)
     return out

@@ -35,6 +35,9 @@ FLAGS = {"max_num_seqs": "--max-num-seqs", "cudagraph_capture_sizes": "--cudagra
          "max_num_batched_tokens": "--max-num-batched-tokens"}
 
 
+# ATOM's short spelling of a long flag (atom/model_engine/arg_utils.py); ``option`` reads a long name by both
+SHORT = {"--tensor-parallel-size": "-tp", "--pipeline-parallel-size": "-pp", "--prefill-context-parallel-size": "-pcp",
+         "--sequence-parallel-size": "-sp", "--data-parallel-size": "-dp", "--decode-context-parallel-size": "-dcp"}
 _NUMBER = re.compile(r"-[\d.]+")  # '-1', '-0.5': a value, not a flag
 
 
@@ -61,7 +64,9 @@ def _pairs(argv: list[str], bare: str):
 
 
 def option(argv: list[str], names: tuple[str, ...]) -> str | None:
-    """The last value of any of ``names`` (spelt with '-'); '' for a flag with no value; None when absent."""
+    """The last value of any of ``names`` (spelt with '-'), a long name read by its SHORT spelling too; '' for a flag
+    with no value; None when absent."""
+    names = {*names, *(SHORT[n] for n in names if n in SHORT)}
     out = None
     for flag, val in _pairs(argv, ""):
         if flag in names:
@@ -82,8 +87,8 @@ def flags(argv: list[str]) -> dict[str, str]:
 def server_gpus(argv: list[str]) -> int:
     """tp x pp x (dp unless --enable-dp-attention) of one server's argv (ATOM main's benchmark metadata rule); a size
     that is not an integer raises ValueError."""
-    tp, pp, dp = (int(option(argv, names) or 1) for names in
-                  (("-tp", "--tensor-parallel-size"), ("-pp", "--pipeline-parallel-size"), ("-dp", "--data-parallel-size")))
+    tp, pp, dp = (int(option(argv, (name,)) or 1) for name in
+                  ("--tensor-parallel-size", "--pipeline-parallel-size", "--data-parallel-size"))
     return tp * pp * (1 if option(argv, ("--enable-dp-attention",)) is not None else dp)
 
 

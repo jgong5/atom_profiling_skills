@@ -12,6 +12,7 @@ import pytest
 import host_fixture as sf
 import hostview  # noqa: F401 - puts runtime/ on sys.path
 import launchfacts as lf
+from hostview import decode_index
 
 PD = '{"kv_connector": "mooncake", "kv_role": "kv_producer"}'
 
@@ -58,6 +59,20 @@ def test_the_token_budget_cases():
     assert budget(["--max-num-batched-tokens", "8192"]) == 8192
     assert budget(["--max-num-batched-tokens=4096", "--max_num_batched_tokens", "8192"]) == 8192
     assert budget(["--max-num-batched-tokens", "lots"]) is None and budget([]) is None
+
+
+@pytest.mark.parametrize("key,flag", [(k, f"--{f}") for k, f in decode_index.CONFIG if f"--{f}" in lf.SHORT])
+def test_a_decode_config_key_reads_either_spelling(key, flag):
+    assert decode_index.config_from_argv([lf.SHORT[flag], "3"])[key] == "3"
+    assert decode_index.config_from_argv([flag, "3"])[key] == "3"
+
+
+def test_the_fixture_decodes_share_one_config(tmp_path):
+    run = sf.build(tmp_path / "runs")
+    # decode0 says '-tp 2', decode1 '--tensor-parallel-size=2'
+    cfgs = [decode_index.decode_config(str(run), n) for n in ("D0-a", "D1-c")]
+    assert cfgs[0]["tp"] == cfgs[1]["tp"] == "2"
+    assert not any(str(v).startswith("mixed") for v in decode_index._common(cfgs).values())
 
 
 def test_callers_read_the_fixture_server_argv(tmp_path):
