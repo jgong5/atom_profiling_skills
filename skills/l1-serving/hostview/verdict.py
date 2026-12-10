@@ -3207,7 +3207,7 @@ def main_verdict(args) -> int:
           "criteria": [{**asdict(c), "pass": c.passed, "status": _status(c)} for c in v.criteria],
           "losses": [asdict(x) for x in v.losses], "producer": v.producer, "decode": v.decode, "avoidable": v.avoidable,
           "ttft": v.ttft, "stagefit": v.stagefit, "quantiles": v.quantiles, "thresholds": v.thresholds,
-          "schema": v.schema, "launch": v.launch, "not_measured": v.why,
+          "schema": v.schema, "launch_facts": v.launch, "not_measured": v.why,
           "decode_index": v.decode_index, "decode_peers": v.decode_peers, "decode_ref_why": v.decode_ref_why,
           "notes": v.notes, "invalid": v.invalid, "unjudged": v.unjudged, "health": v.health,
           "fill": v.fill, "ceiling": v.ceiling, "account": v.account, "flags": v.flags, "store": v.store, "hold": v.hold,

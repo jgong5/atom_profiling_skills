@@ -17,21 +17,14 @@ on stdin with --json-stdin, its keys the options' names. It acts as the identity
   host-facts [--name H] [--out F]      hostname, kernel, user, pid namespace, Python, clk_tck, CPUs, NUMA memory,
                                        compaction and THP settings, zone offset (one shot)
   stamp-loop                           one time.time_ns() per stdin line: D9's stamp loop for clock_offset(exec=...)
-  discover [--title-prefix P]          ATOM servers by entrypoint argv or <P>:: titles, the router, weight-cache
-                                       daemons: ports, kv role, GPU count, hook env, spans dir, fd-1 log
+  discover [--title-prefix P]          ATOM servers by entrypoint argv or <P>:: titles, the router: ports, kv role,
+                                       GPU count, hook env, spans dir, fd-1 log
   atom-root --pid P                    under the server's interpreter (-I, no ATOM import): the ATOM root, its git
                                        sha, interactivity.py, and the argv defaults read from source by ast
   caps [--austin B] [--pid P]          CAP_SYS_PTRACE in CapEff, yama ptrace_scope, `austin -V`; never attaches
-  gpus-idle / vram [--gpus ids|all]    per GPU (PCI address or GPU-<hex> UUID): VRAM, busy %, KFD holders
   disk --path D [--growth-s S]         free space, writable, size and growth of a dir
-  launch --name N --run-id R -- argv   hook env + run marker + env, own session, log under <run>/logs/
-  ready --url U                        /health, a greedy completion (model from /v1/models), fatal log lines,
-                                       the process alive, VRAM in use (--no-vram-check: a router or service)
   snapshot --pid P                     full cmdline, filtered + redacted environ, ids, spans dir, log and log clock
   log-locate --pid P / log-offset      where fd 1 points / the log's size now
-  stop-run (--name N | --pid P)        SIGTERM to the group; after the timeout SIGKILL to its members that carry the
-                                       run marker; detached marker carriers reported, never killed; no name patterns;
-                                       a pid without the run marker is refused, never signalled
   observers-start / observers-stop     this host's node sampler and /metrics scraper
   collect-start / collect-stop         the collector on <run>/sysprof/<node>; STOP written by this identity, liveness
                                        from the pid or collector.json snapshot_epoch, never a file's mtime
@@ -45,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import collections
 import contextlib
 import hashlib
 import json
@@ -58,19 +50,16 @@ import subprocess
 import sys
 import tarfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Callable, NamedTuple
 
 RUNTIME = Path(os.path.abspath(__file__)).parent
-MARKER = "ATOM_SYSPROF_RUN"  # the run marker in every launched process's environ, for teardown
 HOST_PID_NS = 0xEFFFFFFC  # PROC_PID_INIT_INO: the host's (initial) pid namespace
 NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")  # a name that becomes part of a file name
 ENTRYPOINTS = ("atom.entrypoints.openai_server", "atom.entrypoints.openai.api_server",
                "atom.entrypoints.atomesh.server")
 MESH_ENTRY, MESH_PORT = "atom.entrypoints.atomesh.server", 30000  # atomesh standalone: the router's --port
-WEIGHT_CACHE = "atom.model_loader.weight_cache"
+WEIGHT_CACHE = "atom.model_loader.weight_cache"  # its daemon is titled like a server: never one
 ROUTER = "atomesh"  # ATOM's router binary (atom/mesh), --port 30000, --prometheus-port 29000
 PD_BACKENDS, PD_DEFAULT = ("moriio", "mooncake"), "moriio"  # ATOM kv_transfer/disaggregation/factory.py
 DRAIN = re.compile(r"spans-.+-\d+(?:-\d+)?\.bin")
@@ -78,8 +67,6 @@ ENV_PREFIXES = ("ATOM_", "AITER_", "AIPERF_", "OFFLOAD_")
 ENV_NAMES = {"TZ", "PYTHONPATH", "OMP_NUM_THREADS", "GPU_MAX_HW_QUEUES", "MORI_SHMEM_HEAP_SIZE",
              "ENABLE_TORCH_PROFILER", "ENABLE_RTL_PROFILER", "USE_ATOMESH_ENTRYPOINTS"}
 SECRET = re.compile("TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)  # shared/conventions.md redaction rule
-FATAL = (r"Traceback \(most recent call last\)|proc died unexpectedly|Memory access fault|HSA_STATUS_ERROR"
-         r"|out of memory|OutOfMemoryError|Segmentation fault|core dumped")
 INTERACTIVITY = ".github/scripts/atomesh/interactivity.py"
 ARG_UTILS = "atom/model_engine/arg_utils.py"
 DEFAULT_FLAGS = {"max_num_seqs": "--max-num-seqs", "cudagraph_capture_sizes": "--cudagraph-capture-sizes",
@@ -90,7 +77,6 @@ FALLBACK_SOURCE = "fallback: ATOM main f8b83d0805 defaults (atom/model_engine/ar
 CAP_SYS_PTRACE = 19
 STALE_S, PROBATION_S = 30.0, 12.0  # collector.json: a fresh snapshot_epoch, and the wait's first seconds
 PAGE_KIB = os.sysconf("SC_PAGE_SIZE") // 1024
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # cluster endpoints: never via a proxy
 
 
 class Fail(Exception):
@@ -212,10 +198,6 @@ class Proc:
                 env[os.fsdecode(k)] = os.fsdecode(v)
         return env, None
 
-    def marked(self, pid, run_id: str) -> bool:
-        raw = self.raw(pid, "environ")[0]
-        return raw is not None and f"{MARKER}={run_id}".encode() in raw.split(b"\0")
-
     def uid(self, pid) -> int | None:
         for line in (self.raw(pid, "status")[0] or b"").decode(errors="replace").splitlines():
             if line.startswith("Uid:"):
@@ -335,118 +317,6 @@ def wait_gone(P: Proc, procs: list[tuple[int, int]], timeout: float) -> list[tup
         if not left or time.monotonic() >= end:
             return left
         time.sleep(0.1)
-
-
-# -- GPUs ------------------------------------------------------------------------------------------------------
-def pci_of(domain: int, location_id: int) -> str:
-    bus, dev, fn = location_id >> 8, (location_id >> 3) & 0x1F, location_id & 0x7
-    return f"{domain:04x}:{bus:02x}:{dev:02x}.{fn:x}"
-
-
-def mib(path) -> int | None:
-    v = read(path)
-    return int(v) >> 20 if v.isdigit() else None
-
-
-def gpu_table(sysfs: Path) -> list[dict]:
-    """Every GPU of drm (busy, VRAM) and KFD topology (gpu_id, UUID), keyed by PCI address."""
-    rows: dict[str, dict] = {}
-    for d in sorted((sysfs / "class/drm").glob("card*")):
-        dev = d / "device"
-        if re.fullmatch(r"card\d+", d.name) and (dev / "mem_info_vram_used").exists():
-            pci = dev.resolve().name
-            rows[pci] = {"pci": pci, "card": d.name, "dev": str(dev), "kfd_gpu_id": None, "uuid": None}
-    for n in (sysfs / "class/kfd/kfd/topology/nodes").glob("*"):
-        gid = read(n / "gpu_id")
-        if not gid.isdigit() or gid == "0":
-            continue  # a CPU node
-        props = dict(line.split()[:2] for line in read(n / "properties").splitlines() if len(line.split()) >= 2)
-        try:
-            pci = pci_of(int(props.get("domain", "0")), int(props["location_id"]))
-        except (KeyError, ValueError):
-            continue
-        row = rows.setdefault(pci, {"pci": pci, "card": None, "dev": None, "kfd_gpu_id": None, "uuid": None})
-        row["kfd_gpu_id"] = gid
-        if props.get("unique_id", "").isdigit():  # ROCR_VISIBLE_DEVICES names it GPU-<16 hex digits>
-            row["uuid"] = f"GPU-{int(props['unique_id']):016x}"
-    return [rows[k] for k in sorted(rows)]
-
-
-def select_gpus(rows: list[dict], ids) -> tuple[list[dict], list[str]]:
-    if ids in (None, "", "all") or ids == ["all"]:
-        return rows, []
-    want = ids if isinstance(ids, list) else [x.strip() for x in str(ids).split(",") if x.strip()]
-    got, missing = [], []
-    for w in want:
-        hit = [r for r in rows if r["pci"] == w or r["pci"].endswith(":" + w)
-               or (r["uuid"] or "").lower() == w.lower()]
-        if hit:
-            got += [h for h in hit if h not in got]
-        else:
-            missing.append(w)
-    return got, missing
-
-
-def kfd_holders(sysfs: Path, P: Proc) -> tuple[dict[str, list[dict]], str]:
-    """KFD gpu_id -> the processes holding VRAM on it (host pids: KFD's own namespace)."""
-    root = sysfs / "class/kfd/kfd/proc"
-    try:
-        procs = sorted(os.listdir(root), key=lambda n: int(n) if n.isdigit() else -1)
-    except OSError as e:
-        return {}, f"{root} not readable ({e.strerror or e})"
-    out: dict[str, list[dict]] = {}
-    here = ns_kind(P.pid_ns()) == "host"  # KFD lists host pids: a name only where they mean the same process
-    for name in procs:
-        for f in sorted((root / name).glob("vram_*")):
-            v = read(f)
-            if v.isdigit() and int(v) > 0:
-                st = P.stat(name) if here else None
-                out.setdefault(f.name[5:], []).append({"pid": int(name), "vram_mib": int(v) >> 20,
-                                                       "comm": st["comm"] if st else None})
-    return out, "read"
-
-
-def gpu_report(a, samples: int) -> tuple[list[dict], list[str], str]:
-    rows, missing = select_gpus(gpu_table(a.sys), a.gpus)
-    holders, kfd = kfd_holders(a.sys, Proc(a.proc))
-    for r in rows:
-        busy, vram = [], []
-        for i in range(samples):
-            if i:
-                time.sleep(a.every)
-            if r["dev"]:
-                b, m = read(Path(r["dev"]) / "gpu_busy_percent"), mib(Path(r["dev"]) / "mem_info_vram_used")
-                busy += [int(b)] if b.isdigit() else []
-                vram += [m] if m is not None else []
-        r["busy_pct"] = max(busy) if busy else None
-        r["vram_used_mib"] = max(vram) if vram else None
-        r["holders"] = holders.get(r["kfd_gpu_id"] or "", [])
-        r.pop("dev")
-    return rows, missing, kfd
-
-
-def cmd_gpus_idle(a) -> dict:
-    rows, missing, kfd = gpu_report(a, max(1, a.samples))
-    for r in rows:  # unreadable counts as not idle: never a silent pass
-        r["idle"] = (r["vram_used_mib"] is not None and r["vram_used_mib"] <= a.vram_mib
-                     and r["busy_pct"] == 0 and not r["holders"])
-    ok = bool(rows) and not missing and all(r["idle"] for r in rows)
-    return {"ok": ok, "idle": ok, "gpus": rows, "missing": missing, "kfd": kfd, "vram_idle_mib": a.vram_mib,
-            "uuid_source": "KFD topology unique_id"}
-
-
-def cmd_vram(a) -> dict:
-    """held: over the idle VRAM or KFD holders; unknown: VRAM not readable, never read as free (clear is False)."""
-    rows, missing, kfd = gpu_report(a, 1)
-    held = [r["pci"] for r in rows if (r["vram_used_mib"] or 0) > a.vram_mib or r["holders"]]
-    unknown = [r["pci"] for r in rows if r["vram_used_mib"] is None and r["pci"] not in held]
-    out = {"held": held, "unknown": unknown, "clear": bool(rows) and not (held or unknown or missing), "gpus": rows,
-           "missing": missing, "kfd": kfd, "vram_idle_mib": a.vram_mib}
-    gaps = [f"{p} (not readable)" for p in unknown] + [f"{p} (not found)" for p in missing]
-    if gaps or not rows:
-        out["status"] = (f"not measured: VRAM of {', '.join(gaps)}" if gaps
-                         else "not measured: no GPU found (sysfs drm and KFD topology)")
-    return out
 
 
 # -- facts -----------------------------------------------------------------------------------------------------
@@ -717,7 +587,7 @@ def cmd_discover(a) -> dict:
     def titled(pid: int, prefix: str) -> bool:
         return title(cmds.get(pid, [])).startswith(prefix + "::")
 
-    servers, routers, caches, claimed = [], [], [], set()
+    servers, routers, claimed = [], [], set()
     roots = [p for p in sorted(stats) if entrypoint(cmds[p])]
     for pid in sorted(stats):  # servers found by title alone: the parent of the topmost titled process
         if pid in claimed or not titled(pid, a.title_prefix):
@@ -734,7 +604,6 @@ def cmd_discover(a) -> dict:
     for pid in sorted(set(roots) - nested):
         argv, members = cmds[pid], tree(pid)
         if WEIGHT_CACHE in argv:
-            caches.append({**brief(stats[pid], P), "argv": argv, "processes": len(members)})
             continue
         env, err = P.environ(pid)
         fds = {p: P.fds(p) for p in [pid, *members]}
@@ -760,10 +629,8 @@ def cmd_discover(a) -> dict:
                             "port": int(port) if port and port.isdigit() else 30000,
                             "prometheus_port": int(prom) if prom and prom.isdigit() else 29000,
                             "log": log_locate(P, pid)})
-        elif WEIGHT_CACHE in argv and pid not in {c["pid"] for c in caches} and pid not in nested:
-            caches.append({**brief(stats[pid], P), "argv": argv})
     return {"hostname": socket.gethostname(), **{k: v for k, v in identity(P).items() if k.startswith("pid_ns")},
-            "title_prefix": a.title_prefix, "servers": servers, "routers": routers, "weight_cache": caches}
+            "title_prefix": a.title_prefix, "servers": servers, "routers": routers}
 
 
 # -- atom-root -------------------------------------------------------------------------------------------------
@@ -952,262 +819,6 @@ def cmd_log_offset(a) -> dict:
         return {"size": os.stat(path).st_size, "epoch": round(time.time(), 3), "path": str(path)}
     except OSError as e:
         raise Fail(f"{path}: {e.strerror or e}") from None
-
-
-# -- launch, ready, stop-run -----------------------------------------------------------------------------------
-def skill_src(path: str) -> bool:
-    """Whether a path entry is the skill dir that holds hostview (its analysis tree), never an ATOM checkout."""
-    return os.path.isfile(os.path.join(path, "hostview", "__main__.py"))
-
-
-def launch_path(a, name: str) -> Path:
-    return a.run / "agent" / f"launch-{check_name(name)}.json"
-
-
-def cmd_launch(a) -> dict:
-    P = Proc(a.proc)
-    if not a.argv:
-        raise Fail("launch: no command after --")
-    if not a.run_id or not NAME.fullmatch(a.run_id):
-        raise Fail("launch: --run-id (the run marker) is required, letters, digits and _.@%+- only")
-    rec_path = launch_path(a, a.name)
-    old = load(rec_path)
-    if old and ours(old, P) and P.alive(old["pid"], old["start_ticks"]):
-        raise Fail(f"{a.name} already runs: pid {old['pid']}")
-    env = dict(os.environ)
-    if env.get("PYTHONPATH"):  # the driver's <skill-dir>: the analysis tree stays off a server's path
-        env["PYTHONPATH"] = ":".join(p for p in env["PYTHONPATH"].split(":") if p and not skill_src(p))
-    env.update({k: str(v) for k, v in a.env.items()})
-    hook = {}
-    if a.hook:
-        if not (RUNTIME / "sitecustomize.py").is_file():
-            raise Fail(f"no sysprof hook beside the agent ({RUNTIME}/sitecustomize.py): install the runtime first")
-        spans = a.spans_dir or (str(a.run / "sysprof" / check_name(a.node, "node") / "spans") if a.node else None)
-        if not spans:
-            raise Fail("launch: --spans-dir or --node (spans in <run>/sysprof/<node>/spans)")
-        os.makedirs(spans, exist_ok=True)
-        hook = {"PYTHONPATH": ":".join(filter(None, [str(RUNTIME), env.get("PYTHONPATH")])),
-                "ATOM_SYSPROF_SPANS": "1", "ATOM_SYSPROF_SPANS_DIR": spans}
-        if a.roles:
-            hook["ATOM_SYSPROF_ROLES"] = a.roles
-        env.update(hook)
-    env[MARKER] = a.run_id
-    log = Path(a.log) if a.log else a.run / "logs" / f"{a.name}.log"
-    rec = spawn(list(a.argv), log, P, env=env, cwd=a.cwd)
-    p = rec.pop("_popen")
-    rec.update(name=a.name, run_id=a.run_id, cwd=a.cwd, hook=hook, env_set=sorted(redact(a.env)))
-    save_record(rec_path, rec)  # on record at once: a driver that loses this answer still finds and stops it
-    time.sleep(a.settle)
-    rc = p.poll()
-    if rc is not None:
-        rec.update(ok=False, exited=rc, error=f"{a.name} exited at once with {rc} (log {log})")
-    return save_record(rec_path, rec)
-
-
-def http(url: str, body: dict | None = None, timeout: float = 10.0) -> tuple[int | None, str]:
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    try:
-        with OPENER.open(req, timeout=timeout) as r:
-            return r.status, r.read(1 << 20).decode(errors="replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read(4096).decode(errors="replace")
-    except (OSError, ValueError) as e:
-        return None, str(getattr(e, "reason", None) or e)
-
-
-class LogScan:
-    """Fatal lines in a log from a byte offset on; only whole lines, so a line split across reads still matches."""
-
-    def __init__(self, path: str | None, offset: int, pattern: re.Pattern):
-        self.path, self.pos, self.pattern = path, offset, pattern
-        self.tail = collections.deque(maxlen=12)
-
-    def scan(self) -> str | None:
-        if not self.path:
-            return None
-        try:
-            with open(self.path, "rb") as f:
-                f.seek(self.pos)
-                data = f.read(64 << 20)
-        except OSError:
-            return None
-        end = data.rfind(b"\n") + 1
-        self.pos += end
-        for line in data[:end].decode(errors="replace").splitlines():
-            self.tail.append(line[:300])
-            if self.pattern.search(line):
-                return line[:500]
-        return None
-
-
-def tree_pids(P: Proc, pid: int) -> set[int]:
-    kids: dict[int, list[int]] = {}
-    for p in P.pids():
-        st = P.stat(p)
-        if st:
-            kids.setdefault(st["ppid"], []).append(p)
-    out, todo = {pid}, [pid]
-    while todo:
-        for c in kids.get(todo.pop(), []):
-            out.add(c)
-            todo.append(c)
-    return out
-
-
-def vram_check(a, P: Proc, pid: int | None) -> dict:
-    """VRAM in use after ready (health can answer before the model is up): the given GPUs, else KFD by pid."""
-    if a.gpus:
-        rows, missing = select_gpus(gpu_table(a.sys), a.gpus)
-        used = {r["pci"]: mib(Path(r["dev"]) / "mem_info_vram_used") if r["dev"] else None for r in rows}
-        idle = [k for k, v in used.items() if v is None or v <= a.vram_mib] + missing
-        return {"checked": True, "ok": bool(used) and not idle, "used_mib": used, "idle": idle}
-    holders, kfd = kfd_holders(a.sys, P)
-    if pid is None or kfd != "read" or ns_kind(P.pid_ns()) != "host":  # KFD pids are host pids: compare only there
-        why = ("no pid" if pid is None else kfd if kfd != "read"
-               else "KFD lists host pids and this agent is not in the host pid namespace: give --gpus")
-        return {"checked": False, "ok": True, "why": why, "status": f"not measured: VRAM in use not checked ({why})"}
-    mine = tree_pids(P, pid)
-    held = sum(h["vram_mib"] for hs in holders.values() for h in hs if h["pid"] in mine)
-    if held:
-        return {"checked": True, "ok": True, "used_mib": held}
-    return {"checked": True, "ok": False, "used_mib": 0, "why": "no VRAM held by the server's processes"}
-
-
-def cmd_ready(a) -> dict:
-    P = Proc(a.proc)
-    rec = load(launch_path(a, a.name)) if a.name else None
-    pid = a.pid or (rec or {}).get("pid")
-    ticks = (rec or {}).get("start_ticks") if rec and pid == rec.get("pid") else (P.stat(pid) or {}).get("start_ticks")
-    offset = a.log_offset if a.log_offset is not None else (rec or {}).get("log_offset", 0)
-    logs = LogScan(a.log or (rec or {}).get("log"), offset, re.compile(a.fatal or FATAL))
-    url, t0, last = a.url.rstrip("/"), time.monotonic(), None
-
-    def vram_now() -> dict:  # a router or service holds no VRAM: --no-vram-check
-        if a.no_vram_check:
-            return {"checked": False, "ok": True, "why": "not a GPU process (--no-vram-check)"}
-        return vram_check(a, P, pid)
-
-    def result(ok: bool, reason: str, **kw) -> dict:
-        return {"ok": ok, "ready": ok, "reason": reason, "url": url, "pid": pid,
-                "after_s": round(time.monotonic() - t0, 1), "last": last, **kw,
-                **({"status": kw["vram"]["status"]} if "status" in kw.get("vram", {}) else {}),
-                **({} if ok else {"log_tail": list(logs.tail)})}
-
-    while True:
-        if pid and not P.alive(pid, ticks):
-            logs.scan()
-            return result(False, "process exited")
-        hit = logs.scan()
-        if hit:
-            return result(False, "fatal log line", line=hit)
-        code, body = http(url + a.health_path, timeout=5)
-        if code == 200 and a.mode == "health":
-            vram = vram_now()
-            return result(vram["ok"], "health" if vram["ok"] else "VRAM not in use", vram=vram)
-        if code == 200:
-            model = a.model
-            if not model:
-                c, b = http(url + "/v1/models", timeout=10)
-                try:
-                    model = json.loads(b)["data"][0]["id"] if c == 200 else None
-                except (ValueError, KeyError, IndexError, TypeError):
-                    model = None
-            c, b = http(url + "/v1/completions", {"model": model, "prompt": "The capital of France is",
-                                                   "max_tokens": a.max_tokens, "temperature": 0}, a.request_timeout)
-            try:
-                text = json.loads(b)["choices"][0]["text"] if c == 200 else None
-            except (ValueError, KeyError, IndexError, TypeError):
-                text = None
-            if isinstance(text, str):
-                vram = vram_now()
-                return result(vram["ok"], "completion" if vram["ok"] else "VRAM not in use", model=model,
-                              text=text[:200], vram=vram)
-            last = f"completion: HTTP {c}: {b[:200]}"
-        else:
-            last = f"health: {code if code is not None else body}"[:300]
-        left = a.timeout - (time.monotonic() - t0)
-        if left <= 0:
-            return result(False, "timeout")
-        time.sleep(min(a.poll, left))
-
-
-def cmd_stop_run(a) -> dict:
-    P = Proc(a.proc)
-    if a.name:
-        rec = load(launch_path(a, a.name))
-        if rec is None:
-            raise Fail(f"no launch record for {a.name}")
-        if not ours(rec, P):
-            raise Fail(f"{a.name} was launched in another pid namespace ({rec.get('hostname')})")
-    elif a.pid:
-        st = P.stat(a.pid)
-        if not st:
-            raise Fail(f"no process {a.pid}")
-        if not a.run_id or not P.marked(a.pid, a.run_id):  # a port's or a reused pid: not this run's to signal
-            raise Fail(f"pid {a.pid} ({st['comm']}) carries no {MARKER}={a.run_id}: not this run's, not signalled")
-        rec = {"name": f"pid {a.pid}", **st}
-    else:
-        raise Fail("stop-run: --name or --pid")
-    run_id = a.run_id or rec.get("run_id")
-    if not run_id:
-        raise Fail("stop-run: --run-id (the run marker)")
-    me = os.getpid()
-
-    def members() -> list[dict]:
-        out = []
-        for pid in P.pids():
-            st = P.stat(pid)
-            if (st and pid != me and st["state"] not in ("Z", "X") and st["start_ticks"] >= rec["start_ticks"]
-                    and (st["pgid"] == rec["pgid"] or st["sid"] == rec["sid"])):
-                out.append(st)
-        return out
-
-    env = P.environ(rec["pid"])[0] if P.alive(rec["pid"], rec["start_ticks"]) else None
-    shutdown = (env or {}).get("ATOM_SHUTDOWN_TIMEOUT_S") or os.environ.get("ATOM_SHUTDOWN_TIMEOUT_S") or "5"
-    try:
-        timeout = a.timeout if a.timeout is not None else float(shutdown) + a.grace
-    except ValueError:
-        timeout = 5 + a.grace
-    out = {"name": rec["name"], "pgid": rec["pgid"], "sid": rec["sid"], "run_id": run_id,
-           "leader_alive": P.alive(rec["pid"], rec["start_ticks"]), "timeout_s": timeout, "sigterm": False,
-           "sigkill": [], "unmarked": [], "survivors": [], "detached": []}
-    before = members()
-    if any(m["pgid"] == rec["pgid"] for m in before):
-        try:
-            os.killpg(rec["pgid"], signal.SIGTERM)
-            out["sigterm"] = True
-        except OSError as e:
-            out["sigterm_error"] = e.strerror or str(e)
-    left = wait_gone(P, [(m["pid"], m["start_ticks"]) for m in members()], timeout)
-    for pid, ticks in left:
-        st = P.stat(pid)
-        if not st:
-            continue
-        if P.marked(pid, run_id):
-            try:
-                os.kill(pid, signal.SIGKILL)
-                out["sigkill"].append(brief(st, P))
-            except OSError as e:
-                out["unmarked"].append({**brief(st, P), "why": f"SIGKILL failed: {e.strerror or e}"})
-        else:
-            out["unmarked"].append({**brief(st, P),
-                                    "why": "no run marker in its environ (or not readable): not killed"})
-    survivors = wait_gone(P, [(m["pid"], m["start_ticks"]) for m in members()], a.kill_wait)
-    out["survivors"] = [brief(st, P) for pid, _ in survivors if (st := P.stat(pid))]
-    others = []  # the other live launches of this run: their marked processes are theirs, not detached
-    for f in sorted((a.run / "agent").glob("launch-*.json")):
-        o = load(f)
-        if o and o.get("name") != rec["name"] and ours(o, P):
-            others.append((o.get("pgid"), o.get("sid")))
-    for pid in P.pids():
-        st = P.stat(pid)
-        if (st and pid != me and st["state"] not in ("Z", "X") and P.marked(pid, run_id)
-                and st["pgid"] != rec["pgid"] and st["sid"] != rec["sid"]
-                and not any(st["pgid"] == g or st["sid"] == s for g, s in others)):
-            out["detached"].append(brief(st, P))
-    out["ok"] = not out["survivors"]
-    return out
 
 
 # -- observers and the collector -------------------------------------------------------------------------------
@@ -1578,16 +1189,15 @@ def cmd_status(a) -> dict:
 
 # -- command line ----------------------------------------------------------------------------------------------
 COMMANDS = {"install": cmd_install, "host-facts": cmd_host_facts, "stamp-loop": cmd_stamp_loop,
-            "discover": cmd_discover, "atom-root": cmd_atom_root, "caps": cmd_caps, "gpus-idle": cmd_gpus_idle,
-            "vram": cmd_vram, "disk": cmd_disk, "launch": cmd_launch, "ready": cmd_ready, "snapshot": cmd_snapshot,
-            "log-locate": cmd_log_locate, "log-offset": cmd_log_offset, "stop-run": cmd_stop_run,
+            "discover": cmd_discover, "atom-root": cmd_atom_root, "caps": cmd_caps, "disk": cmd_disk,
+            "snapshot": cmd_snapshot, "log-locate": cmd_log_locate, "log-offset": cmd_log_offset,
             "observers-start": cmd_observers_start, "observers-stop": cmd_observers_stop,
             "collect-start": cmd_collect_start, "collect-stop": cmd_collect_stop, "pack": cmd_pack,
             "status": cmd_status, "read-from": cmd_read_from, "log-slice": cmd_log_slice}
 STDIN_DATA = ("install", "stamp-loop", "pack")  # stdin carries data, not options
-REQUIRED = {"atom-root": "pid", "snapshot": "pid", "log-locate": "pid", "disk": "path", "launch": "name",
-            "ready": "url", "observers-start": "host", "observers-stop": "host", "collect-start": "node",
-            "collect-stop": "node", "read-from": "path", "log-slice": "out"}  # checked after --json-stdin
+REQUIRED = {"atom-root": "pid", "snapshot": "pid", "log-locate": "pid", "disk": "path", "observers-start": "host",
+            "observers-stop": "host", "collect-start": "node", "collect-stop": "node", "read-from": "path",
+            "log-slice": "out"}  # checked after --json-stdin
 
 
 class Parser(argparse.ArgumentParser):
@@ -1608,7 +1218,7 @@ def parser() -> argparse.ArgumentParser:
         p[name].add_argument("--out", help="also write the JSON here")
     p["host-facts"].add_argument("--name", help="the spec's host name")
     p["discover"].add_argument("--title-prefix", default=os.environ.get("ATOM_PROCESS_NAME_PREFIX") or "ATOM")
-    for name in ("atom-root", "snapshot", "log-locate", "log-offset", "caps", "stop-run", "ready"):
+    for name in ("atom-root", "snapshot", "log-locate", "log-offset", "caps"):
         p[name].add_argument("--pid", type=int)
     p["atom-root"].add_argument("--python", help="the server's interpreter (default /proc/<pid>/exe)")
     p["atom-root"].add_argument("--copy-inputs", action="store_true", help="copy interactivity.py to <run>/inputs/atom")
@@ -1618,42 +1228,8 @@ def parser() -> argparse.ArgumentParser:
         p[name].add_argument("--fd", type=int, default=1)
     p["log-offset"].add_argument("--path")
     p["caps"].add_argument("--austin", help="austin binary to run with -V")
-    for name in ("gpus-idle", "vram", "ready"):
-        p[name].add_argument("--gpus", help="PCI addresses or GPU-<hex> UUIDs, comma separated, or all")
-        p[name].add_argument("--vram-mib", type=float, default=1024.0, help="VRAM at or below this is idle")
-    p["gpus-idle"].add_argument("--samples", type=int, default=3)
-    for name in ("gpus-idle", "vram"):
-        p[name].add_argument("--every", type=float, default=0.5)
     p["disk"].add_argument("--path")
     p["disk"].add_argument("--growth-s", type=float, default=0.0)
-    for name in ("launch", "ready", "stop-run"):
-        p[name].add_argument("--name")
-    for name in ("launch", "stop-run"):
-        p[name].add_argument("--run-id", help="the run marker's value")
-    p["launch"].add_argument("--node", help="spans in <run>/sysprof/<node>/spans")
-    p["launch"].add_argument("--spans-dir")
-    p["launch"].add_argument("--roles", help="ATOM_SYSPROF_ROLES")
-    p["launch"].add_argument("--env", action="append", default=[], help="K=V, repeated")
-    p["launch"].add_argument("--no-hook", dest="hook", action="store_false", help="run marker only")
-    p["launch"].add_argument("--log")
-    p["launch"].add_argument("--cwd")
-    p["launch"].add_argument("--settle", type=float, default=0.5, help="s to see an immediate exit")
-    p["ready"].add_argument("--url")
-    p["ready"].add_argument("--log")
-    p["ready"].add_argument("--log-offset", type=int)
-    p["ready"].add_argument("--mode", choices=("completion", "health"), default="completion")
-    p["ready"].add_argument("--health-path", default="/health")
-    p["ready"].add_argument("--model", help="default: the first of /v1/models")
-    p["ready"].add_argument("--max-tokens", type=int, default=8)
-    p["ready"].add_argument("--timeout", type=float, default=3600.0)
-    p["ready"].add_argument("--request-timeout", type=float, default=300.0)
-    p["ready"].add_argument("--poll", type=float, default=5.0)
-    p["ready"].add_argument("--fatal", help="regex of fatal log lines (default FATAL)")
-    p["ready"].add_argument("--no-vram-check", action="store_true", help="a router or service: it holds no VRAM")
-    p["stop-run"].add_argument("--timeout", type=float,
-                               help="s after SIGTERM (default ATOM_SHUTDOWN_TIMEOUT_S + grace)")
-    p["stop-run"].add_argument("--grace", type=float, default=10.0)
-    p["stop-run"].add_argument("--kill-wait", type=float, default=30.0)
     for name in ("observers-start", "observers-stop"):
         p[name].add_argument("--host", help="the spec's host name (telemetry file names)")
     p["observers-start"].add_argument("--node-sampler", action="store_true")
@@ -1695,12 +1271,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def parse(argv: list[str]) -> argparse.Namespace:
-    rest = []
-    if "--" in argv:
-        i = argv.index("--")
-        argv, rest = argv[:i], argv[i + 1:]
     a = parser().parse_args(argv)
-    a.argv = rest
     if a.json_stdin:
         if a.cmd in STDIN_DATA:
             raise Fail(f"{a.cmd} reads stdin itself: no --json-stdin")
@@ -1719,11 +1290,6 @@ def parse(argv: list[str]) -> argparse.Namespace:
         raise Fail(f"{a.cmd}: --{REQUIRED[a.cmd]} is required")
     for key in ("run", "proc", "sys"):
         setattr(a, key, Path(getattr(a, key)))
-    if isinstance(getattr(a, "env", None), list):
-        bad = [e for e in a.env if "=" not in e]
-        if bad:
-            raise Fail(f"--env K=V: {bad}")
-        a.env = dict(e.split("=", 1) for e in a.env)
     if isinstance(getattr(a, "target", None), str):
         a.target = [a.target]
     return a

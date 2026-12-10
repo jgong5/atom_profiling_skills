@@ -4,10 +4,9 @@
 
 """Fakes for the harness tests (generic, synthetic): an ATOM tree whose ``atom.entrypoints.openai_server`` is a tiny
 HTTP server (/health, /v1/models, /v1/completions, /v1/chat/completions, /metrics; ``[atom HH:MM:SS]`` log lines;
-children titled ATOM::), an AIPerf that writes a valid artifact dir over a few seconds, ssh / docker exec stand-ins
-that shift the stamp loop by a known skew, and a systemd-run stand-in."""
+children titled ATOM::), an AIPerf that writes a valid artifact dir over a few seconds, an ssh stand-in that shifts
+the stamp loop by a known skew, and a sysfs tree with two GPUs, so no test reads this host's."""
 
-import json
 import os
 import socket
 import sys
@@ -35,17 +34,10 @@ def log(msg):
 
 
 log(f"fake ATOM server starting on {a.server_port}")
-if os.environ.get("FAKE_ATOM_FATAL"):
-    time.sleep(0.5)
-    print("Traceback (most recent call last):", flush=True)
-    time.sleep(600)
 WAIT = "import os, time\nppid = os.getppid()\nwhile os.getppid() == ppid: time.sleep(0.2)\n"
 kids = [subprocess.Popen(["ATOM::EngineCore", "-c", WAIT], executable=sys.executable)]
 kids += [subprocess.Popen([f"ATOM::TP{i}", "-c", WAIT], executable=sys.executable)
          for i in range(a.tensor_parallel_size)]
-if os.environ.get("FAKE_ATOM_DETACH"):  # a detached child that keeps the run marker (a weight-cache-like daemon)
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 C = {"n": 0, "prompt": 0, "gen": 0, "steps": 0, "rows": 0}
 lock = threading.Lock()
 
@@ -116,7 +108,6 @@ ap.add_argument("--warmup-request-count", type=int, default=2)
 ap.add_argument("--model", default="fake-model")
 a, _ = ap.parse_known_args()
 C = a.concurrency
-knob = lambda k: json.loads(os.environ.get(k) or "{}").get(str(C))
 out = a.output_artifact_dir
 os.makedirs(f"{out}/logs", exist_ok=True)
 logf = open(f"{out}/logs/aiperf.log", "a")
@@ -133,8 +124,7 @@ def log(msg, level="NOTICE", logger="PhaseRunner"):
 
 time.sleep(float(os.environ.get("FAKE_AIPERF_DELAY", "0")))
 log("Starting AIPerf System", "INFO", "aiperf.cli_runner")
-isl = knob("FAKE_AIPERF_ISL") or 100 * C
-err_frac = knob("FAKE_AIPERF_ERRORS") or 0.0
+isl = 100 * C
 recs = []
 
 
@@ -153,12 +143,7 @@ def request(phase, i):
     mt = {"input_sequence_length": {"value": isl}, "output_sequence_length": {"value": 8},
           "time_to_first_token": {"value": ms / 2}, "inter_token_latency": {"value": ms / 16},
           "request_latency": {"value": ms}}
-    rec = {"metadata": md, "metrics": mt}
-    if phase == "profiling" and err_frac and (i % 100) < err_frac * 100:
-        for k in ("time_to_first_token", "inter_token_latency", "output_sequence_length"):
-            mt.pop(k)
-        rec["error"] = {"type": "RequestError", "message": "upstream 503"}
-    recs.append(rec)
+    recs.append({"metadata": md, "metrics": mt})
     return t0, t1
 
 
@@ -170,11 +155,6 @@ w1 = time.time_ns()
 log(f"Phase warmup (warmup) complete | completed={a.warmup_request_count:,}, cancelled=0, errors=0")
 p0 = time.time_ns()
 log("Phase profiling (profiling) started | target: duration")
-if knob("FAKE_AIPERF_HANG"):
-    time.sleep(3600)
-if knob("FAKE_AIPERF_ABORT"):
-    log("Run aborted: too many failed requests", "ERROR", "aiperf.controller")
-    time.sleep(3600)
 end, i = time.time() + a.benchmark_duration, 0
 while time.time() < end:
     request("profiling", i)
@@ -182,12 +162,11 @@ while time.time() < end:
     time.sleep(0.05)
 p1 = time.time_ns()
 prof = [r for r in recs if r["metadata"]["benchmark_phase"] == "profiling"]
-errs = sum(1 for r in prof if "error" in r)
-log(f"Phase profiling (profiling) complete | completed={len(prof) - errs:,}, cancelled=0, errors={errs:,} "
+log(f"Phase profiling (profiling) complete | completed={len(prof):,}, cancelled=0, errors=0 "
     f"| elapsed={(p1 - p0) / 1e9:.2f}s")
 with open(f"{out}/profile_export.jsonl", "w") as f:
     f.write("".join(json.dumps(r) + "\n" for r in recs))
-tok = sum(isl + 8 for r in prof if "error" not in r)
+tok = len(prof) * (isl + 8)
 phases = [{"name": "warmup", "kind": "warmup", "concurrency": C}, {"name": "profiling", "kind": "profiling",
                                                                    "concurrency": C}]
 json.dump({"aiperf_version": "0.12.0", "input_config": {"phases": phases},
@@ -219,15 +198,6 @@ for line in loop.stdout:
     sys.stdout.flush()
 '''
 
-SYSTEMD_RUN = r'''#!/bin/sh
-# systemd-run --user --scope ... -- CMD: runs CMD (records the options)
-echo "$@" >> "$(dirname "$0")/systemd-run.calls"
-while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
-shift
-exec "$@"
-'''
-
-
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -253,26 +223,19 @@ def atom_tree(root: Path) -> Path:
 
 
 def tools(root: Path) -> dict:
-    """aiperf.py, prefix.py and a bin/ with systemd-run, under root."""
+    """aiperf.py and prefix.py under root."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "aiperf.py").write_text(AIPERF)
     (root / "prefix.py").write_text(PREFIX)
-    (root / "bin").mkdir(exist_ok=True)
-    (root / "bin/systemd-run").write_text(SYSTEMD_RUN)
-    (root / "bin/systemd-run").chmod(0o755)
-    return {"aiperf": [PY, str(root / "aiperf.py")], "prefix": str(root / "prefix.py"), "bin": str(root / "bin")}
+    return {"aiperf": [PY, str(root / "aiperf.py")], "prefix": str(root / "prefix.py")}
 
 
 def ssh(t: dict, skew_ns: int = 0, host: str = "host-a") -> list[str]:
     return [PY, t["prefix"], str(skew_ns), "ssh", "-o", "BatchMode=yes", host]
 
 
-def docker(t: dict, ctr: str = "ctr-a") -> list[str]:
-    return [PY, t["prefix"], "0", "docker", "exec", "-i", ctr]
-
-
 def start_server(tree: Path, port: int, log: Path, env: dict | None = None, tp: int = 1, kv: str | None = None):
-    """A fake server the user started (attach / observe), stdout to ``log``."""
+    """A fake server the user started, stdout to ``log``."""
     import subprocess
 
     argv = [PY, "-m", "atom.entrypoints.openai_server", "--server-port", str(port), "--model", "fake-model", "-tp",
@@ -316,15 +279,13 @@ def write(path: Path, d: dict) -> Path:
     return path
 
 
-def fast(mode: str, run_dir: Path, t: dict, **kw) -> dict:
+def fast(run_dir: Path, t: dict, **kw) -> dict:
     """A spec skeleton with short windows: the tables the tests fill."""
-    d = {"run": {"dir": str(run_dir / "sysprof-{utc}"), "mode": mode, "analyze": "off"},
+    d = {"run": {"dir": str(run_dir / "sysprof-{utc}"), "analyze": "off"},
          "gate": {"confirm": "given", "authority": "the harness test"},
          "record": {"scrape_interval_s": 1.0, "tail_s": 0.5, "gpuclk": False},
-         "load": {"aiperf": t["aiperf"], "args": ["--model", "fake-model"], "warmup": ["--warmup-request-count", "2"],
-                  "duration_s": 2.0, "slack_s": 120.0, "poll_s": 0.3, "watchdog_s": 60.0, "abort_grace_s": 1.0},
-         "sweep": {"concurrency": [2, 4]}, "hosts": [], "nodes": [], "servers": [], "services": [], "launchers": [],
-         "router": None}
+         "load": {"aiperf": t["aiperf"], "duration_s": 2.0, "poll_s": 0.3}, "hosts": [], "nodes": [], "servers": [],
+         "services": [], "router": None}
     for k, v in kw.items():
         if isinstance(v, dict) and isinstance(d.get(k), dict):
             d[k].update(v)
@@ -333,5 +294,19 @@ def fast(mode: str, run_dir: Path, t: dict, **kw) -> dict:
     return d
 
 
-def records(path: Path) -> list[dict]:
-    return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+def fake_gpus(root: Path) -> Path:
+    """A sysfs tree with two GPUs (drm and KFD topology): 05:00.0 idle, 15:00.0 busy."""
+    sysfs = root / "sys"
+    for i, (pci, busy, vram, uid, loc, gid) in enumerate([("0000:05:00.0", 0, 300, 0x1111, 0x0500, "1001"),
+                                                          ("0000:15:00.0", 87, 51200, 0x2222, 0x1500, "1002")]):
+        dev = sysfs / "devices" / pci
+        dev.mkdir(parents=True)
+        (dev / "gpu_busy_percent").write_text(f"{busy}\n")
+        (dev / "mem_info_vram_used").write_text(f"{vram << 20}\n")
+        (sysfs / "class/drm" / f"card{i}").mkdir(parents=True)
+        os.symlink(dev, sysfs / "class/drm" / f"card{i}" / "device")
+        node = sysfs / "class/kfd/kfd/topology/nodes" / str(i + 1)
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text(f"{gid}\n")
+        (node / "properties").write_text(f"cpu_cores_count 0\ndomain 0\nlocation_id {loc}\nunique_id {uid}\n")
+    return sysfs

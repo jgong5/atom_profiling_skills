@@ -19,9 +19,8 @@ Once at start (the KFD gpu_id of kfdvram-<host>.csv -> the PCI address):
 
   gpumap-<host>.csv  gpu,card,kfd_node,kfd_gpu_id from /sys/class/kfd/kfd/topology/nodes/N
                      (properties: location_id = bus << 8 | device << 3 | function, domain)
-  gpuclk-<host>.log  what it found, pauses, the first error of each file, and at exit its own cost
+  gpuclk-<host>.log  what it found, the first error of each file, and at exit its own cost
 
-None while OUTDIR/GPU_PAUSE exists (node_sampler.py's G1 pause stops every GPU read).
 Each file is opened once and re-read with pread at offset 0 (sysfs re-runs show()).
 """
 
@@ -194,7 +193,7 @@ def run(a: argparse.Namespace, log) -> int:
     log.write(f"{time.time():.3f} start: {len(gpus)} GPUs ({cards}); missing: {', '.join(missing) or 'none'}; "
               f"pid {os.getpid()}\n")
     watch = daemon.start_ticks(a.with_pid, a.proc) if a.with_pid else None
-    why, ticks, paused, wall_s, wall_max, cpu_s = "", 0, False, 0.0, 0.0, 0.0
+    why, ticks, wall_s, wall_max, cpu_s = "", 0, 0.0, 0.0, 0.0
     with open(a.out / f"gpuclk-{a.host}.csv", "a", buffering=1) as out:
         if out.tell() == 0:
             out.write(HEADER + "\n")
@@ -207,16 +206,10 @@ def run(a: argparse.Namespace, log) -> int:
                 why = f"pid {a.with_pid} gone"
             if why:
                 break
-            t = time.time()
-            pause = (a.out / "GPU_PAUSE").exists()
-            if pause != paused:
-                paused = pause
-                log.write(f"{t:.3f} gpu sampling {'paused' if pause else 'resumed'}\n")
-            if not pause:
-                out.write(sample(readers, t, log))
-                ticks += 1
-                wall = time.monotonic() - w0
-                wall_s, wall_max, cpu_s = wall_s + wall, max(wall_max, wall), cpu_s + time.process_time() - c0
+            out.write(sample(readers, time.time(), log))
+            ticks += 1
+            wall = time.monotonic() - w0
+            wall_s, wall_max, cpu_s = wall_s + wall, max(wall_max, wall), cpu_s + time.process_time() - c0
             due = daemon.next_due(due, a.every)
             time.sleep(max(due - time.monotonic(), 0.0))
     for _, rs in readers:

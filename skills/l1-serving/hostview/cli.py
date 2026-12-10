@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
         ("pointsum", "a sysprof run's point summary, sysprof-point.json (RUN --point P [--write] [--json])"),
-        ("profile", "the harness: init, env, plan, check, run, observe, resume, status, down, analyze (stdlib only)"),
+        ("profile", "the harness: init, env, plan, check, observe, status, down, analyze (stdlib only)"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)

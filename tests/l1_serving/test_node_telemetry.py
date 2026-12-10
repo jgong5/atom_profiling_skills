@@ -115,18 +115,6 @@ def test_gpu_rows_by_pci_and_no_silent_zero(tmp_path, fake):
     assert [(r["gpu"], r["busy_pct"], r["vram_used_mib"]) for r in got] == [("0000:03:00.0", "37", "2048")]
 
 
-def test_gpu_pause_file(tmp_path, fake):
-    fake.gpu("card0", "0000:03:00.0", busy=5, vram=0)
-    s = sampler(tmp_path, fake)
-    (tmp_path / "out" / "GPU_PAUSE").touch()
-    s.tick(1000.0)
-    (tmp_path / "out" / "GPU_PAUSE").unlink()
-    s.tick(1001.0)
-    s.close()
-    assert [r["epoch"] for r in rows(tmp_path / "out", "gpu")] == ["1001.000"]
-    assert s.gpu_pauses == 1
-
-
 def test_nic_vendor_then_standard_counters(tmp_path, fake):
     ib = fake.sys / "class" / "infiniband"
     hw = ib / "rdmaA" / "ports" / "1" / "hw_counters"
@@ -396,7 +384,7 @@ def test_the_spec_sysfs_and_procfs_reach_the_node_sampler(tmp_path, fake):
     fake.gpu("card0", "0000:03:00.0", busy=40, vram=1 << 30, hwmon=True)
     fake.process(700, "ATOM::TP0", "ATOM::TP0", ticks=1)
     fake.kfd(700, 1111, evicted_ms=0, vram=1 << 30)
-    d = hf.fast("observe", tmp_path / "runs", {"aiperf": [sys.executable]}, record={"scrape": False, "gpuclk": True},
+    d = hf.fast(tmp_path / "runs", {"aiperf": [sys.executable]}, record={"scrape": False, "gpuclk": True},
                 hosts=[{"name": "h1", "exec": [], "python": sys.executable, "procfs": str(fake.proc),
                         "sysfs": str(fake.sys)}])
     s = spec.resolve(spec.parse(tomllib.loads(spec.dump(d))), "20260101T000000Z")

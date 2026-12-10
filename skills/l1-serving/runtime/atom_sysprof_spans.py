@@ -47,7 +47,6 @@ Env:
   ATOM_SYSPROF_SPANS_DIR=<dir>    drainer output dir (spans-<host>-<pid>-<start_ticks>.bin); unset: ring only
   ATOM_SYSPROF_ROLES=a,b          arm only these roles (default: every catalog role)
   ATOM_SYSPROF_SPANS_RECORDS=<n>  ring records, power of two (default: the role's)
-  ATOM_SYSPROF_SPANS_RING_DIR=<d> file-backed ring <d>/atom-spans-<pid>-<start_ticks>.ring (tmpfs only)
   ATOM_SYSPROF_SPANS_EXTRA=[role/]mod:Qual.name=label[@cpu][@gen][@arg:n=len(x)],...   more
                                   targets (no role/: every role; @-tokens are catalog flags)
   ATOM_SYSPROF_ARGS=1|0           every catalog arg on (also the opt-in `arg?:` / `ret?:`) |
@@ -867,15 +866,7 @@ def _arm(role: str) -> None:
     out = os.environ.get("ATOM_SYSPROF_SPANS_DIR")
     _S.update(start_ticks=life, drain_path=os.path.join(out, drain_name(socket.gethostname(), os.getpid(), life))
               if out else None)
-    ring_dir = os.environ.get("ATOM_SYSPROF_SPANS_RING_DIR")
-    if ring_dir:  # tmpfs only: a write fault on an NFS-backed MAP_SHARED page can block
-        fd = os.open(os.path.join(ring_dir, f"atom-spans-{os.getpid()}-{life}.ring"),
-                     os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-        os.ftruncate(fd, size)
-        mm = mmap.mmap(fd, size)
-        os.close(fd)
-    else:
-        mm = mmap.mmap(-1, size)
+    mm = mmap.mmap(-1, size)
     # cpu spans take the low fids: the hot path tests `fid <= ncpu`, one compare (with args:
     # `fid <= nlow`, the cpu and then the arg targets below it)
     plan = sorted(spans, key=_fid_order)

@@ -2,15 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``profile analyze RUN [--point P] [--cut auto|full|A:B] [--uncapped]``: per point, export-run, the card, the verdict
-(the trace as its own --spans: its window is the detail cut) and analysis.json into <run>/artifacts/<P>/, each step a
-child process under a memory cap.
-
-The cap is a systemd user scope (``systemd-run --user --scope -p MemoryMax=<run.analysis_memory>``). Without a user
-systemd manager the analysis runs only with --uncapped, and only when no ATOM server runs on this host (process
-titles <prefix>:: or the server entrypoint argv, found by the agent's discover): an analysis that grows unbounded
-must not take a server's host memory. An uncapped run is an intrusion of kind 'uncapped analysis' in run.json.
-A stdlib RLIMIT_AS cap is not offered: whether trace_processor tolerates one is not known.
+"""``profile analyze RUN [--point P] [--cut auto|full|A:B]``: per point, export-run, the card, the verdict (the trace
+as its own --spans: its window is the detail cut) and analysis.json into <run>/artifacts/<P>/, each step a child
+process.
 
 --cut auto exports the middle 120 s of the point's window in detail (the whole window aggregated), full the whole
 window, A:B those seconds after the window start. trace_processor comes from ATOM_SYSPROF_TP_BIN: the perfetto
@@ -21,13 +15,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-
-from hostview.harness.transport import AGENT, RUNTIME
 
 SRC = Path(__file__).resolve().parents[2]  # <skill-dir>: holds the package the children import
 STEPS = ("export", "card", "verdict")
@@ -39,34 +30,6 @@ def read_json(path: Path) -> dict | None:
         return d if isinstance(d, dict) else None
     except (OSError, ValueError):
         return None
-
-
-def cap_prefix(memory: str) -> list[str] | None:
-    """The memory-cap prefix when a user systemd manager answers, else None."""
-    exe = shutil.which("systemd-run")
-    if not exe:
-        return None
-    pre = [exe, "--user", "--scope", "--quiet", "-p", f"MemoryMax={memory}", "--"]
-    try:
-        r = subprocess.run([*pre, "true"], capture_output=True, timeout=30, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return pre if r.returncode == 0 else None
-
-
-def atom_server_here(title_prefix: str = "ATOM") -> str | None:
-    """Why this host serves ATOM now (a server by argv or a titled process), else None."""
-    try:
-        r = subprocess.run([sys.executable, "-I", str(RUNTIME / AGENT), "discover", "--title-prefix", title_prefix],
-                           capture_output=True, text=True, timeout=120, check=False)
-        d = json.loads(r.stdout.strip().splitlines()[-1])
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as e:
-        return f"this host's processes could not be read ({e})"
-    rows = d.get("servers") or []
-    if rows:
-        s = rows[0]
-        return f"an ATOM server runs on this host (pid {s['pid']}: {s.get('title', '')[:80]})"
-    return None
 
 
 def parse_cut(cut: str, length: float) -> tuple[float, float] | None:
@@ -103,8 +66,7 @@ def _env() -> dict:
     return env
 
 
-def analyze_point(root: Path, point: str, *, uncapped: bool = False, memory: str = "8G", cut: str | None = None,
-                  record: bool = True) -> dict:
+def analyze_point(root: Path, point: str, *, cut: str | None = None) -> dict:
     """One point's artifacts; its analysis.json (status 'ok', 'failed: ...' or 'not run: ...')."""
     from hostview.runsrc import SkillRun
 
@@ -114,13 +76,10 @@ def analyze_point(root: Path, point: str, *, uncapped: bool = False, memory: str
     run = read_json(root / "run.json") or {}
     cut = cut or (run.get("record") or {}).get("cut") or "auto"
     info: dict = {"run": str(root), "point": point, "cut_arg": cut, "started": round(time.time(), 3)}
-    pending: list[str] = []  # the uncapped intrusion, recorded once the analysis ends (its whole span)
 
     def done(status: str) -> dict:
         info.update(status=status, ended=round(time.time(), 3))
         (out / "analysis.json").write_text(json.dumps(info, indent=1) + "\n")
-        for what in pending:
-            _intrusion(root, what, info["started"])
         return info
 
     try:
@@ -136,20 +95,6 @@ def analyze_point(root: Path, point: str, *, uncapped: bool = False, memory: str
     if not (tp and os.access(tp, os.X_OK)):
         return done("not run: trace_processor_shell not found (set ATOM_SYSPROF_TP_BIN; the perfetto package would "
                     "download its own, which needs the user's consent)")
-    pre = cap_prefix(memory)
-    if pre is None:
-        if not uncapped:
-            return done(f"not run: no systemd user scope for the memory cap (MemoryMax={memory}); run 'profile analyze "
-                        f"{root} --uncapped' on a host that serves no ATOM server")
-        why = atom_server_here((run.get("record") or {}).get("title_prefix") or "ATOM")
-        if why:
-            return done(f"not run: --uncapped refused: {why}")
-        info["cap"] = "uncapped (no systemd user scope; no ATOM server on this host)"
-        if record:
-            pending.append(f"uncapped analysis of {point}")
-        pre = []
-    else:
-        info["cap"] = f"systemd-run --user --scope MemoryMax={memory}"
     from hostview import source_digest
 
     info["source_digest"] = source_digest()
@@ -167,7 +112,7 @@ def analyze_point(root: Path, point: str, *, uncapped: bool = False, memory: str
             if step == "export":
                 f.write(f"# {' '.join(cmds[step])}\n")
                 f.flush()
-            rc = subprocess.call([*pre, *cmds[step]], env=_env(), cwd=out, stdout=f,
+            rc = subprocess.call(cmds[step], env=_env(), cwd=out, stdout=f,
                                  stderr=subprocess.STDOUT if step == "export" else err)
         info["steps"][step] = {"rc": rc, "s": round(time.time() - t, 1)}
         if step == "export":
@@ -177,33 +122,8 @@ def analyze_point(root: Path, point: str, *, uncapped: bool = False, memory: str
     return done("ok")
 
 
-def _intrusion(root: Path, what: str, start: float) -> None:
-    p = root / "run.json"
-    m = read_json(p)
-    if m is None:
-        return
-    m.setdefault("intrusions", []).append({"kind": "uncapped analysis", "start_us": round(start * 1e6),
-                                           "end_us": round(time.time() * 1e6), "what": what})
-    tmp = p.with_name(f".run.json.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(m, indent=1) + "\n")
-    os.replace(tmp, p)
-
-
-def spawn_bg(root: Path, point: str) -> int:
-    """analyze = bg: the point's analysis in its own session while the next point runs."""
-    log = Path(root) / "artifacts" / point / "analyze-bg.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "ab") as f:
-        p = subprocess.Popen([sys.executable, "-m", "hostview", "profile", "analyze", str(root), "--point", point],
-                             stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
-                             env=_env(), cwd=log.parent)
-    return p.pid
-
-
 def points_of(root: Path) -> list[str]:
-    sw = read_json(Path(root) / "sweep.json") or {}
-    rows = [r["point"] for r in sw.get("rows") or [] if (Path(root) / "points" / r["point"]).is_dir()]
-    return rows or sorted(p.name for p in (Path(root) / "points").glob("*") if (p / "sysprof-point.json").exists())
+    return sorted(p.name for p in (Path(root) / "points").glob("*") if (p / "sysprof-point.json").exists())
 
 
 def write_findings(root: Path) -> Path:

@@ -37,7 +37,7 @@ the router and the client need the host's pid namespace. It reads /proc and /sys
 
 Watched: a comm or command line starting with the ATOM process-title prefix and '::' (ATOM's
 atom/utils set_process_title; --title-prefix, default $ATOM_PROCESS_NAME_PREFIX or ATOM), or matching
---watch (default DEFAULT_WATCH). No GPU row while <out>/GPU_PAUSE exists (gpuclk_sampler.py pauses too).
+--watch (default DEFAULT_WATCH).
 """
 
 from __future__ import annotations
@@ -141,8 +141,6 @@ class Sampler:
         self.nic_src: dict = {}  # nic -> ([path per column], [scale per column]) or None
         self.nic_info: dict = {}  # nic -> its counter source, for the status file
         self.cards: dict = {}  # card<N> -> PCI address
-        self.gpu_pauses = 0
-        self.paused = False
 
     def open(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
@@ -177,10 +175,7 @@ class Sampler:
 
     # -- GPUs, NICs, memory ----------------------------------------------------------
     def gpu(self, t: float) -> None:
-        pause = (self.out / "GPU_PAUSE").exists()
-        if pause != self.paused:
-            self.paused, self.gpu_pauses = pause, self.gpu_pauses + pause
-        for d in [] if pause else sorted((self.sys / "class/drm").glob("card*")):
+        for d in sorted((self.sys / "class/drm").glob("card*")):
             if not re.fullmatch(r"card\d+", d.name):
                 continue
             busy = read(d / "device/gpu_busy_percent")
@@ -472,7 +467,7 @@ def run(a: argparse.Namespace) -> int:
 
     def status(**final) -> None:
         info.update(acct.fields(), rows=s.rows, errors=s.errors, nic=s.nic_info, gpus=sorted(set(s.cards.values())),
-                    gpu_pauses=s.gpu_pauses, kfd=s.kfd_state or "read", now_epoch=round(time.time(), 3), **final)
+                    kfd=s.kfd_state or "read", now_epoch=round(time.time(), 3), **final)
         daemon.write_json(status_path, info)
 
     reason = None

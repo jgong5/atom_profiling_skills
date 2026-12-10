@@ -127,7 +127,7 @@ def load(path: str, label: str, refs: dict | None = None) -> Run:
                 run.absent[m.key] = (m, r["absent"])
             else:
                 run.add(m)
-        run.norm["launch"] = _launches(tp)
+        run.norm["launch_facts"] = _launches(tp)
         for r in _rows(
             tp,
             "SELECT a.key, a.display_value FROM slice s JOIN args a USING (arg_set_id) "
@@ -164,7 +164,7 @@ def _send_spans(tp) -> tuple[str | None, str]:
 
 def _producer_env(run: Run) -> dict | None:
     """The prefill server's launch env (its atom.launch snapshot); None without one."""
-    for d in (run.norm.get("launch") or {}).values():
+    for d in (run.norm.get("launch_facts") or {}).values():
         snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
         if snap is not None:
             return snap[1]
@@ -174,7 +174,7 @@ def _producer_env(run: Run) -> dict | None:
 def _send_mode(run: Run) -> tuple[str | None, str]:
     """How the producer sends P->D, (mode, source): 'send process' (ATOM_PD_SEND_PROCESS on) or 'runner' (its send
     workers, ATOM's default): the prefill server's launch env, else the spans; None unknown."""
-    for d in (run.norm.get("launch") or {}).values():
+    for d in (run.norm.get("launch_facts") or {}).values():
         snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
         if snap is not None:
             x = snap[1].get("ATOM_PD_SEND_PROCESS")
@@ -871,7 +871,7 @@ def _snapshot(d: dict) -> tuple[list[str], dict] | None:
 def _config_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str], list[str]]:
     """(config differences, instrumentation-only differences, notes). Config None = not read: a server without a launch
     snapshot."""
-    la, lb = a.norm.get("launch") or {}, b.norm.get("launch") or {}
+    la, lb = a.norm.get("launch_facts") or {}, b.norm.get("launch_facts") or {}
     if not la or not lb:
         return None, [], [f"config not read: no atom.launch instant in {' and '.join(n for n, x in (('A', la), ('B', lb)) if not x)}"]
     cfg, inst, unread = [], [], []

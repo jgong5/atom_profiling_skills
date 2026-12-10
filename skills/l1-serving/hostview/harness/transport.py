@@ -63,19 +63,6 @@ def exec_argv(prefix: list[str], argv: list) -> list[str]:
     return [*prefix, *map(str, argv)]
 
 
-def run_user(argv: list[str], timeout: float = 600.0, extra: list[str] | None = None) -> dict:
-    """A user command on the driver host (a gate command, a log_exec through host.exec): rc and output tails."""
-    cmd = [*argv, *(extra or [])]
-    t0 = time.time()
-    try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
-        rc, out, err = r.returncode, r.stdout, r.stderr
-    except (OSError, subprocess.TimeoutExpired) as e:
-        rc, out, err = None, b"", str(getattr(e, "strerror", None) or e).encode()
-    return {"argv": cmd, "rc": rc, "stdout": out.decode(errors="replace")[-2000:],
-            "stderr": err.decode(errors="replace")[-2000:], "at": round(t0, 3), "s": round(time.time() - t0, 2)}
-
-
 class Where:
     """One place agent commands run: a host (outside containers) or a node (one pid namespace)."""
 

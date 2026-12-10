@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """runtime/atom_sysprof_agent.py and shared/atomprof.py's exec-prefix transport: fake /proc and /sys trees, fake
-ssh and docker prefixes, a toy HTTP server, and real child processes for launch, ready, stop-run and observers."""
+ssh and docker prefixes, a toy HTTP server, and real child processes for the observers and the collector."""
 
 import gzip
 import hashlib
@@ -270,7 +270,7 @@ def test_json_stdin_carries_options_and_refuses_unknown_ones(tmp_path):
     assert "reads stdin itself" in call("--json-stdin", "install", run=tmp_path, stdin=b"{}")["error"]
 
 
-# -- discovery, snapshot, logs, caps, GPUs, atom-root ----------------------------------------------------------
+# -- discovery, snapshot, logs, caps, atom-root ----------------------------------------------------------------
 def test_discover_finds_servers_by_argv_and_title(tmp_path):
     fp = FakeProc(tmp_path / "proc")
     spans, log = tmp_path / "spans", tmp_path / "decode.log"
@@ -319,7 +319,6 @@ def test_discover_finds_servers_by_argv_and_title(tmp_path):
     assert agent.server_port([PY, "-m", agent.MESH_ENTRY], {}) == (30000, "atomesh default")
     assert [(r["pid"], r["port"], r["prometheus_port"], r["log"]["kind"]) for r in out["routers"]] == [
         (400, 28000, 29001, "socket")]
-    assert [c["pid"] for c in out["weight_cache"]] == [500]
 
 
 def test_kv_role_follows_the_connector_name_not_kv_role():
@@ -395,61 +394,6 @@ def test_caps_reads_capeff_and_yama_and_never_attaches(tmp_path):
     assert caps(ptrace, 0)["austin"] == {"bin": None, "ok": False, "error": "not configured"}
 
 
-def fake_gpus(root: Path) -> Path:
-    """Two GPUs: 05:00.0 idle, 15:00.0 busy with a KFD process holding 50 GiB on it."""
-    sysfs = root / "sys"
-    for i, (pci, busy, vram, uid, loc, gid) in enumerate([("0000:05:00.0", 0, 300, 0x1111, 0x0500, "1001"),
-                                                          ("0000:15:00.0", 87, 51200, 0x2222, 0x1500, "1002")]):
-        dev = sysfs / "devices" / pci
-        dev.mkdir(parents=True)
-        (dev / "gpu_busy_percent").write_text(f"{busy}\n")
-        (dev / "mem_info_vram_used").write_text(f"{vram << 20}\n")
-        (sysfs / "class/drm" / f"card{i}").mkdir(parents=True)
-        os.symlink(dev, sysfs / "class/drm" / f"card{i}" / "device")
-        node = sysfs / "class/kfd/kfd/topology/nodes" / str(i + 1)
-        node.mkdir(parents=True)
-        (node / "gpu_id").write_text(f"{gid}\n")
-        (node / "properties").write_text(f"cpu_cores_count 0\ndomain 0\nlocation_id {loc}\nunique_id {uid}\n")
-    (sysfs / "class/kfd/kfd/topology/nodes/0").mkdir()
-    (sysfs / "class/kfd/kfd/topology/nodes/0/gpu_id").write_text("0\n")
-    holder = sysfs / "class/kfd/kfd/proc/4242"
-    holder.mkdir(parents=True)
-    (holder / "vram_1002").write_text(f"{50 << 30}\n")
-    (holder / "vram_1001").write_text("0\n")
-    return sysfs
-
-
-def test_gpus_idle_and_vram_by_pci_id_or_uuid(tmp_path):
-    g = ("--sys", fake_gpus(tmp_path), "--proc", tmp_path / "noproc")
-    a = call(*g, "gpus-idle", "--gpus", "05:00.0", "--samples", "1")
-    assert a["idle"] and [(x["pci"], x["uuid"], x["kfd_gpu_id"]) for x in a["gpus"]] == [
-        ("0000:05:00.0", "GPU-0000000000001111", "1001")]
-    b = call(*g, "gpus-idle", "--gpus", "GPU-0000000000002222", "--samples", "1")
-    assert not b["idle"] and (b["gpus"][0]["busy_pct"], b["gpus"][0]["holders"]) == (
-        87, [{"pid": 4242, "vram_mib": 51200, "comm": None}])
-    c = call(*g, "gpus-idle", "--samples", "1")
-    assert not c["idle"] and [x["idle"] for x in c["gpus"]] == [True, False]
-    d = call(*g, "gpus-idle", "--gpus", "0000:99:00.0", "--samples", "1")
-    assert (d["idle"], d["missing"]) == (False, ["0000:99:00.0"])
-    v = call(*g, "vram")
-    assert (v["held"], v["unknown"], v["clear"], "status" in v) == (["0000:15:00.0"], [], False, False)
-
-
-def test_vram_never_reads_an_unreadable_gpu_as_free(tmp_path):
-    sysfs = fake_gpus(tmp_path)
-    for card in (sysfs / "class/drm").iterdir():  # a container without drm: KFD topology only
-        (card / "device").unlink()
-        card.rmdir()
-    (sysfs / "class/kfd/kfd/proc/4242/vram_1002").write_text("0\n")
-    v = call("--sys", sysfs, "--proc", tmp_path / "noproc", "vram")
-    assert (v["held"], v["unknown"], v["clear"]) == ([], ["0000:05:00.0", "0000:15:00.0"], False)
-    assert v["status"] == "not measured: VRAM of 0000:05:00.0 (not readable), 0000:15:00.0 (not readable)"
-    none = call("--sys", tmp_path / "nosys", "--proc", tmp_path / "noproc", "vram")
-    assert (none["clear"], none["status"]) == (False, "not measured: no GPU found (sysfs drm and KFD topology)")
-    assert call("--sys", sysfs, "--proc", tmp_path / "noproc", "vram", "--gpus", "05:00.0,0000:99:00.0")["status"] \
-        == "not measured: VRAM of 0000:05:00.0 (not readable), 0000:99:00.0 (not found)"
-
-
 ARG_UTILS = '''\
 from dataclasses import dataclass
 
@@ -501,52 +445,6 @@ def test_atom_root_reads_the_servers_tree_by_ast_without_importing_atom(tmp_path
     assert all(v["source"] == agent.FALLBACK_SOURCE and "miss" in v for v in out["defaults"].values())
 
 
-# -- launch, ready, stop-run -----------------------------------------------------------------------------------
-def environ_of(pid) -> dict:
-    raw = Path(f"/proc/{pid}/environ").read_bytes()
-    return dict(x.split("=", 1) for x in raw.decode().split("\0") if "=" in x)
-
-
-def test_launch_arms_the_hook_then_ready_status_and_stop_by_group(tmp_path, toy_server):
-    run, rid = tmp_path / "run", f"t{os.getpid()}-a"
-    out = call("launch", "--name", "srv", "--run-id", rid, "--node", "S0", "--env", "ATOM_SHUTDOWN_TIMEOUT_S=1",
-               "--", PY, "-c", "import time; time.sleep(600)", run=run)
-    pid = out["pid"]
-    try:
-        assert out["pgid"] == out["sid"] == pid and out["log"] == str(run / "logs/srv.log")
-        env = environ_of(pid)
-        assert (env["ATOM_SYSPROF_RUN"], env["ATOM_SYSPROF_SPANS"], env["ATOM_SHUTDOWN_TIMEOUT_S"]) == (rid, "1", "1")
-        assert env["ATOM_SYSPROF_SPANS_DIR"] == str(run / "sysprof/S0/spans")
-        assert env["PYTHONPATH"].split(":")[0] == str(RUNTIME)
-        ready = call("--sys", tmp_path / "nosys", "ready", "--url", toy_server, "--name", "srv", "--poll", "0.2",
-                     "--timeout", "30", run=run)
-        assert (ready["reason"], ready["model"], ready["text"]) == ("completion", "toy-model", " Paris")
-        assert ready["status"].startswith("not measured: VRAM in use not checked (") and not ready["vram"]["checked"]
-        assert "already runs" in call("launch", "--name", "srv", "--run-id", rid, "--no-hook", "--", "true",
-                                      run=run)["error"]
-        assert [(p["what"], p["alive"]) for p in call("status", run=run)["processes"]] == [("launch", True)]
-        stop = call("stop-run", "--name", "srv", run=run)
-        assert (stop["sigterm"], stop["sigkill"], stop["survivors"], stop["timeout_s"]) == (True, [], [], 11.0)
-        assert [(p["what"], p["alive"]) for p in call("status", run=run)["processes"]] == [("launch", False)]
-    finally:
-        if alive(pid):
-            os.kill(pid, signal.SIGKILL)
-
-
-def test_launch_drops_the_skill_src_from_the_inherited_pythonpath(tmp_path, monkeypatch):
-    # the driver's PYTHONPATH holds <skill-dir> (the hostview package), which a server's path does not keep
-    src = ROOT / "skills" / "l1-serving"
-    monkeypatch.setenv("PYTHONPATH", f"{src}:/opt/site-libs")
-    run, rid = tmp_path / "run", f"t{os.getpid()}-src"
-    out = call("launch", "--name", "srv", "--run-id", rid, "--node", "S0", "--", PY, "-c",
-               "import time; time.sleep(600)", run=run)
-    try:
-        assert environ_of(out["pid"])["PYTHONPATH"] == f"{RUNTIME}:/opt/site-libs"
-    finally:
-        if alive(out["pid"]):
-            os.kill(out["pid"], signal.SIGKILL)
-
-
 def test_the_hook_drops_the_skill_src_from_a_servers_path(tmp_path):
     src = ROOT / "skills" / "l1-serving"
     env = {**{k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, "PYTHONPATH": f"{RUNTIME}:{src}"}
@@ -565,71 +463,6 @@ def test_the_hook_keeps_the_skill_src_for_sp_itself(tmp_path):
                        capture_output=True, text=True, timeout=60, check=False)
     assert r.returncode == 0, r.stderr
     assert r.stdout.startswith(f"export PYTHONPATH={RUNTIME}")
-
-
-LEADER = r'''
-import subprocess, sys, time
-flag, pids = sys.argv[1], sys.argv[2]
-stubborn = subprocess.Popen([sys.executable, "-c",
-    "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').close(); "
-    "time.sleep(600)", flag])
-detached = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
-for _ in range(600):
-    try:
-        open(flag).close()
-        break
-    except OSError:
-        time.sleep(0.05)
-open(pids, "w").write(f"{stubborn.pid} {detached.pid}")
-'''
-
-
-def test_stop_run_kills_marked_members_of_a_dead_leader_and_reports_detached(tmp_path, prefixes):
-    run, rid = tmp_path / "run", f"t{os.getpid()}-b"
-    pids_file = tmp_path / "pids"
-    spec = {"name": "lead", "run_id": rid, "hook": False,
-            "argv": [PY, "-c", LEADER, str(tmp_path / "flag"), str(pids_file)]}
-    out = call("--json-stdin", "launch", run=run, prefix=prefixes(), stdin=json.dumps(spec).encode())
-    assert out["argv"] == spec["argv"]  # quotes, spaces and newlines intact through ssh and docker
-    wait_for(lambda: pids_file.exists() and pids_file.read_text() and not alive(out["pid"]), what="leader exit")
-    stubborn, detached = map(int, pids_file.read_text().split())
-    try:
-        stop = call("stop-run", "--name", "lead", "--timeout", "1", "--kill-wait", "10", run=run)
-        assert (stop["leader_alive"], stop["sigterm"], stop["survivors"]) == (False, True, [])
-        assert [p["pid"] for p in stop["sigkill"]] == [stubborn] and not alive(stubborn)
-        assert [p["pid"] for p in stop["detached"]] == [detached] and alive(detached)  # reported, not killed
-    finally:
-        for pid in (stubborn, detached):
-            if alive(pid):
-                os.kill(pid, signal.SIGKILL)
-
-
-def test_ready_fails_on_a_fatal_line_an_exit_and_idle_vram(tmp_path, toy_server):
-    run, rid = tmp_path / "run", f"t{os.getpid()}-c"
-    closed = "http://127.0.0.1:9"
-    code = "import time; time.sleep(0.5); print('Traceback (most recent call last):', flush=True); time.sleep(600)"
-    out = call("launch", "--name", "f", "--run-id", rid, "--no-hook", "--", PY, "-c", code, run=run)
-    try:
-        r = call("ready", "--url", closed, "--name", "f", "--poll", "0.2", "--timeout", "30", run=run)
-        assert (r["ready"], r["reason"], r["line"]) == (False, "fatal log line", "Traceback (most recent call last):")
-    finally:
-        call("stop-run", "--name", "f", run=run)
-        assert not alive(out["pid"])
-    call("launch", "--name", "e", "--run-id", rid, "--no-hook", "--", PY, "-c", "import time; time.sleep(1.5)",
-         run=run)
-    r = call("ready", "--url", closed, "--name", "e", "--poll", "0.2", "--timeout", "30", run=run)
-    assert (r["ready"], r["reason"]) == (False, "process exited")
-    now = call("launch", "--name", "x", "--run-id", rid, "--no-hook", "--settle", "2", "--", PY, "-c",
-               "raise SystemExit(3)", run=run)
-    assert (now["ok"], now["exited"]) == (False, 3)
-    g = ("--sys", fake_gpus(tmp_path), "--proc", "/proc")
-    idle = call(*g, "ready", "--url", toy_server, "--pid", os.getpid(), "--gpus", "05:00.0", "--timeout", "10")
-    assert (idle["ready"], idle["reason"], idle["vram"]["idle"]) == (False, "VRAM not in use", ["0000:05:00.0"])
-    busy = call(*g, "ready", "--url", toy_server, "--pid", os.getpid(), "--gpus", "15:00.0", "--timeout", "10")
-    assert (busy["ready"], busy["vram"]["used_mib"]) == (True, {"0000:15:00.0": 51200})
-    health = call("ready", "--url", toy_server, "--mode", "health", "--timeout", "10")
-    assert (health["ready"], health["reason"]) == (True, "health")
-    assert health["status"] == "not measured: VRAM in use not checked (no pid)"
 
 
 # -- observers and the collector -------------------------------------------------------------------------------
@@ -691,8 +524,8 @@ def test_observers_start_says_when_one_exits_at_once(tmp_path):
 def test_observers_start_once_and_stop_on_their_stop_files(tmp_path, toy_server):
     run = tmp_path / "run"
     tel = run / "telemetry"
-    out = call("observers-start", "--host", "ha", "--node-sampler", "--no-gpuclk", "--scrape", "--target",
-               f"e0={toy_server}", "--interval", "1", run=run)
+    out = call("--sys", tmp_path / "nosys", "observers-start", "--host", "ha", "--node-sampler", "--no-gpuclk",
+               "--scrape", "--target", f"e0={toy_server}", "--interval", "1", run=run)  # no GPU of this host read
     pids = [out["started"][k]["pid"] for k in ("node", "scrape")]
     try:
         assert "already runs" in call("observers-start", "--host", "ha", "--scrape", "--target", f"e0={toy_server}",
