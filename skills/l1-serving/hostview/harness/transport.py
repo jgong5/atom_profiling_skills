@@ -10,7 +10,7 @@ The skill names no ssh or docker: a prefix is whatever the user's site uses (``[
 hands the argv to a remote shell and a docker one does not, so every argv item is checked (``atomprof.exec_argv``) and
 any other value (a server argv, a URL with a query, a regex) goes to the agent as one JSON object on stdin. Every agent
 command runs the runtime installed in the run dir, after ``atomprof.install_file`` has put each of its files there.
-The clock offset uses one session, a stamp loop, and the smallest-RTT stamp of ten.
+The clock offset is ``atomprof.clock_offset`` through the prefix.
 """
 
 from __future__ import annotations
@@ -21,11 +21,10 @@ import subprocess
 import sys
 import tarfile
 import threading
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "shared"))
-from atomprof import exec_argv, install_file  # noqa: E402
+from atomprof import clock_offset, exec_argv, install_file  # noqa: E402
 
 RUNTIME = Path(__file__).resolve().parents[2] / "runtime"  # <skill-dir>/runtime
 AGENT = "atom_sysprof_agent.py"
@@ -102,35 +101,13 @@ class Where:
                 raise AgentError(f"{self.label}: {e}") from None
 
     def clock(self, timeout: float = 60.0) -> dict:
-        """This place's clock minus the driver's: the stamp loop through the prefix, a clock_offset row."""
-        if self.local:
-            return {"host": self.label, "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"}
-        session = subprocess.Popen(self.argv("stamp-loop"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
-        late = _Deadline(session, timeout)  # a far side that never answers cannot hang the run
-        trips = []
+        """This place's clock minus the recorder's: ``atomprof.clock_offset`` through the prefix, a clock_offset
+        row; a far side that never answers cannot hang the recording."""
         try:
-            for _ in range(10):
-                t0 = time.time_ns()
-                session.stdin.write(b"\n")
-                session.stdin.flush()
-                stamp = session.stdout.readline()
-                trips.append((t0, int(stamp), time.time_ns()))
-        except (BrokenPipeError, ValueError):
-            pass
-        err = session.communicate()[1].decode(errors="replace")
-        late.cancel()
-        if late.fired:
-            raise AgentError(f"{self.label}: stamp loop: no answer in {timeout:g} s")
-        if len(trips) < 10:
-            raise AgentError(f"{self.label}: stamp loop failed: {err.strip()[-500:]}")
-        t0, remote, t1 = min(trips, key=lambda x: x[2] - x[0])
-        row = {"host": self.label, "offset_us": (remote - (t0 + t1) / 2) / 1000, "uncertainty_us": (t1 - t0) / 2000,
-               "method": "exec"}
-        if abs(row["offset_us"]) + row["uncertainty_us"] > 1000:
-            row["warning"] = (f"clock of {self.label} is off by {row['offset_us']:.0f} us "
-                              f"+/- {row['uncertainty_us']:.0f} us, over 1 ms")
-        return row
+            return clock_offset(self.label, exec=self.prefix, agent=self.agent_path(), python=self.python,
+                                timeout=timeout)
+        except RuntimeError as e:
+            raise AgentError(f"{self.label}: {e}") from None
 
     def pack(self, subtrees: list[str], dest: Path, timeout: float = 7200.0) -> dict:
         """<run_dir>/<subtree>... behind the prefix, unpacked into ``dest`` (regular files only)."""

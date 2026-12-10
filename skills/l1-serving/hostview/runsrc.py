@@ -28,6 +28,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hostview import clocks
+
 VIRT_PID0 = 4_190_000  # virtual (non-OS) processes per node, below 2**22
 RUN_SCHEMA = "atom.sysprof.run/1"
 POINT_SCHEMA = "atom.sysprof.point/1"
@@ -178,7 +180,6 @@ class SkillRun:
         if self.manifest.get("schema") != RUN_SCHEMA:
             raise ValueError(f"{self.root / 'run.json'}: schema {self.manifest.get('schema')!r}, not {RUN_SCHEMA}")
         self._points: dict[str, dict] = {}
-        self._offsets: dict[str, float] | None = None
 
     @staticmethod
     def detect(root: str | Path) -> bool:
@@ -388,28 +389,9 @@ class SkillRun:
         return out
 
     # -- clocks ------------------------------------------------------------------------------------------
-    def clock_table(self) -> dict[str, dict]:
-        """host -> {start_us, end_us, uncertainty_us, offset_s (applied: the mean), drift_us}, for hosts with an
-        offset."""
-        out = {}
-        for h in self.manifest.get("hosts") or []:
-            c = h.get("clock") or {}
-            rows = [c[k] for k in ("start", "end") if isinstance(c.get(k), dict) and c[k].get("offset_us") is not None]
-            if not rows:
-                continue
-            us = [float(r["offset_us"]) for r in rows]
-            out[h["name"]] = {"start_us": us[0], "end_us": us[-1], "drift_us": us[-1] - us[0],
-                              "uncertainty_us": max(float(r.get("uncertainty_us") or 0.0) for r in rows),
-                              "offset_s": sum(us) / len(us) / 1e6}
-        return out
-
-    def clock_offsets(self) -> dict[str, float]:
-        if self._offsets is None:
-            self._offsets = {h: c["offset_s"] for h, c in self.clock_table().items()}
-        return self._offsets
-
     def shift(self, host: str | None) -> float:
-        return self.clock_offsets().get(host, 0.0) if host else 0.0
+        """``clocks.shift`` of run.json's hosts: seconds a stamp of ``host`` is ahead of the reference."""
+        return clocks.shift(self.manifest.get("hosts") or [], host)
 
     def load_host(self) -> str | None:
         load = self.manifest.get("load") or {}

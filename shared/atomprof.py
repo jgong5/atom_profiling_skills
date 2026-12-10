@@ -12,6 +12,7 @@ import re
 import shlex
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -129,7 +130,7 @@ def install_file(prefix, src, dest, python="python3", timeout=None) -> int:
     return len(data)
 
 
-def clock_offset(host=None, *, exec=None, agent=None, python="python3") -> dict:
+def clock_offset(host=None, *, exec=None, agent=None, python="python3", timeout=None) -> dict:
     """Clock offset of a host against this host, as a findings row.
 
     The local host is offset 0, method `local`. A remote host gets one
@@ -143,6 +144,8 @@ def clock_offset(host=None, *, exec=None, agent=None, python="python3") -> dict:
     running `<python> -I <agent> stamp-loop`, where `agent` is the sysprof
     agent's path as the far side sees it; method `exec`, `host` the row's
     label. Containers share their host's clock: a host's prefix is enough.
+    A session that has not answered within `timeout` s is killed and raises
+    RuntimeError, so a far side that never answers cannot hang the caller.
     """
     if exec is not None:
         if not exec:
@@ -150,10 +153,10 @@ def clock_offset(host=None, *, exec=None, agent=None, python="python3") -> dict:
         if not agent:
             raise ValueError("clock_offset(exec=...) needs agent=<the agent's path behind the prefix>")
         argv = exec_argv(exec, [python, "-I", agent, "stamp-loop"])
-        return _stamp_offset(argv, host or shlex.join(exec), "exec")
+        return _stamp_offset(argv, host or shlex.join(exec), "exec", timeout)
     if host in (None, "localhost", socket.gethostname(), socket.getfqdn()):
         return _local_row(host)
-    return _stamp_offset([*SSH, host, shlex.join(["python3", "-uc", _STAMP_LOOP])], host, "ssh")
+    return _stamp_offset([*SSH, host, shlex.join(["python3", "-uc", _STAMP_LOOP])], host, "ssh", timeout)
 
 
 def _local_row(host) -> dict:
@@ -161,9 +164,20 @@ def _local_row(host) -> dict:
             "uncertainty_us": 0.0, "method": "local"}
 
 
-def _stamp_offset(argv, host, method) -> dict:
+def _stamp_offset(argv, host, method, timeout=None) -> dict:
     session = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
+    fired = []
+
+    def late():
+        if session.poll() is None:
+            fired.append(True)
+            session.kill()
+
+    deadline = threading.Timer(timeout, late) if timeout else None
+    if deadline:
+        deadline.daemon = True
+        deadline.start()
     trips = []
     try:
         for _ in range(10):
@@ -175,6 +189,10 @@ def _stamp_offset(argv, host, method) -> dict:
     except (BrokenPipeError, ValueError):  # the session died; its stderr says why
         pass
     err = session.communicate()[1].decode(errors="replace")
+    if deadline:
+        deadline.cancel()
+    if fired:
+        raise RuntimeError(f"{method} {host}: stamp loop: no answer in {timeout:g} s")
     if len(trips) < 10:
         raise RuntimeError(f"{method} {host} failed: {err.strip()}")
     t0, remote, t1 = min(trips, key=lambda r: r[2] - r[0])

@@ -14,7 +14,7 @@ the prefix was evicted or not found; an upper bound) and draft window rebuilds (
 draft window yet computed one window). ``sql/atom/sessions.sql`` holds every definition; this module reports it.
 
 Sources, in order: the trace's request slices when they carry ``x_correlation_id``; else the aiperf records
-(``--records``, or the ``profile_export.jsonl`` of the run / point the trace names), streamed into a request-only
+(``--records``, or the ``aiperf/profile_export.jsonl`` of the recording the trace names), streamed into a request-only
 trace with the trace's window; else the trace's slices paired by conversation (replays of one conversation get
 mixed: ``pairing`` says so). Two traces: both reports, the computed-per-request split between them and the same
 logical turns side by side.
@@ -45,9 +45,7 @@ REC_FIELDS = ("t0", "t1", "profiling", "instance", "parent", "conversation", "tu
               "ttft_ms", "latency_ms", "cancelled")
 COVERAGE_OK = 0.02  # records whose window requests differ from the trace's request slices by more are not used
 REC_MATCH_OK = 0.98  # ... and records used only when they match this share of the trace's window requests one to one
-REC_MATCH_TOL_NS = 1_000_000  # a match: the same ISL and cached tokens, the start within this (after a clock offset)
-REC_OFFSET_MIN_N = 20  # a clock offset needs this many requests unique by (ISL, cached) on both sides ...
-REC_OFFSET_AGREE = 0.5  # ... this share of them within REC_MATCH_TOL_NS of their median start difference
+REC_MATCH_TOL_NS = 1_000_000  # a match: the same ISL and cached tokens, the start within this (after the clock offset)
 
 
 def read_records(path: str | Path) -> tuple[list[tuple], dict]:
@@ -102,8 +100,9 @@ def write_request_trace(records: list[tuple], out: str, window: tuple[int, int],
 
 
 def _meta(tp) -> dict:
-    """The trace's window (ns), C and the aiperf records of the run / point it names (None when absent)."""
-    m: dict = {"window": None, "window_name": None, "conc": None, "records": None, "label": None}
+    """The trace's window (ns), C, and the aiperf records of the recording it names (None when absent) with their
+    clock offset."""
+    m: dict = {"window": None, "window_name": None, "conc": None, "records": None, "label": None, "offset_ns": 0}
     w = _rows(tp, "SELECT name, ts, dur, EXTRACT_ARG(arg_set_id, 'debug.conc') AS conc FROM slice "
                   "WHERE name IN ('full window', 'profiling window') ORDER BY name = 'full window' DESC, ts")
     if w:  # the point's window (atom_sess_window); C is an arg of the profiling window
@@ -113,9 +112,22 @@ def _meta(tp) -> dict:
                   "FROM slice WHERE name = 'atom.contract' AND EXTRACT_ARG(arg_set_id, 'debug.run') IS NOT NULL LIMIT 1")
     if k and k[0]["run"] and k[0]["point"]:
         m["label"] = f"{Path(k[0]['run']).name} {k[0]['point']}"
-        f = Path(k[0]["run"]) / "points" / k[0]["point"] / "profile_export.jsonl"
+        f = Path(k[0]["run"]) / "aiperf" / "profile_export.jsonl"
         m["records"] = str(f) if f.is_file() else None
+        m["offset_ns"] = records_offset_ns(k[0]["run"])
     return m
+
+
+def records_offset_ns(run: str) -> int:
+    """The trace's clock minus the AIPerf records' (ns) for the recording ``run`` the trace names: minus its AIPerf
+    host's clock shift; 0 when the recording is not readable."""
+    from hostview.runsrc import open_run
+
+    try:
+        src = open_run(run)
+    except (OSError, ValueError):
+        return 0
+    return -round(src.shift(src.load_host()) * 1e9)
 
 
 def summarize(tp, turns: bool = False) -> dict:
@@ -206,7 +218,7 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
     loaded = None
     if trace and own_window and reqs and window:  # the same one-to-one check as the verdict (avoidable)
         loaded = read_records(records)
-        m = match_records(loaded[0], reqs)
+        m = match_records(loaded[0], reqs, meta["offset_ns"])
         if m["rate"] is not None and m["rate"] < REC_MATCH_OK:
             why = (f"aiperf records {records} not used: they match {m['matched']:,} of the trace's "
                    f"{m['requests']:,} window requests ({m['rate']:.1%}, under {REC_MATCH_OK:.0%})")
@@ -218,7 +230,7 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
             return res
         if m["offset_ns"]:
             window = (window[0] - m["offset_ns"], window[1] - m["offset_ns"])
-            wname += f", records clock {m['offset_ns'] / 1e9:+.3f} s off the trace's (matched after it)"
+            wname += f", records clock {m['offset_ns'] / 1e9:+.3f} s off the trace's (the AIPerf host's offset)"
     rec = from_records(records, window, conc, turns, keep, loaded=loaded)
     rec["source"] = f"aiperf records {records}" + (f"; {wname}" if trace else "")
     rec["label"] = label if trace else Path(records).parent.name
@@ -228,10 +240,10 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
     return rec
 
 
-def match_records(recs: list[tuple], reqs: list[tuple[int, int, int]]) -> dict:
+def match_records(recs: list[tuple], reqs: list[tuple[int, int, int]], off: int = 0) -> dict:
     """The trace's window requests (start ns, ISL, cached tokens) matched one to one to profiling records of the same ISL
-    and cached tokens starting within REC_MATCH_TOL_NS, after a clock offset: the median start difference (trace -
-    record) of the requests unique by (ISL, cached) on both sides, when REC_OFFSET_MIN_N of them agree on it."""
+    and cached tokens starting within REC_MATCH_TOL_NS, each record's start moved by ``off``: the trace's clock minus
+    the records' (records_offset_ns)."""
     by: dict[tuple[int, int], list[int]] = {}
     for r in recs:
         if r[2]:
@@ -239,10 +251,6 @@ def match_records(recs: list[tuple], reqs: list[tuple[int, int, int]]) -> dict:
     want: dict[tuple[int, int], list[int]] = {}
     for ts, isl, cached in reqs:
         want.setdefault((isl, cached), []).append(ts)
-    d = sorted(ts[0] - by[k][0] for k, ts in want.items() if len(ts) == 1 and len(by.get(k, ())) == 1)
-    off = d[len(d) // 2] if len(d) >= REC_OFFSET_MIN_N else 0
-    if abs(off) <= REC_MATCH_TOL_NS or sum(abs(x - off) <= REC_MATCH_TOL_NS for x in d) < REC_OFFSET_AGREE * len(d):
-        off = 0
     matched = 0
     for k, ts in want.items():  # both sides sorted: the greedy pairing is the largest one-to-one match
         rs, i, j = sorted(by.get(k, ())), 0, 0
@@ -256,12 +264,12 @@ def match_records(recs: list[tuple], reqs: list[tuple[int, int, int]]) -> dict:
             else:
                 i += 1
     return {"matched": matched, "requests": len(reqs), "rate": matched / len(reqs) if reqs else None,
-            "offset_ns": off, "unique": len(d)}
+            "offset_ns": off}
 
 
 def avoidable(tp, records: str | None = None) -> dict | None:
     """P8's inputs for the verdict (AVOIDABLE_COLS plus pairing, match_rate and source): from the trace when it
-    pairs by instance, else from the aiperf records (given, or the run / point's), else the trace. The records are
+    pairs by instance, else from the aiperf records (given, or the recording's), else the trace. The records are
     used only when they match REC_MATCH_OK of the trace's window requests one to one (match_records) and their window
     count is within COVERAGE_OK of the trace's; else the fallback says why, with the match rate. A torn records file
     that passes is used at confidence E (warning); a trace without request slices to check them against too."""
@@ -272,11 +280,12 @@ def avoidable(tp, records: str | None = None) -> dict | None:
         return {**r[0], "source": "trace request slices", "param": par}
     meta = _meta(tp)
     path = records or meta["records"]
-    why = "no aiperf records found (the run / point's profile_export.jsonl)" if not path else "the trace has no window"
+    why = ("no aiperf records found (the recording's aiperf/profile_export.jsonl)" if not path else
+           "the trace has no window")
     if path and meta["window"]:
         recs, st = read_records(path)
         reqs = [(x["ts"], x["isl"], x["cached"] or 0) for x in _rows(tp, "SELECT ts, isl, cached FROM atom_sess_turn")]
-        m = match_records(recs, reqs)
+        m = match_records(recs, reqs, meta["offset_ns"])
         off = m["offset_ns"]
         tail = f"; {st['bad_lines']:,} unreadable lines (a torn file)" if st.get("bad_lines") else ""
         mtxt = (f"the records match {m['matched']:,} of the trace's {m['requests']:,} window requests"
@@ -305,8 +314,6 @@ def avoidable(tp, records: str | None = None) -> dict | None:
                    "clock_offset_s": off / 1e9 if off else None, "param": par}
             warn = ([f"records torn ({st['bad_lines']:,} unreadable lines)"] if st.get("bad_lines") else []) + (
                 ["no request slices in the trace to check the records against"] if m["rate"] is None else [])
-            if off:
-                warn.append(f"the records' clock is {off / 1e9:+.3f} s off the trace's (matched after it)")
             if m["rate"] is not None:
                 out["source"] += f" ({mtxt})"
             if warn:
@@ -482,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m hostview.sessions", description=__doc__.split("\n\n")[0])
     ap.add_argument("traces", nargs="*", help="one point's trace, or two (A B) to compare")
     ap.add_argument("--records", action="append", default=[],
-                    help="aiperf profile_export.jsonl, one per trace in order (default: the run / point the trace names)")
+                    help="aiperf profile_export.jsonl, one per trace in order (default: the recording the trace names)")
     ap.add_argument("--window", help="without a trace: T0:T1 epoch seconds (default: the profiling records' starts)")
     ap.add_argument("--conc", type=int, help="without a trace: the point's concurrency C")
     ap.add_argument("--write-trace", help="one point from records: keep the request-only trace here")

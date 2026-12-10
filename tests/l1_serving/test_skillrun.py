@@ -57,8 +57,10 @@ def test_nodes_servers_and_aliases(skill_run):
 
 def test_clock_offsets_and_window(skill_run):
     src = _src(skill_run)
-    assert src.clock_offsets() == pytest.approx({sf.HOST_A: sf.OFF_A, sf.HOST_B: sf.OFF_B_MEAN})
-    assert src.clock_table()[sf.HOST_B]["drift_us"] == pytest.approx(2000.0)
+    from hostview import clocks
+
+    assert (src.shift(sf.HOST_A), src.shift(sf.HOST_B)) == pytest.approx((sf.OFF_A, sf.OFF_B_MEAN))
+    assert clocks.table(src.manifest["hosts"])[sf.HOST_B]["drift_us"] == pytest.approx(2000.0)
     pj = src.point(sf.POINT)
     assert pj["window_ns"] == [round((sf.W0 + 0.2 + sf.OFF_A) * S), round((sf.W1 + 0.4 + sf.OFF_A) * S)]
     assert src.window(sf.POINT) == pytest.approx((sf.W0 + 0.2, sf.W1 + 0.4), abs=1e-6)

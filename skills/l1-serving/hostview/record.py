@@ -35,6 +35,7 @@ import sys
 import time
 from pathlib import Path
 
+from hostview import clocks
 from hostview.aiperf import LOG
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
@@ -249,6 +250,8 @@ class Driver:
         self.m["runtime_ready"] = True
 
     def facts_and_clocks(self, when: str) -> None:
+        """Host facts (at the start) and each host's clock offset at ``when``; at the end, a host whose two offsets
+        moved apart gets its warning."""
         for h in self.m["hosts"]:
             w = self.hosts[h["name"]]
             if when == "start":
@@ -260,6 +263,10 @@ class Driver:
             h["clock"][when] = row
             if row.get("warning"):
                 self.note(row["warning"])
+        if when == "end":
+            for c in clocks.table(self.m["hosts"]).values():
+                if c.get("warning"):
+                    self.note(c["warning"])
         self.save()
 
     def observers(self) -> None:
@@ -500,7 +507,7 @@ class Driver:
             mk, lg, now = marks.get(r["name"]) or {}, r["log"], time.time()
             rel = f"logs/{r['name']}.log"
             if lg["kind"] == "log_exec":
-                off = self.shift(self.host_of[r["node"]])
+                off = clocks.shift(self.m["hosts"], self.host_of[r["node"]])
                 t0, t1 = mk.get("t0", now) + off, now + off
                 fmt = {"since": str(int(t0)), "until": str(int(t1) + 1),
                        "since_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0)),
@@ -530,11 +537,6 @@ class Driver:
             except AgentError as e:
                 out[r["name"]] = {"kind": lg["kind"], "error": str(e), "t0": mk["t0"]}
         return out
-
-    def shift(self, host: str) -> float:
-        h = next((x for x in self.m["hosts"] if x["name"] == host), {})
-        row = (h.get("clock") or {}).get("start") or {}
-        return (row.get("offset_us") or 0.0) / 1e6
 
     def collectors(self, duration: float) -> None:
         rec = self.spec["record"]

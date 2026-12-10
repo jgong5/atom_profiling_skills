@@ -424,7 +424,7 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
     # node dir -> (index, tag): the run's nodes by name, else appended
     by_host = {n.name: n for n in run_nodes}
     spans_of = {n.name: str(d) for n, d in src.spans_dirs()} if src is not None else {}
-    offset_of = {n.idx: src.clock_offsets().get(n.host, 0.0) for n in run_nodes} if src is not None else {}
+    offset_of = {n.idx: src.shift(n.host) for n in run_nodes} if src is not None else {}
     placed: list[tuple[NodeDir, NodeCtx]] = []
     next_idx = len(run_nodes)
     for nd in node_dirs(run):
