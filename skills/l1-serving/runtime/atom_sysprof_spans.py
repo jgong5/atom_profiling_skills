@@ -1980,8 +1980,8 @@ def _selftest_cut(path: str, whole: dict, tmp: str) -> bool:
                 and (cut < len(data) - 7 or d["stats"]["error"] is not None))
         ok &= good
         notes.append(f"{cut}:{len(got)}/{len(got_n)}{'' if good else '!'}")
-    with open(p, "wb") as fh:
-        fh.write(data[:len(data) - 5000] + data)
+    with open(p, "wb") as fh:  # every chunk's size is even, so an odd cut always tears one
+        fh.write(data[:len(data) - 5001] + data)
     d0, d1 = decode(p, life=0), decode(p)
     (s0, n0), (s1, n1) = rows(d0), rows(d1)
     lives_ok = (len(d1["stats"]["lives"]) == 2 and (s1, n1) == (full, full_n)
