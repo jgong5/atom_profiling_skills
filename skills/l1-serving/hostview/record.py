@@ -944,13 +944,14 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
             rows.append(_row(f"{name} log", True if lg.get("kind") == "file" else None,
                              f"fd 1 -> {lg.get('path')}" if lg.get("kind") == "file" else
                              f"not measured: no log for {name} (stdout is a {lg.get('kind')}: give log or log_exec)"))
+    total = sum((f.get("parallel") or {}).get("gpus") or 0 for f in found.values())
+    rows.append(_row("GPUs", True if total else None, f"{total} in all"))
     for n in sorted({x["node"] for x in s["servers"]}):  # the run's need from the spans dir's growth
-        path = next((p for x in s["servers"] if x["node"] == n and (p := ((found.get(x["name"]) or {}).get(
+        spans = next((p for x in s["servers"] if x["node"] == n and (p := ((found.get(x["name"]) or {}).get(
             "spans_dir") or {}).get("path"))), None) or s["run"]["spans_root"]
-        if not path:
-            continue
+        path, grow = (spans, growth_s) if spans else (nodes[n].run_dir, 0.0)  # no spans dir: its free space alone
         try:
-            d = nodes[n].call("disk", {"path": path, "growth_s": growth_s}, timeout=120 + growth_s)
+            d = nodes[n].call("disk", {"path": path, "growth_s": grow}, timeout=120 + grow)
         except (AgentError, ValueError) as e:
             rows.append(_row(f"disk {n}", None, f"{path}: not measured ({e})"))
             continue

@@ -6,6 +6,7 @@
 record of the targets it could not arm."""
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -178,6 +179,52 @@ def test_hook_selftest_records_why_a_target_is_missing():
     p = subprocess.run([sys.executable, "-I", str(SKILL / "runtime" / "atom_sysprof_spans.py"), "--selftest"],
                        capture_output=True, text=True, timeout=300, check=False)
     assert p.returncode == 0 and "SELFTEST PASS" in p.stdout, p.stdout[-3000:] + p.stderr[-2000:]
+
+
+_LATE_BG = '''
+import runpy, sys, threading, time
+run = threading.Thread.run
+def late(self):
+    if self.name == "toy-bg":
+        time.sleep(0.5)  # scheduled late, as on a loaded host
+    run(self)
+threading.Thread.run = late
+sys.argv = [sys.argv[1], "--selftest"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def test_hook_selftest_arms_after_its_background_thread_is_inside():
+    # the self-test expects toy-bg's bg_work call to begin unarmed; a thread that starts late must
+    # still be inside it before the main thread arms the hook
+    p = subprocess.run([sys.executable, "-I", "-c", _LATE_BG, str(SKILL / "runtime" / "atom_sysprof_spans.py")],
+                       capture_output=True, text=True, timeout=300, check=False)
+    assert p.returncode == 0 and "SELFTEST PASS" in p.stdout, p.stdout[-3000:] + p.stderr[-2000:]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="the hook needs CPython 3.12 sys.monitoring")
+def test_hook_cut_check_tears_a_chunk_that_ends_5000_bytes_before_the_end(sp, tmp_path):
+    # the cut-copy check builds a torn first life followed by a whole one; when its cut lands
+    # on a chunk boundary, the first life is not torn and the check fails a correct decoder
+    spans, drain = sp.load("atom_sysprof_spans"), sp.load("drain")
+    meta = json.dumps({"role": "pp_head", "targets": [{"fid": 1, "label": "step"}]}).encode()
+    ring = bytearray(drain.BASE)
+    drain.HDR.pack_into(ring, 0, drain.HDR_MAGIC, 1, 4242, drain.REC.size, 1024, 0, 0, 0, len(meta))
+    ring[drain.HDR.size : drain.HDR.size + len(meta)] = meta
+    recs = [drain.REC.pack(1000 * k, k, 1, (spans.ENTER, spans.EXIT)[k % 2], 1) for k in range(318)]
+    path = tmp_path / "spans.bin"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        good = drain.write_header(fd, ring, drain.write_block(fd))
+        good = drain.write_records(fd, ring, 0, 10, [(0, b"".join(recs[:10]))], good)
+        boundary = good
+        good = drain.write_records(fd, ring, 10, 318, [(0, b"".join(recs[10:]))], good)
+    finally:
+        os.close(fd)
+    assert good - boundary == 5000
+    whole = spans.decode(str(path))
+    assert len(whole["slices"]) == 159 and whole["stats"]["error"] is None
+    assert spans._selftest_cut(str(path), whole, str(tmp_path))
 
 
 _ARG_TREE = '''

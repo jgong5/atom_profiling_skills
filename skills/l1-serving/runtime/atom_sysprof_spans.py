@@ -1617,7 +1617,9 @@ class Head:
         yield from range(n)
     def wait_head(self):
         time.sleep(0.0002)
-def bg_work(n):
+def bg_work(n, entered=None):
+    if entered is not None:
+        entered.set()  # the self-test arms only after this thread is inside
     for j in range(n):
         sum(range(2000)); time.sleep(0.0005)
         tp = sys.modules.get(TP_MODULE)
@@ -1814,8 +1816,10 @@ def _selftest() -> int:
 
     toyhead.TP_MODULE = tp.__name__
     passes = 3000
-    bg = threading.Thread(target=toyhead.bg_work, args=(400,), name="toy-bg")
+    entered = threading.Event()
+    bg = threading.Thread(target=toyhead.bg_work, args=(400, entered), name="toy-bg")
     bg.start()
+    entered.wait()
     t0 = time.perf_counter()
     toyhead.Head()._head_busy_loop(passes)  # first call arms (the trigger), so bg_work started before is not seen
     dt = time.perf_counter() - t0
@@ -1976,8 +1980,8 @@ def _selftest_cut(path: str, whole: dict, tmp: str) -> bool:
                 and (cut < len(data) - 7 or d["stats"]["error"] is not None))
         ok &= good
         notes.append(f"{cut}:{len(got)}/{len(got_n)}{'' if good else '!'}")
-    with open(p, "wb") as fh:
-        fh.write(data[:len(data) - 5000] + data)
+    with open(p, "wb") as fh:  # every chunk's size is even, so an odd cut always tears one
+        fh.write(data[:len(data) - 5001] + data)
     d0, d1 = decode(p, life=0), decode(p)
     (s0, n0), (s1, n1) = rows(d0), rows(d1)
     lives_ok = (len(d1["stats"]["lives"]) == 2 and (s1, n1) == (full, full_n)

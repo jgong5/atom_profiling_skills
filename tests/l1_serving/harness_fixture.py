@@ -122,7 +122,6 @@ def log(msg, level="NOTICE", logger="PhaseRunner"):
     print(f"{stamp[11:]} {level} {msg}", flush=True)
 
 
-time.sleep(float(os.environ.get("FAKE_AIPERF_DELAY", "0")))
 log("Starting AIPerf System", "INFO", "aiperf.cli_runner")
 isl = 100 * C
 recs = []

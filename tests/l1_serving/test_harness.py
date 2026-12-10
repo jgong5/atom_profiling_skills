@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -124,12 +125,25 @@ def hook_env(H, capsys, spans_root: Path, node: str) -> dict:
     return out
 
 
-def users_aiperf(t: dict, port: int, out: Path, delay_s: float) -> subprocess.Popen:
-    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``."""
-    return subprocess.Popen([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
-                             "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
-                            env=dict(os.environ, FAKE_AIPERF_DELAY=str(delay_s)), stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.Thread, list]:
+    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``, started in a thread
+    once the run under ``runs`` waits for it (its log marks taken). Returns the thread and the list its exit code
+    lands in."""
+    rc = []
+
+    def go():
+        end = time.time() + 120
+        while not ((st := next(runs.glob("*/host/state.json"), None)) and "aiperf_started" in rj(st)):
+            if time.time() > end:
+                return
+            time.sleep(0.1)
+        rc.append(subprocess.run([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
+                                  "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
+                                 capture_output=True, timeout=60, check=False).returncode)
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th, rc
 
 
 def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
@@ -158,7 +172,7 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert drafted[f"http://127.0.0.1:{p0}"]["log"] == str(log0)
         assert drafted[f"http://127.0.0.1:{p1}"]["role"] == "standalone"
         adir = env["tmp"] / "aiperf"
-        aiperf = users_aiperf(t, p0, adir, 6)  # starts once the install and the pre-check are done
+        aiperf, aiperf_rc = users_aiperf(t, p0, adir, runs)
         rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--aiperf-dir", str(adir), "--wait-s", "120",
                          "--growth-s", "0.5"])
         out = capsys.readouterr().out
@@ -166,9 +180,10 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
         assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
         assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
-        assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out
+        assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out and "[ok] GPUs: 2 in all" in out
         assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
-        assert aiperf.wait(timeout=60) == 0
+        aiperf.join(60)
+        assert aiperf_rc == [0]
         run = runs / "r" / "host"
         m = rj(run / "run.json")
         assert (m["schema"], m["mode"], m["status"]) == ("atom.sysprof.run/1", "observe", "done")
@@ -245,13 +260,14 @@ def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path)
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
-        aiperf = users_aiperf(t, port, far / "host/aiperf", 5)  # record's default AIPerf dir on the load node
+        aiperf, _ = users_aiperf(t, port, far / "host/aiperf", runs)  # record's default AIPerf dir on the load node
         rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--wait-s", "120"])
         out = capsys.readouterr().out
-        aiperf.wait(timeout=60)
+        aiperf.join(60)
     finally:
         hf.stop(srv)
     assert rc == 0, out
+    assert f"[note] disk N0: {far}/host: " in out and "spans growth not measured" in out  # no spans dir: free space alone
     run = runs / "r" / "host"
     m = rj(run / "run.json")
     assert m["status"] == "done" and any(i["kind"] == "install" for i in m["intrusions"])
@@ -287,6 +303,16 @@ def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
         out = w.pack(["points"], tmp_path / case, timeout=20.0)
         assert (out["ok"], out["files"]) == (True, 1), case
         assert (tmp_path / case / "points/C4/f.bin").read_bytes() == (far / "points/C4/f.bin").read_bytes()
+
+
+def test_install_gives_up_on_a_place_that_never_answers(tmp_path):
+    from hostview.harness import transport
+
+    w = transport.Where("A", [sys.executable, "-c", "import time; time.sleep(30)"], sys.executable, str(tmp_path))
+    t0 = time.monotonic()
+    with pytest.raises(transport.AgentError, match="timed out after 1"):
+        w.install([transport.RUNTIME / transport.AGENT], timeout=1)
+    assert time.monotonic() - t0 < 10
 
 
 def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsys, tmp_path):
