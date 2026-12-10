@@ -100,9 +100,8 @@ copied into `inputs/`. When ssh fails, `fetch` raises with one `scp`
 command per file: list them for the user and stop. Nothing is launched on a
 remote host.
 
-sysprof is the exception, after the user's consent: it runs its agent and
-observers on other hosts, and in launch mode the user's own server
-commands. Each remote step is an argv behind the user's exec prefixes, the
+The system-level recording is the exception, after the user's consent: it
+runs its agent and observers on other hosts. Each remote step is an argv behind the user's exec prefixes, the
 host's `exec` and then the node's (for example `ssh -o BatchMode=yes <host>`,
 then `docker exec -i <container>`), never a shell string: an argument a
 remote shell would split goes on stdin (`exec_argv`; the harness's

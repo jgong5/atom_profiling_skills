@@ -10,7 +10,10 @@ a 1P1D deployment with simulated hosts, acceptance items B1-B5, lives in
 skill, an HTML overview across the layers' runs, and the change of #1's A1
 to four skills live in
 [#61](https://github.com/jgong5/atom_profiling_skills/issues/61), acceptance
-items A1-A4 there, written #61 A1 and so on below. The principles
+items A1-A4 there, written #61 A1 and so on below. The system profile's
+move into L1 as its host view lives in
+[#83](https://github.com/jgong5/atom_profiling_skills/issues/83) and is
+designed in its own section, L1 host view, at the end. The principles
 in force are the agent-team default list plus [principles.md](principles.md).
 
 Code facts below were checked at ATOM `adc8f9d8e4` (`/workspace/ATOM`, what
@@ -43,7 +46,8 @@ flowchart TD
 
 L1 never opens a profiler window; its `intrusions` list stays empty unless the
 fallback collection ran, which scrapes `/metrics` only and opens no profiler
-window.
+window. Amended for the L1 host view: the fallback collection is the host
+view's recording (H1, D71), and a past run takes H3.
 
 ### S2. L2 breaks down one forward step (Goal 3, A4)
 
@@ -340,7 +344,8 @@ format is read by two layers, so no recipe is shared. Rejected: a top-level
 `./atomprof_runs/<layer>-<UTC %Y%m%dT%H%M%SZ>/`, holding `findings.md`,
 `inputs/` (native outputs copied or fetched; remote ones under
 `inputs/<host>/`) and `artifacts/` (everything a skill or tool wrote). Paths
-in the JSON block are relative to `<run_dir>`. Basis: principle: The simplest
+in the JSON block are relative to `<run_dir>`; an L1 run with a host view
+adds `host/` (D66). Basis: principle: The simplest
 solution that meets acceptance; `accept.py` takes one directory. Rejected:
 runs under `/tmp`, lost on a shared machine and outside `/workspace`.
 
@@ -361,7 +366,8 @@ Schema plus `jsonschema`, a new dependency for key and type checks.
 and install as `{kind, start_us, end_us, what}`, `kind` one of `window`,
 `collection`, `download`, `install` (principle: Ask before touching shared
 state).
-`viewers` lists `{path, open_with}`.
+`viewers` lists `{path, open_with}`. Amended for the L1 host view (D81): `l1`
+has an optional `host` key, checked when present.
 
 **D7. ATOM_ROOT.** `Path(importlib.util.find_spec("atom").origin).parents[1]`,
 never `/app/ATOM`, no override. Basis: the requirement and the owner fix
@@ -379,9 +385,9 @@ owner fixed rsync over ssh and the human fallback; code: `/usr/bin/rsync` and
 `/usr/bin/ssh` exist in the container; `BatchMode=yes` turns a password prompt
 into an error instead of a hang. Rejected: paramiko, a new dependency.
 
-Amended for sysprof (D52): its remote steps run behind the user's exec
-prefixes, `[[host]].exec` then `[[node]].exec` (`exec_prefix`, `exec_argv`;
-the harness's `transport.py` keeps the same rules), and `exec_prefix` falls back to `SSH` to the host when the user gives none,
+Amended for the L1 host view (D59, D65): its remote steps run behind the user's exec
+prefixes, `[[host]].exec` then `[[node]].exec` (`exec_prefix`, `exec_argv`,
+which the recorder's transport calls), and `exec_prefix` falls back to `SSH` to the host when the user gives none,
 so ssh in batch mode stays the default. `exec_argv` refuses an argument a
 remote shell would split or expand; such data goes on the program's stdin.
 Without a shared file system `install_file` writes the runtime through the
@@ -415,12 +421,12 @@ that reorders one token's spans across hosts would pass; a
 an RTT of 0.6 ms and an offset of 0.25 ms, a quarter of the threshold spent
 on fork time; one ssh per stamp, as before #44, wrong by half its 3 s RTT.
 
-Amended for sysprof (D52): `clock_offset(exec=<prefix>, agent=<path>)` keeps
+Amended for the L1 host view (D68): `clock_offset(exec=<prefix>, agent=<path>)` keeps
 this method, one session asked for ten stamps with the smallest RTT kept,
 and runs the loop as `<prefix> <python> -I <agent> stamp-loop` (method
 `exec`; `[]` is the local host, method `local`). With no `exec`, the session
 is `SSH` as above. A container shares its host's clock, so one offset per
-host; sysprof takes it at the run's start and end and warns when they
+host; the host view takes it at the recording's start and end and warns when they
 differ by more than 1 ms. Basis: the D8 amendment; the stamp loop is the
 measured part of D9, not ssh. Rejected: one offset per container, which
 measures the same clock again.
@@ -432,14 +438,19 @@ code. Basis: each install is one download and unpack the agent runs after
 consent; principle: The simplest solution that meets acceptance. Rejected: a
 shared `ensure_tool()` helper for three short commands. Tools: Prometheus for
 L1's fallback (D12), the ATT decoder (D21), and the optional `perfetto`
-package (`pip install --target` into the cache).
+package (`pip install --target` into the cache). Amended for the L1 host
+view (D71, D88): L1 installs no Prometheus; the host view's perfetto and
+trace_processor are offered as D88 says.
 
 **D11. Timelines.** Every converter writes gzipped Chrome trace JSON on
 Unix-epoch microseconds, named `artifacts/<layer>_<what>[_<host or rank>].json.gz`,
 opened in Perfetto UI. Basis: principle: Native outputs, converters only for
 human eyes; code: ATOM `aiperf_to_chrome_trace.py: build_trace` already writes
 Chrome JSON. Rejected: Perfetto protobuf, which needs the `perfetto` package
-(`import perfetto` fails in the container).
+(`import perfetto` fails in the container). Amended for the L1 host view
+(D72): with a host view, L1's timeline is the host view's
+`artifacts/l1_timeline.pftrace.gz`, epoch nanoseconds, under the amended
+principle Native outputs, converters only for human eyes.
 
 ### L1
 
@@ -462,11 +473,10 @@ source. The settlement stays narrow: (3) runs only after the user agrees, for
 a bounded N, starts no ATOM process, only reads `/metrics`, and is recorded in
 `intrusions`.
 
-Amended for sysprof (D54): sysprof runs the skill's own `/metrics` scraper
-(`runtime/atom_sysprof_metrics.py`), the own scraper rejected above for L1.
-sysprof's self-contained path has no Prometheus server: the user brings
-ROCm/ATOM main, AIPerf and these skills, nothing else, and (2) and (3) above
-need a Prometheus. L1 keeps D12 unchanged.
+Amended by the L1 host view (D71): (3) and its Prometheus download go;
+a recording L1 makes report-data.json from the host view's own `/metrics`
+scrape, the own scraper rejected above, because #83 Goal 3 allows no
+Prometheus download. (1) and (2) stay.
 
 **D13. Timeline builder.** `l1_timeline.py` loads ATOM's
 `.github/scripts/aiperf_to_chrome_trace.py` from ATOM_ROOT with `importlib`,
@@ -1096,7 +1106,9 @@ and `--aiperf-log PATH` add `e2e.failures`, each value an integer or null:
 
 - `kv_transfer`: distinct request ids in the decode logs' `[CONSUMER] req
   <id> failed;` and `[CONSUMER] Producer reported transfer failure for req
-  <id>` lines; null when aggregated or with no decode log.
+  <id>` lines; null when aggregated or with no decode log. Amended for the
+  L1 host view (D74): every server log, both sides' lines, inside the
+  window.
 - `cancelled`: `cancelled=` of AIPerf's `Phase <phase> [(<kind>)] complete |
   completed=..., cancelled=...` line in `<artifact dir>/logs/aiperf.log`
   (thousands separators allowed); null with no AIPerf log.
@@ -1412,108 +1424,6 @@ broken page per D49 check, check 2's twice: an inline SVG
 `image-set("https://...")`. Basis: #61 A2; D34. Rejected: fixtures
 copied from the acceptance runs, megabytes of traces for fields a few lines hold.
 
-### System level (sysprof)
-
-**D52. The skill and its harness.** `skills/sysprof`, name
-`atom-system-profile`, listed in D1's `skills` as `./skills/sysprof`. Its
-user needs ROCm/ATOM main, AIPerf and these skills, nothing else.
-`python -m atom.sysprof profile` (`src/atom/sysprof/harness/`, stdlib only
-except `analyze`) records one run directory in one of three modes: observe
-(the user runs the servers and AIPerf; the harness starts its observers
-only), attach (the servers already run with the hook env `profile env`
-prints; the harness adds AIPerf per point and the sweep's stop rules, and
-never signals a server) and launch (the user's launch commands started with
-the hook env and the run marker `ATOM_SYSPROF_RUN`, torn down after the
-sweep). The procedure is discover (`profile init`), plan (`profile plan`,
-exit 3 until confirmed), check (`profile check`, read-only, signals no
-process), gate, run, analyze (`profile analyze`) and report. The gate is the
-user's confirmation (`--confirm`) or the task's authority recorded in the
-spec (`[gate] confirm = "given"`), then the site's optional
-`gate.acquire / check / release` commands; the skill ships no site's
-commands. Stop rules: an error rate above 0.10 stops the sweep (a higher
-concurrency on a failing deployment measures nothing better;
-`on_errors = "continue"` keeps going), then a P90 TPOT limit, flat total
-tok/s, a server down, the time budget and `gate.check`. Launch-mode teardown
-sends SIGTERM to each recorded process group, then SIGKILL after
-`ATOM_SHUTDOWN_TIMEOUT_S` plus a grace to the group's members that carry the
-run marker; detached processes with the marker and ATOM's weight-cache
-daemons are reported, never killed; VRAM still held after it holds
-`gate.release` unless `on_held_vram = "release"`. Basis: principle: Observe
-by default; L3 and sysprof launch, each behind its gate (the hook arms only
-at interpreter start); principle: Ask before touching shared state.
-Rejected: observe only, where the user drives every point and its stop
-rules by hand; moving a site's private perf tooling in whole, which encodes
-one deployment's recipes and one site's leasing.
-
-**D53. Declared dependencies and Python floors.** Analysis: the `perfetto`
-package 0.59.1 and `trace_processor_shell` v59.1. `profile check` reports
-both; the agent offers `pip install --target
-/workspace/.cache/atom-profiling/perfetto/0.59.1 perfetto==0.59.1` and runs
-it only after consent (an `install` intrusion); `ATOM_SYSPROF_TP_BIN` names
-the binary; without one, after consent, the agent fetches the package's
-SHA-pinned binary (a `download` intrusion) and names it there. Stack samples: austin 4.x, optional, installed by the
-user and never vendored (GPL-3.0+, started by the collector as a separate
-process); without it the card says `not measured: no stack samples`.
-Python: 3.12 for a recorded server (the hook uses `sys.monitoring`; below
-3.12 nothing is recorded in that process and `profile check` says so per
-server); 3.10 on each host for the node sampler and the agent (else a
-`[[host]] python` or `node_telemetry = "container"`). The analysis never
-imports ATOM. D11's rejection of Perfetto protobuf covers the L1-L3
-converters; sysprof's trace and its SQL views need trace_processor. Basis:
-D10; principle: Reuse existing code and dependencies first. Rejected:
-rewriting about 8k lines of SQL views and the trace writer in stdlib.
-
-**D54. The skill's own `/metrics` scraper** (amends D12 for sysprof). Each
-server's `url + /metrics` and the router's `--prometheus-port`, every 10 s
-(the readers' intervals assume it), one record per target and round stamped
-at that target's fetch midpoint, a failed fetch an error record (`target
-down N of M rounds`, never an absent series); keep-list: every `atom:` and
-`mesh_` counter, gauge, `_sum` and `_count`, and buckets only of the
-histograms read as window quantiles; gzipped at stop; `targets.json` maps
-targets to nodes and names the keep-list version. A Mooncake master's
-`/metrics` is a third-party process of the deployment: a target kind that
-is off unless `[record] mooncake = true`. SCHED_IDLE, nice 19, HTTP GET
-only. Basis: the self-contained path has no Prometheus server; the readers
-need raw 10 s counters and per-window quantiles. Rejected: AIPerf's
-`server_metrics_export`, whose histograms are whole-window only (observe
-mode falls back to it without the scraper).
-
-**D55. Findings, checker, statuses.** `profile analyze` writes
-`findings.md` with the block `layer: sysprof`: `run`, `mode` (observe,
-attach, launch), `points` (point, status, analysis, card, verdict),
-`clock_offsets`, `intrusions` (D6's kinds plus `launch`, `load` and
-`uncapped analysis`), `viewers` and `notes`; `REQUIRED["sysprof"]` holds
-them. `accept.py sysprof <run_dir>` (D33) also checks: `run.json`
-names the block's run and mode; each point has its `sysprof-point.json`;
-an analysed point (`ok`) has its card, verdict and trace, and any other
-point says why (`not run: ...`, `failed: ...`); each clock offset has a
-method, and a null offset the method `not measured: <why>`; an attach or
-launch run with points records a `load` intrusion, a launch run with points
-a `launch` one, and an observe run neither. An absent input prints its exact status, never a 0 or a
-pass: `not measured: <why>`, `not applicable: <why>`, `not judged: <terms>
-not measured`, `not recorded: ...`, `not comparable: ...`, each keyed in
-`atom.coverage` (M-PR, M-SCR, M-NODE, M-GPU, M-HOOK, M-AUS, M-REC, M-LOG,
-M-DT, M-OFF, M-IA, M-CEIL, M-PUB, M-NA). Basis: D6, D33; principle:
-Upstream defects are measured, not blocking. Rejected: dropping a criterion
-whose input is absent, which reads as a pass.
-
-**D56. The engine instrumentation sysprof reads.** ROCm/ATOM main's
-`/metrics`, logs and process titles alone give the hook's spans, node
-telemetry, AIPerf, the router and most of the card. ROCm/ATOM#4348 (open)
-adds the engine tracepoints (per request, per transfer, per PP pass; the
-`atom.tp` views). ROCm/ATOM#4369 (open) adds per-stage PP time, P/D send
-phases, deferred-free seconds, admission stops and GC pauses
-(`atom:pp_stage_seconds_total`, `atom:pp_stage_steps_total`,
-`atom:pd_send_phase_seconds`, `atom:requests_deferred_free_seconds_total`,
-`atom:prefill_admission_stops_total`,
-`atom:prefill_admission_gate_seconds_total`, `atom:gc_pause_seconds`).
-Without a family, every row that needs it prints `not measured: needs
-<metric> (ROCm/ATOM#4369 (open)); this ATOM build does not export it`. ATOM
-main has no `atom:forward_steps_total`; `atom:decode_batch_size_count`
-of `dp_rank="0"` stands in for the decode steps, labelled as a stand-in.
-Basis: D55. Rejected: waiting for the PRs before shipping, which leaves
-main's users with nothing.
-
 ### Checker, tests, gate
 
 **D33. `tools/accept.py <layer> <run_dir>`.** Checks `REQUIRED[layer]`, then
@@ -1531,7 +1441,8 @@ standalone needs a repro command and, when `ktrace` is set, a `.pftrace.gz`
 that gunzips; every layer needs viewers whose paths exist. It prints one line
 per failed check and exits 1. Basis: A3-A6 list what the findings hold.
 Rejected: key presence only, which passes a findings file naming a timeline
-that does not exist.
+that does not exist. Amended for the L1 host view (D82): `l1` with `host`
+checks the Perfetto timeline and the block; `sysprof` goes.
 
 **D34. Tests and gate.** pytest under `tests/` (`tests/shared/`,
 `tests/tools/`, one directory per skill) on small synthetic fixtures the tests
@@ -1743,3 +1654,840 @@ only reads them).
 | #61 A2 tests | S7, S14; D51; T9, T10 |
 | #61 A3 #1's runs, Chinese, one analysis | S12; D42, D45, D49; T10 |
 | #61 A4 #44's runs, English, two L2 instances | S13; D45, D47, D49; T10 |
+
+## L1 host view (#83)
+
+[#83](https://github.com/jgong5/atom_profiling_skills/issues/83) folds the
+system profile (`skills/sysprof`, `atom-system-profile`, PRs #77-#81) into
+L1 as its host view: one skill, every profiling function kept, nothing
+needed beyond ATOM and AIPerf, and simpler code. Its goals, acceptance
+items A1-A13 and the owner's design input live there and are not restated;
+below they are written #83 A1 and so on. The owner's design input binds
+this section. These decisions replace D52-D56, which described sysprof as a
+skill of its own with attach and launch modes; D8, D9, D10, D11 and D12
+carry amendments that point here.
+
+Code facts below were checked at origin/main af4f56c, whose `skills/sysprof`
+is bb41f47's, and at ATOM ec32e2b0e (ROCm/ATOM main with #4348 and #4369
+merged, the checkout `import atom` loads on the acceptance host). `<sp>`
+stands for `skills/sysprof/src/atom/sysprof` and `<rt>` for
+`skills/sysprof/runtime`, their paths at that commit. After the move the
+runtime is `skills/l1-serving/runtime/` and the analysis package
+`skills/l1-serving/hostview/` (D57).
+
+### Scenarios
+
+#### H1. Default host view during a live load (#83 Goals 1, 3, 4; A6)
+
+```mermaid
+sequenceDiagram
+  participant A as L1 skill (agent)
+  participant R as hostview record
+  participant H as each host (agent, observers)
+  participant P as AIPerf (user)
+  participant Y as hostview analyze
+  A->>A: ask inputs, one consent (D67)
+  A->>R: record run_dir --spec --aiperf-dir --confirm
+  R->>H: install runtime, clocks, node sampler, scraper (D59, D63, D68)
+  P->>P: user starts the load
+  R->>H: profiling phase seen in aiperf.log: collectors start
+  R->>H: phase complete: collectors and observers stop, pack, end clocks
+  A->>A: l1_report.py: scrape to inputs/report-data.json (D71)
+  A->>A: l1_timeline.py --host-trace (D72)
+  A->>Y: analyze run_dir
+  Y->>A: l1_timeline.pftrace.gz, card, verdict, host.json (D81)
+  A->>A: findings.md with host block, then accept.py l1 (D82)
+```
+
+No server is started or restarted and no Prometheus is used; the servers
+carry no `ATOM_SYSPROF_` variable, so `host.spans` is false.
+
+#### H2. Span mode (#83 Goal 4; A7)
+
+```mermaid
+sequenceDiagram
+  participant A as L1 skill (agent)
+  participant U as user
+  participant S as ATOM servers
+  participant R as hostview record
+  A->>U: hostview env prints the hook environment
+  U->>S: restart servers with it
+  A->>R: record with [record] spans = true
+  S->>R: hook drains spans and tracepoint notes (D60)
+  R->>A: host.spans true, tp_state armed, records_lost 0
+```
+
+#### H3. A past run, no host data (#83 design input)
+
+```mermaid
+flowchart TD
+  I["inputs: AIPerf dir, report-data.json or a Prometheus URL"] --> T["l1_timeline.py (no --host-trace)"]
+  T --> J["artifacts/l1_timeline.json.gz is timeline"]
+  T --> F["findings.md without host"]
+  F --> O{"forward_verdict"}
+  O -->|"outside"| R["findings recommend recording the host view"]
+  O -->|"inside"| E["as before #83"]
+```
+
+#### H4. Servers on other hosts (#83 design input)
+
+```mermaid
+sequenceDiagram
+  participant R as hostview record (L1 host)
+  participant X as exec prefix (ssh, docker exec)
+  participant G as installed agent on the host
+  R->>X: install_file puts the runtime in the run dir (D59)
+  R->>X: agent stamp-loop: clock at start (D68)
+  R->>X: agent observers-start, collect-start (OBSERVERS rows)
+  X->>G: argv only, unsafe values on stdin (exec_argv)
+  R->>X: agent collect-stop, observers-stop, pack (tar on stdout)
+  R->>X: agent stamp-loop: clock at end
+```
+
+#### H5. Every kept function on the run (#83 Goal 2; A3, A4)
+
+```mermaid
+flowchart LR
+  D["run_dir (inputs, host)"] --> E["hostview export: one pftrace"]
+  E --> C["card"]
+  E --> V["verdict"]
+  E --> Q["query, serve"]
+  E --> K["capacity, sessions, storeload"]
+  D --> M["compare run_dir_a run_dir_b (D83)"]
+  E --> G["golden: trace_canon digest (D87)"]
+```
+
+#### H6. One definition (#83 Goal 5; A5)
+
+```mermaid
+flowchart TD
+  L["l1_timeline.py: phase_span, failures (D73, D74)"] --> B["L1 e2e"]
+  L --> W["trace atom_window slice and KV-failure count"]
+  W --> S["SQL views: atom_stage_fr, fed floor, collapse and degraded minutes, LAG intervals (D75, D77, D78)"]
+  T["thresholds.sql (D76)"] --> CARD["card.sql findings"]
+  T --> VER["verdict criteria (D79)"]
+  S --> CARD
+  S --> VER
+```
+
+#### H7. A missing input (#83 A9)
+
+```mermaid
+flowchart LR
+  X["ATOM build without a #4369 family, or no tracepoints"] --> CV["coverage status: not measured: needs metric (ROCm/ATOM#4369)"]
+  CV --> CR["card row prints the status"]
+  CV --> VJ["criterion: not judged, terms named"]
+  CV --> HB["host.missing lists input and status"]
+```
+
+#### H8. A role or a criterion added (#83 A10)
+
+```mermaid
+flowchart LR
+  RR["catalog ROLES row (D70)"] --> CS["collector selection and rate"]
+  RR --> PN["export process name and role= label"]
+  PN --> PS["procs.sql atom_process"]
+  CC["criteria.py CRITERIA row (D79)"] --> OR["verdict order"]
+  CC --> ST["status and not judged terms"]
+  CC --> OU["verdict.md and verdict.json"]
+```
+
+#### H9. The overview and the L2 hand-off (#83 A11, design input)
+
+```mermaid
+flowchart LR
+  V["verdict: binding stage, or the slow node of criterion D6"] --> T["host.l2_target (D84)"]
+  T --> H["l2_handoff: role, instance, reason"]
+  B["findings host block"] --> O["overview.py host part (D85)"]
+  O --> A["accept.py overview checks it"]
+```
+
+#### H10. austin measured (#83 A8)
+
+```mermaid
+flowchart TD
+  AB["alternating AIPerf runs, austin on and off"] --> D["request-rate change and 95% interval"]
+  D --> Q{"under 1% and the interval includes 0"}
+  Q -->|"yes"| DF["OBSERVERS austin row: default"]
+  Q -->|"no"| SP["OBSERVERS austin row: spans_only"]
+  DF --> SK["SKILL.md states the figures"]
+  SP --> SK
+```
+
+#### H11. One skill, nothing removed survives, docs, gate (#83 A1, A2, A12, A13)
+
+```mermaid
+flowchart LR
+  MV["git mv into skills/l1-serving (D57)"] --> DUP["one runtime copy (D58)"]
+  MV --> DEL["kit, attach, launch, site hooks deleted (D65)"]
+  DOC["principles.md, design.md, conventions.md, README, marketplace"] --> A12["A1 and A12 greps"]
+  DEL --> A2["A2 grep"]
+  DUP --> A1["A1 sha1 check"]
+  T["hermetic tests: fake sysfs, no systemd (D80, D87)"] --> A13["gate green, no atom-sysprof unit"]
+```
+
+### Decisions
+
+Each names its basis and its strongest rejected alternative.
+
+#### Module boundaries
+
+**D57. Layout and package.** `skills/l1-serving/runtime/` holds everything
+that runs inside a server or on a host (hook, catalog, collector, austin
+tap, node sampler, gpuclk sampler, scraper, agent), stdlib only;
+`skills/l1-serving/hostview/` holds the recorder and the analysis, run as
+`python3 -m hostview <command>` with `PYTHONPATH=<skill-dir>:<perfetto
+dir>`; tests live in `tests/l1_serving/`. `<sp>/../__init__.py`, the empty
+`atom` package, goes, and so does `<sp>/aiperf_log.py`: `shared/aiperf_log.py`
+is the only copy (design input). Basis: D4 (scripts beside SKILL.md, tests in
+`tests/<skill_dir>/`); #83 Goal 6 (no package named `atom`); code:
+`skills/sysprof/SKILL.md` Setup says `<skill-dir>/src` holds an empty
+`atom` package that hides ATOM's, and `tests/sysprof/conftest.py:
+sysprof_importable` swaps it in and out per module. Rejected:
+`shared/hostview/`, since `shared/` holds what every layer uses (D3) and
+only L1 uses this.
+
+**D58. One runtime copy.** `runtime/` is a flat directory of top-level
+modules; `hostview/__init__.py` puts it on `sys.path`, and the analysis
+imports the catalog, the drain format, the scraper's keep-list and the
+launch parser from it. A runtime script that imports a sibling first puts
+its own directory on `sys.path`, since it runs under `python -I`, which
+leaves the script directory off the path. Every package `__init__.py`
+carries its own docstring, so no two `.py` files hash alike. Basis: code:
+`<rt>/atom_sysprof_catalog.py`, `atom_sysprof_spans.py`,
+`atom_sysprof_collector.py`, `atom_sysprof_metrics.py`, `austin_tap.py`
+and `gpuclk_sampler.py` are byte-identical to `<sp>/attach/catalog.py`,
+`attach/spans.py`, `collector.py`, `sampling/scrape.py`,
+`sampling/austin_tap.py` and `sampling/gpuclk.py`, which #83 A1's `uniq
+-w40 -D` rejects; code: `<sp>/harness/transport.py: Where.argv` runs
+`<python> -I <agent>`. Rejected: copies kept equal by tests, as
+`tests/sysprof/test_catalog.py: test_runtime_copies_match_the_package`
+does, which fails A1; a runtime subpackage run with `-m`, which `-I`
+cannot find from the run directory.
+
+**D59. The runtime is installed before any agent call.** Right after the
+user's consent, `record` installs the runtime into `<run_dir>/host/runtime`
+(a copy on a shared file system, else `atomprof.install_file` through the
+exec prefix), and every agent command runs that installed copy, so the
+agent imports its siblings. The stdin agent path goes. Basis: code:
+`<sp>/harness/transport.py` module docstring and `Where.call`: the agent
+runs from stdin only before the run directory exists, for `profile plan`,
+`check` and `init`; #83's one consent at L1's start leaves no step before
+the install. Rejected: keeping the agent one self-contained file, which
+keeps its own `DRAIN` regex and `opt` / `has_flag` argv parser beside
+D60's and D62's.
+
+**D60. The drain format.** `runtime/drain.py` holds the magics, the
+header structs, the file-name pattern, the chunk writer the hook drains
+through and the reader. The hook, the collector, the node-directory
+reader, the agent's discovery and the span decoder use it. Basis: code:
+the format is written in `<sp>/attach/spans.py: _drain_loop`,
+`_write_header` and `drain_name` and read by `spans.decode`,
+`<sp>/collector.py: read_drain_header` (its own `DRAIN_MAGIC` and a copied
+header struct) and `parse_drain_name`, `<sp>/export/nodedir.py:
+drain_pid` (the pid at a fixed byte offset) and `<rt>/atom_sysprof_agent.py:
+DRAIN`; #83 Goal 6. Rejected: the reader in `hostview`, which the
+collector and the agent, running on hosts, could not import.
+
+**D61. Daemon helpers.** `runtime/daemon.py`: the stop file (read through
+`listdir`, for NFS), SCHED_IDLE plus nice 19, stop on a signal, the tick
+that never piles up, the atomic JSON write and process start ticks. The
+node sampler, scraper, collector, gpuclk sampler, austin tap and agent use
+it. Basis: code: `<rt>/atom_sysprof_metrics.py` and
+`<rt>/atom_sysprof_node.py: stop_file_seen` (the same text twice),
+`<sp>/collector.py: Collector._stop_file_seen` and `_lower_priority`,
+`atom_sysprof_metrics.py: lower_priority`, and `gpuclk_sampler.py: run`,
+whose plain `stop.exists()` lacks the NFS read the others have; principle:
+High cohesion, low coupling (one job one way). Rejected: leaving them, the
+copies having already drifted.
+
+**D62. One launch-argument parser.** `launchfacts.py` moves to
+`runtime/launchfacts.py` and is the only parser of a server's argv and the
+only source of launch facts (seats, CUDA-graph sizes, token budget, tp, pp,
+dp). The agent's `opt` / `has_flag`, `<sp>/pointsum.py: option`,
+`<sp>/decode_index.py: config_from_argv`, `<sp>/compare.py: _argv_map` and
+`<sp>/stagefit.py: token_budget` call it; the kit's parsers in
+`<sp>/legacy/kit_run.py` go with the kit. Basis: code: those parsers
+exist beside `<sp>/launchfacts.py: option`, `parse` and `resolve`; the
+agent runs on hosts, so the parser is stdlib and in `runtime/`; #83 Goal 6
+and design input ("launch facts from `launchfacts` alone"). Rejected:
+keeping it in `hostview`, which the agent cannot import.
+
+**D63. Observers and engine tracks are table rows.**
+`runtime/atom_sysprof_agent.py: OBSERVERS` holds one row per
+out-of-process recorder: name, script, scope (each host, each server node,
+the load node), `spans_only`, how its argv is built from the spec, and its
+stop file; `observers-start` / `stop` and `collect-start` / `stop` walk the
+rows. `hostview/export/tracks.py: ENGINE_TRACKS` holds one row per
+engine-metric track: family, track name, unit, rate or gauge, the
+deployment roles that export it and its coverage key; the importer's
+engine-track pass and the coverage check read it, and `coverage.ENGINE`
+becomes a view of it. Basis: code: `<rt>/atom_sysprof_agent.py:
+cmd_observers_start` adds one `plan.append` branch per observer;
+`<sp>/legacy/kit_run.py: RunImporter._engine_tracks` writes one
+`_emit_rate` or `_emit_gauge` call per track while `<sp>/coverage.py:
+ENGINE` lists the families apart; #83 Goal 6. Rejected: one module per
+observer found by a naming convention, an implicit registry in which each
+observer still needs its scope.
+
+**D64. Query helpers.** `hostview/query.py` opens a trace in
+trace_processor (`ATOM_SYSPROF_TP_BIN`), includes the `atom` SQL modules
+and returns rows; the CLI and every analysis module import it, and
+`overlay_logs` moves to the module that reads the overlay, so no core
+module imports `cli.py`. Basis: code: `<sp>/cli.py: _tp`, `_rows` and
+`overlay_logs` are imported by `compare.py` at the top and lazily by
+`decode_index`, `capacity`, `stagefit`, `sessions`, `storeload` and
+`verdict`; #83 Goal 6. Rejected: `trace.py`, the name #83's grilling used,
+which `hostview/trace/` (the writer package) already takes; the helpers in
+`export/`, which would make every reader depend on the writer.
+
+#### Recording
+
+**D65. The recorder** (replaces D52). `python3 -m hostview record
+<run_dir> --spec <spec.toml> --aiperf-dir <dir> --confirm` is the
+harness's observe path, kept whole: `<sp>/harness/driver.py:
+Driver.setup` without the site gate, the runtime install (D59), host facts
+and clocks (D68), the observers, the server snapshots, `observe_point`'s
+wait for AIPerf's profiling phase (`<sp>/harness/load.py: Watch.feed`),
+the collectors over it, `collectors_stop`, `log_slices` and the pack.
+`hostview init` drafts the spec from the servers, hosts and exec
+prefixes L1 asks for, running nothing remote; `hostview stop <run_dir>`
+ends a recording early; `hostview env` prints span mode's environment.
+Everything else the harness does goes, as #83 Goal 2 lists: the attach
+and launch modes (`Driver.run`, `sweep_points`, `run_point`,
+`launch_all`, `_td_launched`, `load.aiperf_argv`, `rules.judge`,
+`cli.cmd_run`, `cmd_resume`), `gate.acquire / check / release`,
+`on_held_vram`, `max_hours`, the agent's `gpus-idle` and `vram`, the
+weight-cache report, `cli.detach` (`systemd-run`) and
+`analyze.cap_prefix` (the memory scope). The disk pre-check and the
+consent stay. Basis: code: `Driver.observe` and `observe_point` already
+record one AIPerf phase without starting a server or AIPerf; principle:
+Observe; only L3 launches (as approved on #84); principle: Profile, don't
+provision. Rejected: the agent starting each observer by hand from a
+recipe, which loses phase detection, stop files and the multi-host pack
+that the observe path has and tests.
+
+**D66. The run directory** (amends D5). One L1 run directory explains one
+AIPerf phase. The recording sits under `<run_dir>/host/`: `run.json`,
+`spec.toml`, `runtime/`, `agent/`, `hosts/`, `launch/<server>.json`,
+`logs/<server>.log` (each server's log over the phase), `nodes/<node>/`
+(the collector's directory, drains included) and `telemetry/` (node
+sampler CSVs, `scrape.jsonl.gz`, `targets.json`), and the recorder's own
+log. There is no `points/<P>/` level, no `sweep.json` and no
+`sysprof-point.json`. The scrape-made report goes to
+`inputs/report-data.json`; the trace to
+`artifacts/l1_timeline.pftrace.gz`; card, verdict, export log and
+`host.json` to `artifacts/host/`. Persisted names keep theirs: the
+schema strings `atom.sysprof.*/N`, the `ATOM_SYSPROF_*` variables and the
+PerfettoSQL `atom.` prefix (design input). Basis: D5; #83 Goal 2
+removes sweeps, so a point level would always hold one entry; code:
+`skills/overview/overview.py` reads an L1 run's `inputs/report-data.json`,
+and #83 keeps the overview unchanged for it; code:
+`skills/sysprof/recipes.md` section 4 lists the files the export reads.
+Rejected: `inputs/hostview/`, since the recording is the skill's own and
+`inputs/<host>/` is keyed by host names a host could take; keeping
+`points/<P>/`, a level with one entry.
+
+**D67. Consent and intrusions** (amends D6 for L1). L1 asks once, before
+the load, naming each host and what runs there (runtime install, node
+sampler, scraper, collectors over the profiling phase, austin when its row
+says so) and any perfetto or trace_processor install; `record` refuses
+without `--confirm`. The findings record one `collection` intrusion over
+the recording, whose `what` names the hosts, the collectors and whether
+spans were on, plus `install` and `download` entries. Span mode adds no
+kind: the user restarts the servers. Basis: design input (one consent,
+`collection`; no kinds beyond `collection`, `download`, `install`);
+principle: Ask before touching shared state; code:
+`<sp>/harness/cli.py: _confirmed` and `GATE_EXIT` already refuse a run
+without consent. Rejected: one intrusion per host or collector, more
+entries for one consent and one interval.
+
+**D68. One clock path** (replaces D9's amendment). Each host's offset is
+measured with `atomprof.clock_offset(exec=, agent=)` at the recording's
+start and end and stored in `host/run.json`; one value per host, the mean
+of the two, is applied through one function, `hostview/clocks.py: shift`,
+which the exporter, the log slicer, the recorder and `sessions` call. A
+host whose two offsets differ by more than 1 ms gets a warning (D9). L1's
+`clock_offsets` row for a host carries the applied value and
+`host.clocks` both ends. Basis: code: `<sp>/runsrc.py:
+SkillRun.clock_table` applies the mean while `<sp>/harness/driver.py:
+Driver.shift` applies the start only, and `<sp>/sessions.py:
+match_records` estimates its own offset from a median start difference;
+`<sp>/harness/transport.py: Where.clock` repeats `clock_offset`'s stamp
+loop; #83 Goal 6. Rejected: the start value only, which puts the run's
+whole drift on its end.
+
+**D69. One process table.** One table per run keyed by host and host pid:
+the collector's `procs.jsonl` gives each ATOM process its role (catalog
+triggers or titles) and its namespace pid; the node sampler's `procinfo`
+and `sched` rows join on the host pid for CPU, run queue and threads and
+keep the non-ATOM lanes (the AIPerf client, other processes); the exporter
+names each process once from it. `RunImporter._role_names` (argv
+regexes, registry, spawn order) and `<sp>/export/run.py:
+MergedWriter.claim` / `_same_process` go. Basis: code:
+`<sp>/legacy/kit_run.py: RunImporter._processes` and `_role_names` name
+processes from the sched CSV while `<sp>/collector.py: infer_role`,
+`TITLE_ROLES`, `<sp>/export/run.py: _fill_roles` and `export/naming.py`
+name them from the catalog, and `MergedWriter.claim` reconciles the two by
+title; #83 Goal 6. Rejected: the sched-CSV naming as the base with the
+collector on top, which keeps two role vocabularies and cannot see a role
+inside a container.
+
+**D70. A role is declared once.** `runtime/atom_sysprof_catalog.py:
+ROLES` holds one row per role, `engine`, `pp_head_engine`,
+`pp_stage_engine`, `model_worker`, `kv_sender` and the unhooked `api` and
+`router`, each with its hook triggers, title patterns, span-name prefix,
+collector sample rate, display label and order. The collector
+(`DEFAULT_RATES`, `ROLE_ORDER`, `TITLE_ROLES`), `export/naming.py`
+(`PREFIX_ROLE`, `ROLE_ORDER`, `label`), the spec's rate default and
+`spans._plan_roles` read the rows; the exporter writes `role=` and
+`stage=` process labels from them, and `procs.sql: atom_process` reads
+only the labels. SQL about one role names it by its new name; span names
+such as `runner.*` keep theirs. Basis: code: `<rt>/atom_sysprof_catalog.py:
+ROLES` names `pp_head`, `pp_stage`, `runner`, `pd_send`, `engine_core`,
+and the collector, naming, spec, `spans._plan_roles` and `procs.sql` (its
+stage default for `pp_head`) each repeat role strings; `procs.sql` already
+reads `role=` labels; design input (names, declared once, no mapping from
+old names); #83 A10. Rejected: a role table written into each trace for
+SQL to join, a second carrier beside the `role=` label.
+
+#### L1 seams
+
+**D71. `report-data.json` from the scrape** (amends D12; rewrites D54).
+New `skills/l1-serving/l1_report.py` reads `host/telemetry/scrape.jsonl.gz`
+and `targets.json` and writes `inputs/report-data.json` in `--save-data`'s
+format: panels from ATOM's `export_report.py: panels_for(deployment)`,
+loaded by path at run time as `l1_timeline.py: load_converter` loads the
+converter, statistics from `statistics_for`, `meta.step` 5 s and
+`meta.window` 60 s, `meta.kind` `scrape`. Each statistic follows
+`query_for` by panel kind: a histogram mean is the window's `_sum` delta
+over its `_count` delta, a quantile is linear interpolation over the summed
+`_bucket` deltas, queue and block states are the last sample, cache ratios
+come from counter deltas; a panel's `job` and `role` selector matches the
+target's kind and role. A panel whose metric the scrape lacks gets empty
+series and a `meta.notes` line. ATOM's `validate_data` checks the output in
+the tests. The scraper is otherwise D54's (10 s, `atom:` and `mesh_`
+families, the Mooncake master off unless asked, SCHED_IDLE and nice 19);
+its keep-list becomes `atom.sysprof.keep/2`, adding the buckets of
+`atom:time_to_first_token_seconds`, `atom:inter_token_latency_seconds` and
+`mesh_router_ttft_seconds`. D12's sources become: a `report-data.json` the
+user has, a running Prometheus exported by ATOM's `export_report.py`, or
+the host view's scrape; the Prometheus download and ATOM's
+`collect_metrics.py` leave L1. Basis: design input (generated from the
+scrape with ATOM's panel list); code: `export_report.py: panels_for`,
+`statistics_for` and `query_for` are pure functions; `collect_metrics.py`
+sets `window = max(60, ceil(4*interval))`, 60 s at a 10 s scrape, and
+`REPORT_STEP` 5; `<sp>/sampling/scrape.py: BUCKET_FAMILIES` keeps only the
+pd-send, pd-KV-transfer and queue-time buckets, so L1's p90 series are
+absent today. Rejected: evaluating the PromQL strings `query_for` returns,
+a PromQL parser for a handful of query shapes; a second input format in
+`l1_timeline.py`, which #83's grilling rejected.
+
+**D72. The timeline** (amends D11 for the host view). With a host view the
+timeline is `artifacts/l1_timeline.pftrace.gz`, written by `hostview
+export`: the host trace as the exporter writes it, its client request
+slices included, plus one counter track per report-data panel series and
+instance built with `l1_timeline.py: bundles` and `points`.
+`l1_timeline.py --host-trace <path>` writes no Chrome file and records
+`<path>` as `timeline`. Without a host view L1 writes
+`artifacts/l1_timeline.json.gz` as before. Basis: design input; principle:
+Native outputs, converters only for human eyes (as approved on #84);
+code: `<sp>/legacy/kit_run.py: RunImporter._requests` writes per-request
+slices with the args `requests.sql: atom_request` and the sessions SQL
+read (input and output lengths, cached tokens, ids, turn, cancelled),
+which ATOM's `aiperf_to_chrome_trace.py: build_trace` events do not
+carry. Rejected: adding `build_trace`'s lanes too, a second layout of the
+same records in one file; rewriting the request SQL over `build_trace`'s
+events, a larger change for no new fact that puts #83 A3 at risk.
+
+**D73. L1's facts in the host view.** `hostview` imports
+`l1_timeline.py` and calls the same functions on the same inputs:
+`phase_rows` and `phase_span` give the window (the trace's `atom_window`
+slice); `failures` gives KV-transfer failures and cancelled requests;
+L1's AIPerf records give the request slices and concurrency C; the GPU
+count is tp x pp x dp per server from `launchfacts` (D62).
+`<sp>/aiperf.py: AiperfDir.window` and `phase_counts`, `pointsum`'s window
+and `REQUEST_EVENTS` counts, and the verdict's own counts go. Basis:
+design input (records, window, failure counts, C and GPU count from L1's
+inputs); #83 Goal 5 and A5; code: `AiperfDir.window` keeps successful
+records and `phase_counts` the last phase line, while `l1_timeline.py:
+phase_span` takes every phase record and `failures` sums the lines.
+Rejected: reading the numbers from `artifacts/l1_breakdown.json`, which
+ties the export to step order and needs a new `e2e` key for the window.
+
+**D74. A KV-transfer failure** (amends D37). One request id, counted once
+over every server log L1 is given, prefill and decode, from the
+request-level failure lines of `l1_timeline.py: KV_FAILED` and
+`<sp>/pointsum.py: REQUEST_EVENTS` together, stamped inside the window on
+its host's clock; `l1_timeline.py: failures` is the one function, and
+L1's `e2e.failures.kv_transfer`, the verdict's criterion S7 and the card read it.
+The Store taint line stays a Store count. Under PD, L1 asks for the
+prefill server's log too. Basis: code: `l1_timeline.py: failures` counts
+distinct ids over whole decode logs, `pointsum.count_events` counts lines
+in the window over every server log, and ATOM logs the producer side on
+the prefill (`mooncake_connector.py`, "[PRODUCER] transfer failed for
+req"); #83 Goal 5. Rejected: counting lines, as `pointsum` does, which
+counts a request once per rank and side that logs it.
+
+#### One definition
+
+**D75. Rate-interval attribution.** A counter-track value at `ts` covers
+(previous `ts`, `ts`] of its track, clipped to the window.
+`base.sql: atom_proc_counter_iv` moves from LEAD to LAG, and every reader
+of a scrape- or sampler-made counter track uses it (`pp.sql`, `decode.sql`,
+`metrics.sql`, `agentx.sql`, `cpu.sql`, `procs.sql`, `hold.sql`,
+`ledger_base.sql`, `pdsend_detail.sql`); the PR shows each moved number
+before and after. Basis: code: the importer writes a rate at a scrape's
+time from the delta since the one before (`<sp>/legacy/kit_run.py:
+RunImporter._emit_ratio`), `<sp>/sql/atom/verdict.sql: _atom_v_raw`
+reads it with LAG, and `l1_timeline.py: means_window` takes a report
+point to summarise the window before it, Prometheus `rate()`'s convention;
+#83 Goal 5. Rejected: LEAD, which places every rate one scrape late.
+
+**D76. One threshold table.** `sql/atom/thresholds.sql:
+atom_threshold(name, value, unit, rule)` is the only home of a cut-off;
+`card.sql`'s findings join it and the verdict loads it once. Where card
+and verdict differ, the verdict's value stays: P->D queue over write 1x
+(card 2x), GPU active over device compute 0.9 (card 0.7), GC 0.5% of
+wall (card 3% of a loop thread), admission-gate loss 0.01 (card 20% of
+the window closed). Basis: code: `<sp>/verdict.py: T4`, `BUSY_VS_F` and
+the targets of criteria P9 and S5 against `card.sql`'s findings 13, 41, 53, 30, 34
+and 15; the verdict prints each target (`verdict.py: Criterion.target`)
+and computes gains against it; #83 Goal 5. Rejected: the card's values,
+as heuristic, which would move the targets the gains are computed
+against. Low confidence (below).
+
+**D77. SQL computes, Python judges.** One view per fact, read alike by
+card, verdict, capacity and compare: stage F and R over each stage's own
+measured intervals (`stages.sql: atom_stage_fr`, replacing
+`verdict._producer`'s sums, `capacity.sql: atom_cap_stage` and
+`pp.sql: atom_pp_stage`'s own); the decode slope
+`decode_bins.sql: atom_decode_slope`, which capacity's upper-batch fit
+reads through a start-share parameter; the TTFT split
+`requests.sql: atom_ttft_split` (the tracepoint chain when present, else
+Little's law over the queue counters, over the phase's requests); the
+degraded hand-off minutes `agentx.sql: atom_agentx_degraded_minute` beside
+the collapse views; the token budget from `launchfacts.resolve` only, its
+small-pass cut derived from it. Python keeps targets, statuses, gains and
+levers. Basis: code: `<sp>/verdict.py: _producer` divides every stage by
+stage 0's interval total while `atom_cap_stage` divides by each stage's
+own; `verdict._decode` refits what `atom_decode_slope` computes and
+`capacity._decode_model` fits a third subset; `verdict._ttft` and
+`agentx.sql: atom_agentx_summary` take different request sets;
+`verdict.py: DEGRADED_HIT` and `DEGRADED_QUEUE_X` classify minutes in
+Python beside `atom_agentx_collapse_minute`; the default token budget is
+written in `launchfacts.FALLBACK`, `verdict.FULL_STEP_TOK`,
+`stagefit.FULL_STEP_TOK` and `capacity.FULL_STEP_TOK`, and the small-pass
+cut in `kit_run._SMALL_PASS`; #83 Goals 5-6, A5. Rejected: stage 0's
+total for every stage, which reads a lower F for a stage that missed a
+scrape.
+
+**D78. The fed interval.** The `floor` segment of
+`verdict.sql: atom_v_feed_seg` (at least 50 requests waiting at the
+interval's end and under 5% small passes) is the one definition; capacity's
+reachable F (B1) reads it, and `capacity.py: _fed` with `FED_R`,
+`FED_TOK` and its R-only fallback goes. `FED_MIN_S` stays as capacity's
+own rule for enough fed time. Basis: #83 A5 (card and verdict agree on the
+fed interval); code: `atom_v_feed_seg` and `capacity._fed` select
+different intervals for one idea; the ledger's rule reads the scheduler's
+waiting gauge and the `prefill small-pass share` track the importer
+builds from the server log, while `_fed` needs `atom:pp_stage_seconds_total`
+(ROCm/ATOM#4369) for R. Rejected: capacity's rule, which leaves an ATOM
+build without #4369 with no fed interval at all. Low confidence (below).
+
+**D79. A criterion is declared once.** `hostview/criteria.py: CRITERIA`
+holds one row per criterion id in verdict order: group (V, P, D, S, C),
+role, scope, the target's name in `atom_threshold`, the inputs it needs
+(coverage keys, which make `not judged` name its terms), flags
+(kernel-level, structural, validity), the lever (topic words or a fixed
+text) and the gain model. Each criterion function takes its row by id;
+`verdict.py: EXPECTED`, `_complete`'s order, `_judge`'s lists and flags,
+`LEVER_TOPIC`, `LEVER_FIXED`, `_status` and `render_md` read the table, and
+the CLI help and the skill's docs point at it. Basis: code: a criterion's
+facts sit in `verdict.py`'s constants, each `Criterion(...)` call,
+`EXPECTED`, `_complete`, `_judge`, `_gains`, `LEVER_TOPIC` /
+`LEVER_FIXED`, `_status` / `render_md`, `card.sql`'s findings and
+`cli.py`'s verdict help; #83 Goal 6 and A10. Rejected: the table in SQL,
+which moves judging into SQL.
+
+**D80. What else goes.** `pointsum` stays a module that builds the
+window slice's args (TTFT percentiles, tok/s by ATOM's
+`interactivity.py`, request counts) from D73's functions; its subcommand
+and its file go. The verdict's `--spans` second trace goes: the trace is
+one file. An option goes when neither the recorder nor a test passes it;
+the node sampler's `--sys` and `--proc` stay because the spec's `sysfs`
+and `procfs` now reach them, so tests point every sampler at a fake tree.
+Also deleted, by the design input: `GPU_PAUSE`,
+`ATOM_SYSPROF_SPANS_RING_DIR`, `teardown.weight_cache`, the `RunSource`
+protocol and the engine-side tracepoint copy `<sp>/tp.py` (D88).
+Capacity's B1 and B2 model stays (design input).
+Basis: code: `<sp>/runsrc.py: SkillRun` reads `sysprof-point.json` only
+for the window slice and computes it when absent;
+`<sp>/harness/analyze.py` passes the trace as its own `--spans`; the agent
+never passes the node sampler's `--every`, `--duration`, `--proc`, `--sys`,
+the collector's `--austin-attempts`, `--cold-every`, `--max-fds`,
+`--snapshot-period`, or the scraper's `--timeout`, `--no-gzip`,
+`--duration`, `--targets`; #83 Goals 2 and 6 and Scope (hermetic tests);
+[#86](https://github.com/jgong5/atom_profiling_skills/issues/86).
+Rejected: keeping `pointsum` as a subcommand, a second summary of the run
+beside L1's findings.
+
+#### Findings, checker, compare, overview
+
+**D81. The `host` block** (replaces D55). An optional `l1` key, written by
+`hostview analyze` as `artifacts/host/host.json` and copied whole:
+
+| Key | Content |
+|---|---|
+| `spans` | bool |
+| `clocks` | per host `start_us`, `end_us`, `uncertainty_us`, `method`; offsets null with `method` `not measured: <why>` |
+| `trace`, `card` | paths |
+| `verdict` | `path`, `gpu_bound`, `binding_role`, `failing` (ranked ids) |
+| `roles` | the armed roles |
+| `tp_state` | the drain header's text (`armed (...)` or why not); null without spans |
+| `records_lost` | the decoder's `lost_total`; null without spans |
+| `missing` | `{input, status}` per absent input, in coverage's statuses |
+| `l2_target` | D84 |
+
+`atomprof.py` gains `OPTIONAL = {"l1": {"host": ...}}`, checked when
+present; `REQUIRED["sysprof"]` and `SYSPROF_INTRUSIONS` go. Basis: design
+input (the block's content); #83 A6 and A7 read `spans`, `tp_state`,
+`records_lost`; code: `shared/atomprof.py: _check` treats every key of a
+spec as required; `<sp>/attach/spans.py` writes `tp_state` into the drain
+header and `spans.decode` counts `lost_total`; `<sp>/coverage.py` holds
+the statuses. Rejected: `host` in `REQUIRED` with null for a past run, an
+empty object the requirement says is absent.
+
+**D82. `accept.py l1` with a host view** (amends D33). The `.pftrace.gz`
+timeline is opened through `hostview.query`: at least one `request`
+slice, a counter track per report-data panel L1 reads, and every `ts` in
+epoch nanoseconds (1e18-1e20); `host.card` and `host.verdict.path` exist;
+a `collection` intrusion covers the recording; each `host.clocks` row has
+a method, and a null offset a method starting `not measured`; with
+`spans` true, `tp_state` is a string and `records_lost` an int; every
+`missing` status starts with one of coverage's statuses. Without `host`,
+as before. `accept.py sysprof` goes. Basis: D33 (check the named
+artifacts, not key presence); code: `tools/accept.py: check_l1` checks a
+Chrome timeline and `check_sysprof` carries the clock and status rules
+that move here. Rejected: parsing the protobuf in `accept.py`, a second
+trace reader where the host view already needs trace_processor.
+
+**D83. `compare` on run directories.** A directory argument is read as an
+L1 run: `findings_block` gives `host.trace`, the `verdict.json` beside
+`host.verdict.path` is the side file, and the servers' argv come from
+`host/launch/*.json` through `launchfacts`; a run without `host` prints
+`not comparable: <run> has no host view` and is skipped. Trace paths keep
+working. Basis: design input; code: `<sp>/compare.py: load` takes trace
+paths, `_side_files` reads the verdict beside the trace and `_kit_argv`
+reads argv through `runsrc.KitRun`, which goes. Rejected: comparing
+`l1_breakdown.json` numbers too, beyond the requirement.
+
+**D84. `l2_handoff` follows the host view** (amends D6's `l2_handoff`).
+`host.l2_target` = `{role, instance, host, stage, reason}` when the
+verdict's limiting role is the producer (its `binding_stage`, the pacing
+PP stage) or a decode node fails the verdict's criterion D6 (the slow node); the instance is that
+server's `/metrics` instance in `targets.json`. `l1_timeline.py:
+l2_handoff` takes it as `target`: that role and instance, baseline and
+regime from the instance's own panels, plus `reason` and `stage`. With no
+target, the decode instance with the longest mean forward, as before.
+Basis: design input; code: `<sp>/verdict.py` keeps
+`producer["binding_stage"]` and judges criterion D6 per node; `l1_timeline.py:
+l2_handoff` picks the longest forward. Rejected: the agent editing
+`l2_handoff` after reading `verdict.md`, an untested pick that can
+disagree with the verdict.
+
+**D85. The overview's host part** (amends D43). `overview.py: l1_parts`
+adds a part `host`, sourced `host`, when the block has one: spans on or
+off, `verdict.gpu_bound`, `binding_role`, the ranked failing ids, the
+missing inputs, `l2_target.reason`, and links to `trace`, `card` and the
+verdict. `accept.py overview` checks that each L1 run with `host` has that
+part with those values. Basis: design input and #83 A11; code:
+`overview.py: l1_parts` builds one `part(id, source, html)` per block key
+and `accept.py: check_overview` recomputes page facts from the blocks.
+Rejected: the overview reading `verdict.json`, a second reader of what the
+block summarises.
+
+#### Modes, dependencies, tests
+
+**D86. Spans on or off.** One axis, `[record] spans` (default false),
+recorded in `run.json` and as `host.spans`. austin is an `OBSERVERS` row
+whose `spans_only` field the live-acceptance task sets from #83 A8's A/B:
+alternating AIPerf runs of one load with austin on and off, the
+request-rate change with its 95% interval, as PR #77's head bench reported
+the hook (+0.12% +/- 0.49). It stays in the default when the change is
+under 1% and the interval includes 0, else joins span mode, and
+`SKILL.md` states the figures. The same task measures the gpuclk merge and
+the schedstat drop on the live run and applies each only if harmless.
+Basis: #83 Goal 4 and A8; design input; an `OBSERVERS` field makes either
+outcome one change. Rejected: placing austin now, on an unmeasured cost.
+
+**D87. Fixtures and tests.** One fixture writer,
+`tests/l1_serving/host_fixture.py` (`tests/sysprof/skillrun_fixture.py`
+moved to the D66 layout), is #83 A3's recorded fixture and A4's golden
+input. Tests carry the names the checks select: `test_parity_*` (a literal
+list of bb41f47's kept subcommands, SQL modules, card sections and
+criterion ids, each run on the fixture and asserted to give rows or a
+`not measured` / `not judged` status with its reason), `test_golden_*`
+(the fixture's export through `trace_canon` against
+`tests/l1_serving/golden/host_run.json`), `test_one_definition_*`,
+`test_missing_metric_*` (without each #4369 family and without
+tracepoints), `test_role_declared_once` and
+`test_criterion_declared_once` (a row registered in a test copy of the
+table, followed to its consumers). The golden is recorded by the first
+task, before any behaviour change; every later PR that changes it lists
+each moved track and the #83 Goal 5 item behind it, and the last one
+states the whole difference from bb41f47's export. No test starts a
+systemd unit or reads the host's GPUs. Basis: #83 Scope; code:
+`tests/sysprof/skillrun_fixture.py` writes a two-host skill run with
+skewed clocks, a missing device timer and an unhooked server, and
+`tests/sysprof/test_kit_golden.py` with `trace_canon.py` is the golden
+pattern; #83's grilling (the skill-run golden replaces the kit golden).
+Rejected: a live recording committed as the fixture, neither hermetic to
+make nor small.
+
+**D88. Dependencies and tracepoint constants** (rewrites D53). Analysis:
+the `perfetto` package 0.59.1 and `trace_processor_shell` v59.1, offered
+and installed after consent as D53 said (`install` and `download`
+intrusions, `ATOM_SYSPROF_TP_BIN`); austin 4.x is the user's, never
+vendored. Python: 3.12 for a recorded server in span mode (the hook's
+`sys.monitoring`); 3.10 on each host for the runtime; 3.12 for the
+recorder and the analysis (`tomllib`, `tarfile` extraction filters). The
+tracepoint kinds, names and `key()` live in the decoder
+(`hostview/export/tpnotes.py`), tested against `atom.utils.tracepoints`
+when ATOM is importable; `TP_MODULES` names ATOM's module only and
+`<sp>/tp.py` goes. Basis: #83 Goal 3 and design input; code:
+`<rt>/atom_sysprof_spans.py: TP_MODULES` arms `atom.utils.tracepoints`
+and falls back to `atom.sysprof.tp`, whose kinds, `NAMES` and `key` equal
+ATOM ec32e2b0e's `atom/utils/tracepoints.py` with no test holding them
+equal. Rejected: vendoring the trace_processor binary, a large binary in
+the repository against D10.
+
+**D89. Inputs ATOM lacks** (rewrites D56). Every row or criterion whose
+input is absent prints its status, never a 0 or a pass, with the coverage
+keys and texts of `<sp>/coverage.py`; a #4369 family absent from the
+scrape reads `not measured: needs <metric> (ROCm/ATOM#4369); this ATOM
+build does not export it`, tracepoints absent read their #4348 status, and
+no span-based stand-in replaces a missing metric. Basis: #83 A9; #83's
+grilling (no stand-in); principle: Upstream defects are measured, not
+blocking. Rejected: approximating a missing metric from spans, which
+mixes two measures in one criterion.
+
+### Simpler alternative
+
+Move `skills/sysprof` into `skills/l1-serving` as it is, drop the kit,
+attach and launch, and add the `host` block, with no structural change. It
+fails #83 A1 (the byte-identical runtime copies), A5 (card and verdict
+disagree on thresholds and stage F; L1 and the host view on KV failures,
+window and cancelled count), A10 (roles and criteria repeated across
+modules) and Goal 6. Keeping sysprof a skill of its own, linked from L1,
+fails Goal 1 and A1.
+
+### Low confidence
+
+- **D76 the verdict's cut-offs win.** The rules are heuristics: no
+  measurement defines a correct P->D queue ratio, busy share, GC share or
+  gate loss. The card prints each number beside its flag and the verdict
+  each target, so a wrong cut-off is visible and the numbers stay right.
+- **D78 the fed interval is the ledger's floor.** Two proxies for "the
+  producer was fed": no ground truth scores either, so no measurement
+  settles it. Both inputs (waiting requests, small passes, upstream wait)
+  stay on the card.
+
+### Dependencies
+
+No spike and no sync issue: this repository forks no upstream, and the
+ATOM interfaces used (`export_report.py`, `aiperf_to_chrome_trace.py`,
+`atom.utils.tracepoints`, the #4369 metrics) exist at ATOM ec32e2b0e;
+without #4348 or #4369 the host view reads statuses (D89). Live acceptance
+(#83 A6-A8) assumes ATOM main with both PRs serves a model on the
+acceptance host's gfx1250 GPUs, which nothing here has run; T27 checks it
+first and escalates if it does not. PP, PD, Store and multi-node paths are
+validated by [#87](https://github.com/jgong5/atom_profiling_skills/issues/87).
+
+### Summary
+
+**Deliverable.** `atom-system-profile` gone and its functions in
+`atom-serving-profile` as the host view: `skills/l1-serving/runtime/`,
+`skills/l1-serving/hostview/`, `l1_report.py`, L1's `host` block, one
+`.pftrace.gz` timeline, the overview's host part, `compare` on run
+directories, and the structural changes D58-D64, D69-D70 and D75-D79.
+
+**Scope and non-goals.** #83's. This design adds none.
+
+**Change per file.**
+
+| File or directory | Content | Task |
+|---|---|---|
+| `skills/sysprof/` to `skills/l1-serving/runtime/`, `hostview/`; `tests/sysprof/` to `tests/l1_serving/` | D57, the package renamed, `hostview/aiperf_log.py` replaced by `shared/aiperf_log.py`; parity and golden tests (D87) | T11 |
+| `runtime/drain.py`, the hook, `hostview/export/nodedir.py`, `export/tpnotes.py` | D58 (hook and catalog copies), D60, D88's constants | T12 |
+| `runtime/daemon.py`, collector, node sampler, scraper, gpuclk, austin tap, agent `OBSERVERS` | D58 (the other copies), D61, D63, D80's options | T13 |
+| `runtime/launchfacts.py`, `hostview/query.py` and their callers | D62, D64 | T14 |
+| `hostview/legacy/`, `convert.py`, `runsrc.py`, `cli.py`, `hostview/export/importer.py` | the kit and `RunSource` removed; the importer core kept | T15 |
+| `hostview/harness/`, agent commands | D65's deletions | T16 |
+| `hostview/record.py` (the harness's observe path), `hostview/clocks.py`, spec | D59, D65, D66, D67, D68 | T17 |
+| catalog `ROLES`, collector, `export/naming.py`, `export/run.py`, `procs.sql` and role-naming SQL | D69, D70 | T18 |
+| `hostview/criteria.py`, `verdict.py`, `cli.py` help | D79 | T19 |
+| `sql/atom/*.sql`, `thresholds.sql`, `verdict.py`, `capacity.py`, `stagefit.py` | D75-D78 | T20 |
+| `l1_timeline.py: failures`, `hostview` window and counts, `pointsum.py`, `aiperf.py` | D73, D74, D80's `pointsum` | T21 |
+| `skills/l1-serving/l1_report.py`, `runtime` scraper keep-list | D71 | T22 |
+| `hostview analyze`, `l1_timeline.py` (`--host-trace`, `l2_handoff`), `shared/atomprof.py`, `tools/accept.py` | D72, D81, D82, D84 | T23 |
+| `hostview/compare.py` | D83 | T24 |
+| `skills/overview/overview.py`, `tools/accept.py` overview | D85 | T25 |
+| `skills/l1-serving/SKILL.md`, `recipes.md`, `shared/conventions.md`, `README.md`, `.claude-plugin/marketplace.json`; `skills/sysprof/` and `tests/sysprof/test_skill_doc.py` deleted | D66, D67, D86, D88, D89 | T26 |
+| `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` row, node sampler | D86 | T27 |
+
+**Tasks.** Each is one PR; estimates are weighted lines (rules.md);
+`Depends on` chains tasks that edit one file.
+
+| Task | Depends on | Named result | Code | Tests |
+|---|---|---|---|---|
+| T11 move and guards | none | `pytest tests -q -k "parity or golden"` passes; `test ! -e skills/sysprof/src` | 450 | 350 |
+| T12 drain module, hook copy | T11 | A1's `sha1sum` check prints no hook or catalog pair; the tracepoint constants test passes against ATOM | 750 | 100 |
+| T13 daemon helpers, observers, collector copies | T12 | A1's `sha1sum` check prints nothing; a node-sampler test reads a fake sysfs only | 700 | 150 |
+| T14 launch parser, query helpers | T13 | no module but `__main__.py` and `cli.py` imports `hostview.cli`; one `launchfacts` test per former parser's case | 300 | 100 |
+| T15 kit removed | T14 | A2's grep prints no `KitRun`, `kit_run`, `convert-kit`, `import-kit` or `headbench` line; golden unchanged | 550 | 250 |
+| T16 attach, launch and site removed | T15 | A2's grep prints nothing; the gate leaves no `atom-sysprof*` unit | 450 | 200 |
+| T17 the L1 recorder | T16 | `hostview record` on a stub server and a fake AIPerf log writes D66's `host/` with clocks at both ends | 450 | 250 |
+| T18 roles, process table | T17 | `pytest tests -q -k role_declared_once` passes | 600 | 200 |
+| T19 criterion table | T18 | `pytest tests -q -k criterion_declared_once` passes | 600 | 150 |
+| T20 SQL one definition | T19 | `pytest tests -q -k one_definition` passes for stage F, the collapse rule and the fed interval; the PR lists each moved number | 600 | 200 |
+| T21 L1's facts in the host view | T17, T20 | `pytest tests -q -k one_definition` passes for KV failures, window and cancelled count | 300 | 150 |
+| T22 `l1_report.py` | T13 | a synthetic scrape's `report-data.json` passes ATOM's `validate_data` and `l1_timeline.py` | 250 | 200 |
+| T23 L1 integration | T21, T22 | `accept.py l1` exits 0 on the fixture run with `host`; `pytest tests -q -k missing_metric` passes | 650 | 300 |
+| T24 compare on run directories | T23 | `compare` on two fixture run directories prints the moved rows; one without `host` reads `not comparable` | 150 | 100 |
+| T25 overview host part | T23 | #83 A11 on the fixture run | 150 | 120 |
+| T26 skill docs and plugin | T24, T25 | #83 A1 and A12 pass | 600 | 0 |
+| T27 live acceptance | T26 | #83 A6, A7, A8 and A13 on the acceptance host | 150 | 50 |
+
+**Acceptance trace.**
+
+| Item | Design part |
+|---|---|
+| #83 A1 | H11; D57, D58; T11-T13, T26 |
+| #83 A2 | H11; D65, D80; T15, T16 |
+| #83 A3 | H5; D87; T11, kept green by every task |
+| #83 A4 | H5; D87; T11, every task that moves the golden |
+| #83 A5 | H6; D73-D78; T20, T21 |
+| #83 A6 | H1; D65-D68, D71, D72, D81, D82; T23, T27 |
+| #83 A7 | H2; D81, D86, D88; T27 |
+| #83 A8 | H10; D86; T27 |
+| #83 A9 | H7; D89; T23 |
+| #83 A10 | H8; D70, D79; T18, T19 |
+| #83 A11 | H9; D85; T25 |
+| #83 A12 | H11; this section, `docs/principles.md`; T26 |
+| #83 A13 | H11; D80, D87; T16, T27 |
+| #83 Goal 1 one skill | H1, H11; D57, D66, D81 |
+| #83 Goal 2 every function kept | H5; D65, D80, D87 |
+| #83 Goal 3 ATOM and AIPerf only | H1; D71, D88 |
+| #83 Goal 4 default on, spans opt-in | H1, H2, H10; D67, D86 |
+| #83 Goal 5 one definition | H6; D73-D78 |
+| #83 Goal 6 simpler code | H8; D57-D64, D69, D70, D75-D80 |
+| design input: remote hosts | H4; D59, D65, D68 |
+| design input: the `host` block, intrusion kinds | D67, D81 |
+| design input: `docs/principles.md` | this section's PR |
+| design input: report-data, timeline, L1's inputs | D71, D72, D73 |
+| design input: roles, tracepoint constants, persisted names | D66, D70, D88 |
+| design input: `shared/aiperf_log.py`, what stays and goes | D57, D80 |
+| design input: gpuclk merge, schedstat read | D86 |
+| design input: past run | H3; D81 |
+| design input: compare, `l2_handoff` | H9; D83, D84 |
