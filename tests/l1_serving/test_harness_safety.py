@@ -185,7 +185,8 @@ def test_remote_discovery_fills_a_node_without_rows_and_notes_the_rest(H, env, c
     assert "1 targets every 1 s; also each server and router the pre-check finds on node N1" in p
     n0 = {"servers": [_server(10, 1, "aggregated"), _server(11, 2, "decode")],
           "routers": [{"pid": 12, "port": 3, "prometheus_port": 4}]}
-    n1 = {"servers": [_server(20, 8001, "prefill"), _server(21, 8002, "decode")], "routers": []}
+    n1 = {"servers": [_server(20, 8001, "prefill"), _server(21, 8002, "decode")],
+          "routers": [{"pid": 22, "port": 30000, "prometheus_port": 29000}]}
     dr.hosts = {h: Place(h, calls, answers=READS) for h in dr.hosts}
     dr.nodes = {"N0": Place("N0", calls, answers={**READS, "discover": n0}),
                 "N1": Place("N1", calls, answers={**READS, "discover": n1})}
@@ -197,20 +198,24 @@ def test_remote_discovery_fills_a_node_without_rows_and_notes_the_rest(H, env, c
             'it add the [[server]] row {"name": "decode0", "role": "decode", "node": "N0", "url": "http://127.0.0.1:2"}'
             in out)
     assert 'pre-check [note] router on N0 not recorded' in out and '"url": "http://127.0.0.1:3"' in out
-    # N1 has none: its two servers join the spec copy and run.json, each noted, checked like a written row
+    # N1 has none: its two servers and its router join the spec copy and run.json, each noted; a server is checked
+    # like a written row
     m = rj(dr.root / "run.json")
     want = {("prefill", "prefill", "http://B:8001"), ("decode1", "decode", "http://B:8002")}
     toml = tomllib.loads((dr.root / "spec.toml").read_text())
     assert {(x["name"], x["role"], x["url"]) for x in toml["server"] if x["node"] == "N1"} == want
     assert {(x["name"], x["role"], x["url"]) for x in m["servers"]} == want | {("srv", "standalone",
                                                                                 "http://127.0.0.1:1")}
-    assert m["router"] is None and "router" not in toml
-    for name, url in (("prefill", "http://B:8001"), ("decode1", "http://B:8002")):
+    assert toml["router"]["url"] == m["router"]["url"] == "http://B:30000"
+    assert m["router"]["metrics"] == "http://B:29000/metrics"
+    for name, url in (("prefill", "http://B:8001"), ("decode1", "http://B:8002"), ("router", "http://B:30000")):
         assert any(f"{name} found on node N1" in x and url in x for x in m["notes"]), name
+    for name in ("prefill", "decode1"):
         assert f"pre-check [ok] {name} hook: armed" in out and f"pre-check [ok] {name} GPUs: 1" in out
     assert {n["name"]: n["tag"] for n in m["nodes"]} == {"N0": "S0", "N1": "P"}
     assert {t.split(",")[0] for t in dr.targets()} >= {"prefill=http://B:8001/metrics",
-                                                       "decode1=http://B:8002/metrics"}
+                                                       "decode1=http://B:8002/metrics",
+                                                       "router=http://B:29000/metrics"}
     dr.collectors(1.0)
     assert ("N1", "collect-start") in {(w, c) for w, c, o in calls}
     # init drafts nothing for B and runs nothing there: the pre-check fills its rows
