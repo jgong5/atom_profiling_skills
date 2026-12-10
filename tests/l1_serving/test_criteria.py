@@ -86,3 +86,21 @@ def test_a_criterion_without_a_row_fails_where_it_is_made():
         verdict.Criterion("S99", "window", None, "-", None, "-", "n/a")
     with pytest.raises(ValueError, match="criterion S12"):
         criteria.Row("S12", "S", "system", "window", None, ("no such input",))
+
+
+def test_a_row_no_input_made_names_its_engine_families_and_keeps_its_target():
+    """A placeholder's engine family reads as the trace lacks its track: the GC row the engine-GC why, the gate rows
+    the re-import of a family the scrape has; S9 keeps its target."""
+    from hostview import verdict
+
+    v = verdict.Verdict(run="", point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
+    v.coverage = {("gc-pause", ""): "present", ("prefill-admission", ""): "present"}
+    v.why = {"producer": "not measured: P", "decode": "not measured: D", "engine gc": "in the trace (atom.gc, the card)"}
+    verdict._complete(v)
+    by = {c.id: c for c in v.criteria}
+    assert by["P9"].note == (f"{verdict.NO_SPANS}; producer stage intervals: not measured: P; "
+                             "engine GC pauses: in the trace (atom.gc, the card)")
+    assert by["S5"].note == f"not measured: P; gate seconds: {verdict._engine_why(v, 'prefill-admission')}"
+    assert verdict.REIMPORT in by["S5"].note
+    assert (by["S9"].target, by["S9"].note) == ("<= 0.15", "not measured: P; decode steps: not measured: D")
+    assert "V1" not in by  # the validity rows are built after

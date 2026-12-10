@@ -120,3 +120,20 @@ def test_a_stage_from_the_title_or_the_role_says_so(sp):
     naming.fill_stage_rank(recs, {})
     assert [(naming.label(r), r.stage_source) for r in recs.values()] == [
         ("EngineCore_PP2", "title"), ("EngineCore_PP0 (head)", "role")]
+
+
+def test_each_record_of_a_reused_pid_keeps_its_stage_source(sp, tp_bin, tmp_path):
+    export = sp.load("hostview.export.run")
+    run = hf.build(tmp_path / "runs")
+    with open(run / "nodes" / "P" / "procs.jsonl", "a") as f:  # two lives of pid 50, neither joined to a host pid
+        f.writelines(json.dumps({"pid": 50, "key": key, "ppid": 1, "role": "kv_sender", "title": f"ATOM::pd-send-pp{st}",
+                                 "stage": st, "host": "P", "first_seen": hf.TA + st, "start_ticks": 1400 + st}) + "\n"
+                     for key, st in (("50", 2), ("50-r1", 3)))
+    out = str(tmp_path / "run.pftrace")
+    export.export_run(str(run), out, point=hf.POINT, agg_jobs=1)
+    got = _rows(out, "SELECT p.name AS process, a.display_value AS label FROM process p JOIN args a USING (arg_set_id) "
+                     "WHERE a.key GLOB 'chrome.process_label*' AND a.display_value GLOB 'stage_source=*' "
+                     "AND p.name GLOB 'P-a · pd-send*' ORDER BY 1")
+    assert [(r["process"], r["label"]) for r in got] == [
+        ("P-a · pd-send pp0", "stage_source=record"), ("P-a · pd-send pp2", "stage_source=record"),
+        ("P-a · pd-send pp3", "stage_source=record")]
