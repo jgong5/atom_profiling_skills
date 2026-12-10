@@ -43,7 +43,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from hostview.query import SQL_PKG, _rows, _tp
+from hostview.query import SQL_PKG, _rows, _tp, thresholds
 from launchfacts import flags, option
 
 ENGINE = "engine"  # atom_metrics_engine's section
@@ -717,8 +717,9 @@ def _r_pacing(ix: Index) -> list[str]:
 
 
 # -- noise band (stage fit / decode index) and attribution ------------------------------
-SLOW = 1.03  # the stage fit's P7 and the decode index's D6: a node more than 3% over the reference reads slow
-V1_SHARE = 0.01  # the verdict's V1: a GPU process evicted by the KFD over 1% of the window
+# per role, the stage fit's P7 and the decode index's D6: a node over this x the reference reads slow
+SLOW = {"producer": thresholds()["per_token_vs_reference"], "decode": thresholds()["decode_slow_index"]}
+V1_SHARE = thresholds()["kfd_evicted_share"]  # the verdict's V1: a GPU process evicted by the KFD over this share
 MIN_BAND_N = 10  # intervals each run needs before its IQR makes a band
 EVICTED = ("run", "GPU process KFD evicted share (worst process)", "run")
 _INSTRUMENT = re.compile(r"^ATOM_SYSPROF_\w*$")  # env keys that only switch sysprof on
@@ -927,7 +928,7 @@ class Band:
 def _slow_decodes_of(run: Run) -> set[str]:
     """Decode nodes over SLOW; none when every decode of the run reads slow (the build, not a node: decode_index's doc)."""
     d = run.norm.get("decode") or {}
-    slow = {s for s, x in d.items() if x["q"]["ratio"] > SLOW}
+    slow = {s for s, x in d.items() if x["q"]["ratio"] > SLOW["decode"]}
     return set() if len(d) > 1 and slow == set(d) else slow
 
 
@@ -944,7 +945,7 @@ def _reads(x: Band, cfg: list[str] | None) -> str:
         if x.slow_a:  # slow on both hosts: each node's own ratio
             return "node or config (both changed)"
         # both changed: a node short of the slow mark moves the cost by at most SLOW - 1 past the band
-        return "real" if abs(x.change) > SLOW - 1 + x.band else "node or config (both changed)"
+        return "real" if abs(x.change) > SLOW[x.role] - 1 + x.band else "node or config (both changed)"
     if cfg is None:
         return "real or unexplained (config not read)"
     return "real" if cfg else "unexplained (same node and config)"
@@ -963,8 +964,8 @@ def _bands(a: Run, b: Run, cfg: list[str] | None, notes: list[str]) -> list[Band
                 + ("was not read (no launch snapshot of the producer)" if unread else "changed") if split
                 else f"stage fit, binding stages {pa['t1_stages']}, median of 30 s intervals")
         if pa[k] and pb[k]:
-            out.append(Band("producer", "P", what, pa[k], pb[k], pa["host"], pb["host"], pa[k]["ratio"] > SLOW,
-                            pb[k]["ratio"] > SLOW))
+            out.append(Band("producer", "P", what, pa[k], pb[k], pa["host"], pb["host"],
+                            pa[k]["ratio"] > SLOW["producer"], pb[k]["ratio"] > SLOW["producer"]))
     da, db = a.norm.get("decode") or {}, b.norm.get("decode") or {}
     sa, sb = _slow_decodes_of(a), _slow_decodes_of(b)
     for s in sorted(set(da) & set(db)):
@@ -1011,7 +1012,7 @@ def _producer_factors(ix: Index, band: Band | None) -> list[tuple[str, str, floa
         ("composition", f"tokens per computed prompt token (cached share, output; computed = {c.metric})",
          ((pin.b + pout.b) / c.b) / ((pin.a + pout.a) / c.a)),
         ("composition", "context per token (the stage fit's c x ctx/tok at B's tok/step)", ux / ub),
-        ("node:producer", "slow producer node on a new host (its whole ratio over 1.03)", na / nb),
+        ("node:producer", f"slow producer node on a new host (its whole ratio over {SLOW['producer']:g})", na / nb),
         ("cost:producer", f"producer per-token cost at matched composition ({band.measure.split(':')[0]})",
          (band.a["ratio"] / na) / (band.b["ratio"] / nb)),
     ]
@@ -1068,7 +1069,8 @@ def _decode_factors(ix: Index, notes: list[str]) -> list[tuple[str, str, float]]
         notes.append("a run's only decode reads slow: no other decode sets the rows it would hold, so they are taken as run")
     out = []
     if groups[0]:
-        out += [("node", "slow decode node on a new host (decode index over 1.03, at its reference step)", step(0)),
+        out += [("node", f"slow decode node on a new host (decode index over {SLOW['decode']:g}, at its reference step)",
+                 step(0)),
                 ("node", "slow node's extra rows (its N at the mean of the run's other decodes)", step(1))]
     if groups[1]:
         out += [("same slow node", "same slow node (same host in both runs, at its reference step)", step(2)),
@@ -1152,7 +1154,7 @@ def attribution(ix: Index, min_rel: float) -> dict:
         inv = (run.norm.get("verdict") or {}).get("invalid")
         if (ev and ev.value > V1_SHARE) or inv:
             parts.append(("invalid point", f"{name} invalid (V1: the KFD evicted a GPU process "
-                          + (f"{ev.value:.1%} of the window" if ev else "> 1% of the window") + ")"))
+                          + (f"{ev.value:.1%} of the window" if ev else f"> {V1_SHARE:.0%} of the window") + ")"))
     if topo_changed:
         parts.append(("topology changed", f"topology changed {ta} -> {tb} (tok/s/GPU over other GPU counts)"))
     if c_changed:

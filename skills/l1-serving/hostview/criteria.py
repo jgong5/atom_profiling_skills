@@ -63,7 +63,8 @@ NONE = (None, "")
 
 
 def _p1(k, c):
-    return (k.stage(0.95 - k.fb), "binding stage F to 0.95") if k.prod else NONE
+    f = thresholds()["stage_f"]
+    return (k.stage(f - k.fb), f"binding stage F to {f:g}") if k.prod else NONE
 
 
 def _p2(k, c):  # in full, not an upper bound: a rebalanced layer split realized 0.87 of the model
@@ -93,7 +94,7 @@ def _p6(k, c):
 
 
 def _p7(k, c):
-    if not (k.prod and c.value is not None and float(c.value) > 1.03):
+    if not (k.prod and c.value is not None and float(c.value) > thresholds()["per_token_vs_reference"]):
         return NONE
     return k.tok * (float(c.value) - 1), "binding stages at the reference's per-token time"
 

@@ -29,6 +29,7 @@ INCLUDE PERFETTO MODULE atom.pdsend;
 INCLUDE PERFETTO MODULE atom.gc;
 INCLUDE PERFETTO MODULE atom.router;
 INCLUDE PERFETTO MODULE atom.gpu;
+INCLUDE PERFETTO MODULE atom.thresholds;
 INCLUDE PERFETTO MODULE atom.health;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.decode_bins;
@@ -252,9 +253,10 @@ UNION ALL SELECT 'router / client health', 'seconds with a client send delay >= 
   iif(count(s.send_delay_ms) = 0, NULL, sum(s.flags GLOB '*send delay*')), 's', 'count', -1, 'atom_router_health_second'
 FROM atom_router_health_second s, rh WHERE s.phase IN ('warm-up', 'window') GROUP BY s.phase
 -- the window's client errors only past S7 (finding 16's rule): within it, two runs read alike
-UNION ALL SELECT 'router / client health', 'client errors per request (past S7: > 1e-4 or a 5xx)', phase, host, errors_per_request,
-  'errors/request', 'level', -1, 'atom_router_health_summary'
-FROM rhs WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > 1e-4)
+UNION ALL SELECT 'router / client health',
+  printf('client errors per request (past S7: > %g or a 5xx)', atom_th('errors_per_request')), phase, host,
+  errors_per_request, 'errors/request', 'level', -1, 'atom_router_health_summary'
+FROM rhs WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > atom_th('errors_per_request'))
 
 -- producer PP stage: GPU time per step (ratio of means), idle, GPU per token, pd-send sends in service
 -- (Little: the mean number of sends being served; over the pool's workers it is the pool's utilization)

@@ -70,6 +70,7 @@ from hostview.aiperf import LOG, AiperfDir, Record
 from hostview.export import naming
 from hostview.export.nodedir import ProcRec
 from hostview.export.tracks import ENGINE_TRACKS
+from hostview.query import thresholds
 from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, Node, SkillRun
 from hostview.trace.writer import TraceWriter, node_pid
 
@@ -83,6 +84,7 @@ _PP_STAGE = ("atom:pp_stage_seconds_total", "atom:pp_stage_steps_total")  # the 
 _FORWARD_STEPS = next(t for t in ENGINE_TRACKS if t.coverage == "forward-steps")  # its stand-in names its source
 _PASS = re.compile(r"Scheduled prefill batch: \d+ reqs, (\d+) new tokens")
 _LOOKUPS = re.compile(r"\[OFFLOAD-LOOKUP-STATS\] lookups=(\d+) uneven_lookups=(\d+) stranded_objects=(\d+)")
+KFD_EVICTED = thresholds()["kfd_evicted_share"]  # the verdict's V1: a GPU process evicted over this share of the window
 KFD_TICK_GAP_S = 45.0  # tick lines further apart: the sampler stopped between them (it writes one every 30 s)
 _SMALL_PASS = 16320  # new tokens; a pass below it left the default 16,384 budget unfilled
 _USER_HZ = 100  # /proc/<pid>/stat start time unit when the collector does not say (clk_tck)
@@ -800,14 +802,14 @@ class RunImporter:
         for a, b in cover:
             self.w.slice(nt, _ns(a), _ns(b) - _ns(a), "kfd sampler")
         sampled = sum(max(0.0, min(b, w1) - max(a, w0)) for a, b in cover)
-        bad = sorted((q for q, s in shares.items() if s > 0.01), key=lambda q: -shares[q])
+        bad = sorted((q for q, s in shares.items() if s > KFD_EVICTED), key=lambda q: -shares[q])
         self.w.instant(self.w.track(kp, "kfd telemetry"), _ns(self.t0), "kfd telemetry",
-                       {"file": p.name, "samples": lines, "gpu_processes": len(iv), "over_1pct_of_window": len(bad),
+                       {"file": p.name, "samples": lines, "gpu_processes": len(iv), "over_kfd_evicted_share": len(bad),
                         "window_sampled_s": round(sampled, 1), "window_s": round(w1 - w0, 1)})
         worst = f"; worst pid {bad[0]} {shares[bad[0]]:.1%}" if bad else ""
         self.sources[f"kfd evictions {n.tag}"] = (f"{p.name}: {lines:,} samples, {len(iv)} GPU processes in range, "
                                                   f"window sampled {sampled:,.0f} of {w1 - w0:,.0f} s, "
-                                                  f"{len(bad)} evicted > 1% of the window{worst}"
+                                                  f"{len(bad)} evicted > {KFD_EVICTED:.0%} of the window{worst}"
                                                   + (f"; {len(ticks)} tick lines (on-change rows)" if ticks else ""))
 
     @staticmethod
