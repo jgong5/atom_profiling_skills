@@ -180,6 +180,27 @@ def test_hook_selftest_records_why_a_target_is_missing():
     assert p.returncode == 0 and "SELFTEST PASS" in p.stdout, p.stdout[-3000:] + p.stderr[-2000:]
 
 
+_LATE_BG = '''
+import runpy, sys, threading, time
+run = threading.Thread.run
+def late(self):
+    if self.name == "toy-bg":
+        time.sleep(0.5)  # scheduled late, as on a loaded host
+    run(self)
+threading.Thread.run = late
+sys.argv = [sys.argv[1], "--selftest"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def test_hook_selftest_arms_after_its_background_thread_is_inside():
+    # the self-test expects toy-bg's bg_work call to begin unarmed; a thread that starts late must
+    # still be inside it before the main thread arms the hook
+    p = subprocess.run([sys.executable, "-I", "-c", _LATE_BG, str(SKILL / "runtime" / "atom_sysprof_spans.py")],
+                       capture_output=True, text=True, timeout=300, check=False)
+    assert p.returncode == 0 and "SELFTEST PASS" in p.stdout, p.stdout[-3000:] + p.stderr[-2000:]
+
+
 _ARG_TREE = '''
 def f_grammar(a):
     pass
