@@ -4,7 +4,7 @@
 
 """One node's sysprof dir (contract section 2) -> process records.
 
-Layout read here (the collector's, ``hostview/collector.py``)::
+Layout read here (the collector's, ``runtime/atom_sysprof_collector.py``)::
 
     procs.jsonl              one line per process: pid, ppid, role, title, host, first_seen,
                              key, stage, rank, start_ticks, start_boot_s, drain, threads_csv,

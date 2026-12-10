@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""gpuclk.py OUTDIR STOP_FILE [--with-pid PID]: each GPU's clocks, power and temperatures, 1 Hz, until STOP_FILE.
+"""gpuclk_sampler.py OUTDIR STOP_FILE [--with-pid PID]: each GPU's clocks, power and temperatures, 1 Hz, until STOP_FILE.
 
 The node sampler (atom_sysprof_node.py) starts it beside itself with the same OUTDIR and STOP
 file and the node sampler's pid: it stops on STOP_FILE or when that pid is gone. Host side,
@@ -36,6 +36,12 @@ import sys
 import time
 import traceback
 from pathlib import Path
+
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import daemon  # noqa: E402
 
 HEADER = "epoch,gpu,sclk_mhz,mclk_mhz,power_w,power_cap_w,temp_junction_c,temp_mem_c"
 MAP_HEADER = "gpu,card,kfd_node,kfd_gpu_id"
@@ -140,12 +146,6 @@ class Reader:
             self.fd = None
 
 
-def start_ticks(proc: Path, pid: int) -> str | None:
-    """Field 22 of /proc/<pid>/stat (start time): a pid reused by another process differs."""
-    s = read_text(proc / str(pid) / "stat")
-    return s[s.rindex(")") + 2 :].split()[19] if ")" in s else None
-
-
 def sample(readers, t: float, log) -> str:
     """One tick's rows: a line per GPU, every column read once."""
     lines = []
@@ -193,7 +193,7 @@ def run(a: argparse.Namespace, log) -> int:
     cards = ", ".join(f"{c}={p}" for p, c, _ in gpus)
     log.write(f"{time.time():.3f} start: {len(gpus)} GPUs ({cards}); missing: {', '.join(missing) or 'none'}; "
               f"pid {os.getpid()}\n")
-    watch = start_ticks(a.proc, a.with_pid) if a.with_pid else None
+    watch = daemon.start_ticks(a.with_pid, a.proc) if a.with_pid else None
     why, ticks, paused, wall_s, wall_max, cpu_s = "", 0, False, 0.0, 0.0, 0.0
     with open(a.out / f"gpuclk-{a.host}.csv", "a", buffering=1) as out:
         if out.tell() == 0:
@@ -201,9 +201,9 @@ def run(a: argparse.Namespace, log) -> int:
         due = time.monotonic()
         while True:
             w0, c0 = time.monotonic(), time.process_time()
-            if a.stop.exists():
+            if daemon.stop_file_seen(a.stop):
                 why = "STOP"
-            elif a.with_pid and (watch is None or start_ticks(a.proc, a.with_pid) != watch):
+            elif a.with_pid and (watch is None or daemon.start_ticks(a.with_pid, a.proc) != watch):
                 why = f"pid {a.with_pid} gone"
             if why:
                 break
@@ -217,7 +217,7 @@ def run(a: argparse.Namespace, log) -> int:
                 ticks += 1
                 wall = time.monotonic() - w0
                 wall_s, wall_max, cpu_s = wall_s + wall, max(wall_max, wall), cpu_s + time.process_time() - c0
-            due = max(due + a.every, time.monotonic())  # a slow tick does not pile up
+            due = daemon.next_due(due, a.every)
             time.sleep(max(due - time.monotonic(), 0.0))
     for _, rs in readers:
         for r in rs:

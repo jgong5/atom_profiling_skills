@@ -9,6 +9,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -350,7 +351,8 @@ def test_restart_appends_without_a_second_header(tmp_path, fake):
 
 def run_cli(tmp_path, fake, *extra, stop_after=None, term_after=None):
     out, stop = tmp_path / "out", tmp_path / "STOP"
-    argv = [sys.executable, "-I", str(RUNTIME / "atom_sysprof_node.py"), "--out", str(out), "--stop-file", str(stop),
+    rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"))
+    argv = [sys.executable, "-I", str(rt / "atom_sysprof_node.py"), "--out", str(out), "--stop-file", str(stop),
             "--host", "h1", "--proc", str(fake.proc), "--sys", str(fake.sys), "--every", "0.5", *extra]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if stop_after is not None:

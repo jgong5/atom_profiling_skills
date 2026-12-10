@@ -17,7 +17,7 @@ What it does
     No CPU pinning, no threads (one loop; PR_SET_PDEATHSIG needs a single thread).
   * A process is armed when its drain file spans-<host>-<pid>-<start_ticks>.bin (or
     the v1 name spans-<host>-<pid>.bin) appears in the spans dir
-    (hostview/attach/spans.py). Only those pids are read or sampled, and only
+    (atom_sysprof_spans.py, read through drain.py). Only those pids are read or sampled, and only
     once the pid is shown to be the file's writer: it started no later than the
     name's start_ticks and before the file's last clock anchor, and /proc/<pid>/fd
     shows it holding the file (an unreadable fd dir proves nothing: skipped).
@@ -66,6 +66,7 @@ second or so, possibly a torn last line or record):
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -73,10 +74,16 @@ import resource
 import select
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import time
+
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import daemon  # noqa: E402
+import drain  # noqa: E402
 
 try:
     import ctypes
@@ -84,16 +91,6 @@ try:
     _LIBC = ctypes.CDLL(None, use_errno=True)
 except (ImportError, OSError):  # a stripped image: taps then outlive a SIGKILLed collector
     _LIBC = None
-
-# Drain file (hostview/attach/spans.py, _drain_loop): b"ATSPANF1" + u32 base, then
-# chunks "HDR1" + base bytes (fixed header, JSON at HDR.size) and "REC1" + fixed
-# header + (lo, hi) + (hi - lo) records of rec_size bytes.
-DRAIN_MAGIC = b"ATSPANF1"
-HDR = struct.Struct(
-    "<8sIIIIqqqI"
-)  # magic, version, pid, rec_size, nrec, mono0, real0, boot0, json_len
-HDR_JSON_MAX = 60 * 1024
-DRAIN_ANY = re.compile(r"^spans-.+-\d+\.bin$")  # any host's drain file, either name
 
 DEFAULT_RATES = "pp_head=100,pp_stage=20,runner=20,pd_send=5,engine_core=50"
 UNKNOWN_ROLE_HZ = 5.0  # a role --rates does not name ("default=<hz>" overrides)
@@ -143,19 +140,6 @@ def role_rank(role: str) -> int:
     return ROLE_ORDER.index(role) if role in ROLE_ORDER else len(ROLE_ORDER)
 
 
-def parse_drain_name(name: str, host: str) -> tuple[int, int | None] | None:
-    """spans-<host>-<pid>-<start_ticks>.bin -> (pid, start_ticks); the v1 name
-    spans-<host>-<pid>.bin -> (pid, None); None for another host's file or another
-    name. Parsed against the known host: a host name may itself end in -<digits>."""
-    pre = f"spans-{host}-"
-    if not (name.startswith(pre) and name.endswith(".bin")):
-        return None
-    parts = name[len(pre) : -len(".bin")].split("-")
-    if len(parts) > 2 or not all(x.isdigit() for x in parts):
-        return None
-    return int(parts[0]), int(parts[1]) if len(parts) == 2 else None
-
-
 def infer_role(title: str) -> dict:
     for pat, role, what in TITLE_ROLES:
         m = pat.search(title)
@@ -192,41 +176,17 @@ def read_cmdline(pid: int) -> str:
 
 
 def read_drain_header(path: str):
-    """The last complete HDR1 chunk of a drain file: (fixed header tuple, meta dict),
+    """The last readable header of a drain file's last life: (fixed header tuple, meta dict),
     or None before the writer's first drain round."""
     with open(path, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        head = f.read(12)
-        if len(head) < 12:
+        fd, st = f.fileno(), {"corrupt": []}
+        lives = drain.scan(fd, os.fstat(fd).st_size, st)
+        if not lives:
+            if st["corrupt"]:
+                raise ValueError(st["corrupt"][0])
             return None
-        if head[:8] != DRAIN_MAGIC:
-            raise ValueError("not a sysprof drain file")
-        base = struct.unpack_from("<I", head, 8)[0]
-        pos, last = 12, None
-        while pos + 4 <= size:
-            f.seek(pos)
-            tag = f.read(4)
-            if tag == b"HDR1":
-                if pos + 4 + base > size:
-                    break  # being written
-                last, pos = pos + 4, pos + 4 + base
-            elif tag == b"REC1":
-                fixed = f.read(HDR.size + 16)
-                if len(fixed) < HDR.size + 16:
-                    break
-                lo, hi = struct.unpack_from("<qq", fixed, HDR.size)
-                pos += 4 + HDR.size + 16 + (hi - lo) * HDR.unpack_from(fixed)[3]
-            else:
-                break  # a chunk this reader does not know: keep what came before
-        if last is None:
-            return None
-        f.seek(last)
-        blob = f.read(min(base, HDR.size + HDR_JSON_MAX))
-    fixed = HDR.unpack_from(blob)
-    n = fixed[-1]
-    text = blob[HDR.size : HDR.size + n] if 0 < n <= HDR_JSON_MAX else blob[HDR.size :]
-    meta, _ = json.JSONDecoder().raw_decode(text.decode("utf-8", "replace"))
-    return fixed, meta
+        meta, fixed, _ = drain.read_header(fd, lives[-1])
+    return None if meta is None else (fixed, meta)
 
 
 def holds_file(pid: int, path: str) -> bool | None:
@@ -489,7 +449,7 @@ class Collector:
                          "austin_started": 0, "max_concurrent_austin": 0, "cpu_late_s": 0.0}
         self.austin_cpu_s = self.tap_cpu_s = 0.0
         self.sched: dict = {}
-        self.signal_name: str | None = None
+        self.signals: list[str] = []
         self.stopping = False
         self.start_epoch = time.time()
         self.start_mono = time.monotonic()
@@ -511,18 +471,6 @@ class Collector:
         if missing:
             self.sched["austin_disabled"] = f"missing: {missing}"
         return not missing
-
-    def _lower_priority(self) -> None:
-        try:
-            os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
-            self.sched["policy"] = "SCHED_IDLE"
-        except (OSError, AttributeError) as e:
-            self.sched["policy_error"] = str(e)
-        try:
-            os.setpriority(os.PRIO_PROCESS, 0, 19)
-        except OSError as e:
-            self.sched["nice_error"] = str(e)
-        self.sched["nice"] = os.getpriority(os.PRIO_PROCESS, 0)
 
     def _raise_nofile(self) -> None:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -576,9 +524,9 @@ class Collector:
             return
         found = []
         for n in names:
-            if (got := parse_drain_name(n, self.host)) is not None:
+            if (got := drain.parse_drain_name(n, self.host)) is not None:
                 found.append((got[0], n, got[1]))
-            elif DRAIN_ANY.match(n) and n not in self.skipped:
+            elif fnmatch.fnmatchcase(n, drain.DRAIN_GLOB) and n not in self.skipped:
                 self.skip(n, os.path.join(self.spans_dir, n), f"not a drain file of host {self.host}", mono)
         for pid, name, life in sorted(found):  # parents (lower pids) first: a runner finds its stage
             path = os.path.join(self.spans_dir, name)
@@ -588,8 +536,8 @@ class Collector:
                 if p.alive or mono < p.recheck_at or life is not None:
                     continue  # a new name's pid, once reused, writes another file
                 p.recheck_at = mono + 5
-                fl = read_stat(pid)  # its writer exited: has the pid come back (reuse)?
-                if fl is None or int(fl[19]) == p.start_ticks:
+                life_now = daemon.start_ticks(pid)  # its writer exited: has the pid come back (reuse)?
+                if life_now is None or life_now == p.start_ticks:
                     continue
             if name in self.skipped:
                 sk = self.skipped[name]
@@ -687,8 +635,7 @@ class Collector:
             self._start_tap(self.procs[key], now, mono)
 
     def _start_tap(self, p: Proc, now: float, mono: float) -> None:
-        fl = read_stat(p.pid)
-        if not p.alive or fl is None or int(fl[19]) != p.start_ticks:
+        if not p.alive or daemon.start_ticks(p.pid) != p.start_ticks:
             p.austin["status"] = "target exited before a slot"
             return
         cmd = [sys.executable, "-I", self.a.tap, p.mojo, "--", self.a.austin, *AUSTIN_ARGS,
@@ -796,50 +743,32 @@ class Collector:
             "awaiting_header": sorted(self.awaiting),
             "errors": self.errors, "errors_dropped": self.errors_dropped,
         }
-        path = os.path.join(self.out, "collector.json")
         try:
-            with open(path + ".tmp", "w") as f:
-                json.dump(doc, f, indent=1)
-            os.replace(path + ".tmp", path)
+            daemon.write_json(os.path.join(self.out, "collector.json"), doc)
         except OSError as e:
             self.error(f"collector.json: {e}")
 
     # -- main loop ---------------------------------------------------------
-    def _on_signal(self, signum, _frame) -> None:
-        if self.signal_name is None:
-            self.signal_name = signal.Signals(signum).name
-
-    def _stop_file_seen(self) -> bool:
-        """The stop file, from a listing of its dir. Opening a dir revalidates it on NFS
-        (close-to-open), while a bare stat may trust a cached "no such file" for up to
-        acdirmax (60 s) after another client created it (the driver's host does)."""
-        d, base = os.path.split(os.path.abspath(self.a.stop_file))
-        try:
-            return base in os.listdir(d)
-        except OSError:
-            return os.path.exists(self.a.stop_file)
-
     def _stop_reason(self, mono: float) -> str | None:
-        if self.signal_name:
-            return f"signal {self.signal_name}"
+        if self.signals:
+            return f"signal {self.signals[0]}"
         if self.a.stop_file and mono >= self.next_stop_check:
             self.next_stop_check = mono + 0.5
-            if self._stop_file_seen():
+            if daemon.stop_file_seen(self.a.stop_file):
                 return "stop-file"
         if self.a.duration and mono - self.start_mono >= self.a.duration:
             return "duration"
         return None
 
     def run(self) -> int:
-        self._lower_priority()
+        self.sched.update(daemon.lower_priority())
         self._raise_nofile()
         self._open_outputs()
         rfd, wfd = os.pipe()
         os.set_blocking(rfd, False)
         os.set_blocking(wfd, False)
         signal.set_wakeup_fd(wfd)
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, self._on_signal)
+        self.signals = daemon.stop_signals()
         signal.signal(signal.SIGHUP, signal.SIG_IGN)  # a closing exec session is not a stop
         self.event("start", pid=os.getpid(), host=self.host, spans_dir=self.spans_dir, sched=self.sched)
         self.snapshot()
@@ -860,7 +789,7 @@ class Collector:
                 self.sample_cpu(now, mono)
                 late = mono - next_cpu
                 self.counters["cpu_late_s"] = round(max(self.counters["cpu_late_s"], late), 3)
-                next_cpu = next_cpu + period if late < period else mono + period
+                next_cpu = daemon.next_due(next_cpu, period)
             self.reap_taps(now, mono)
             self.schedule_austin(now, mono)
             if mono >= next_snap:

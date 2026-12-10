@@ -28,6 +28,12 @@ import subprocess
 import sys
 import time
 
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import daemon  # noqa: E402
+
 BOOT = time.CLOCK_BOOTTIME
 FLUSH_NS = 500_000_000  # FLUSH_S = 0.5: stream bytes and index entries held at most this long
 FLUSH_BYTES = 1 << 20
@@ -52,14 +58,6 @@ def write_all(fd, data):
         view = view[os.write(fd, view) :]
 
 
-def write_end(out, end):
-    """OUT.mojo.end.json, whole or not at all."""
-    tmp = out + ".end.json.tmp"
-    with open(tmp, "w") as f:
-        json.dump(end, f)
-    os.replace(tmp, out + ".end.json")
-
-
 def main():
     out = sys.argv[1]
     cmd = sys.argv[sys.argv.index("--") + 1 :]
@@ -82,7 +80,7 @@ def main():
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr)
     except OSError as e:
-        write_end(out, {"rc": None, "error": f"spawn: {e}"})
+        daemon.write_json(out + ".end.json", {"rc": None, "error": f"spawn: {e}"})
         return 127
     if early:
         proc.send_signal(early[0])
@@ -131,7 +129,7 @@ def main():
     if error is not None:
         end["error"] = error
     try:
-        write_end(out, end)
+        daemon.write_json(out + ".end.json", end)
     except OSError:
         pass  # the collector then counts no cost for this tap
     return rc

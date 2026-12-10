@@ -4,9 +4,9 @@
 
 """The span drain file: its format, the hook's chunk writer and the reader's scan.
 
-Stdlib only; the hook (atom_sysprof_spans.py) writes through it and the decoder and
-the host view's node-directory reader read through it. A file is one or more lives,
-each b"ATSPANF1" + u32 base, then chunks appended whole or not at all:
+Stdlib only; the hook (atom_sysprof_spans.py) writes through it and the decoder, the
+collector and the host view's node-directory reader read through it. A file is one or
+more lives, each b"ATSPANF1" + u32 base, then chunks appended whole or not at all:
 b"HDR1" + the ring's first `base` bytes (fixed header, JSON meta, thread table) when
 they change, and b"REC1" + the fixed header + i64 lo, hi + records [lo, hi).
 """
@@ -34,8 +34,21 @@ def drain_name(host: str, pid: int, start_ticks: int) -> str:
     """The drain file of one process life: spans-<host>-<pid>-<start_ticks>.bin.
     start_ticks (/proc/<pid>/stat field 22) differs for a pid's next life, so a reused
     pid never appends to an old life's file (v1 files, spans-<host>-<pid>.bin, could
-    hold several lives: decode() reads one). Readers parse it against the known host;"""
+    hold several lives: decode() reads one). parse_drain_name() reads it back."""
     return f"spans-{host}-{pid}-{start_ticks}.bin"
+
+
+def parse_drain_name(name: str, host: str) -> tuple[int, int | None] | None:
+    """spans-<host>-<pid>-<start_ticks>.bin -> (pid, start_ticks); the v1 name
+    spans-<host>-<pid>.bin -> (pid, None); None for another host's file or another
+    name. Parsed against the known host: a host name may itself end in -<digits>."""
+    pre = f"spans-{host}-"
+    if not (name.startswith(pre) and name.endswith(".bin")):
+        return None
+    parts = name[len(pre) : -len(".bin")].split("-")
+    if len(parts) > 2 or not all(x.isdigit() for x in parts):
+        return None
+    return int(parts[0]), int(parts[1]) if len(parts) == 2 else None
 
 
 def _append(fd: int, buf: bytes, good: int) -> int:

@@ -9,6 +9,7 @@ import gzip
 import http.server
 import importlib.util
 import json
+import shutil
 import signal
 import socket
 import subprocess
@@ -145,7 +146,8 @@ def scraper(tmp_path, targets, *extra, stop_after=None, term_after=None):
     tel = tmp_path / "telemetry"
     tel.mkdir(exist_ok=True)
     (tel / "targets.json").write_text(json.dumps(targets))
-    argv = [sys.executable, "-I", str(RUNTIME / "atom_sysprof_metrics.py"), "--out", str(tel / "scrape.jsonl"),
+    rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+    argv = [sys.executable, "-I", str(rt / "atom_sysprof_metrics.py"), "--out", str(tel / "scrape.jsonl"),
             "--stop-file", str(tmp_path / "STOP"), "--targets", str(tel / "targets.json"), "--interval", "0.3",
             "--timeout", "2", *extra]
     t0 = time.time()

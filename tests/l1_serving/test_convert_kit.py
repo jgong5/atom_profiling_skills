@@ -213,11 +213,10 @@ def test_the_scrape_rewrite_streams_and_decodes_only_the_cut(tmp_path, monkeypat
 
 
 def test_the_keep_list_comes_with_the_package(tmp_path):
-    """The package's copy of the scraper is the runtime's, and a package copied away from runtime/ still has it."""
-    runtime, package = SKILL / "runtime" / "atom_sysprof_metrics.py", SKILL / "hostview/sampling/scrape.py"
-    assert runtime.read_bytes() == package.read_bytes()  # the harness deploys runtime/, convert-kit imports the package
-    away = tmp_path / "elsewhere" / "skills" / "l1-serving"  # the repository's layout, without runtime/
-    shutil.copytree(SKILL / "hostview", away / "hostview", ignore=shutil.ignore_patterns("__pycache__"))
+    """convert-kit's keep-list is the runtime's scraper, found beside a package copied away."""
+    away = tmp_path / "elsewhere" / "skills" / "l1-serving"  # the repository's layout
+    for d in ("hostview", "runtime"):
+        shutil.copytree(SKILL / d, away / d, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(SKILL.parents[1] / "shared", tmp_path / "elsewhere" / "shared",
                     ignore=shutil.ignore_patterns("__pycache__"))
     code = ("import sys; sys.path.insert(0, sys.argv[1]); from hostview import convert; m = convert.keep_list(); "

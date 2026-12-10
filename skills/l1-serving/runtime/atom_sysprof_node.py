@@ -43,17 +43,21 @@ atom/utils set_process_title; --title-prefix, default $ATOM_PROCESS_NAME_PREFIX 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import resource
-import signal
 import socket
 import subprocess
 import sys
 import time
 import traceback
 from pathlib import Path
+
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import daemon  # noqa: E402
 
 SCHEMA = "atom.sysprof.node/1"
 VM_KEYS = (
@@ -385,14 +389,6 @@ class Sampler:
 
 
 # -- the process ---------------------------------------------------------------------------
-def stop_file_seen(path: Path) -> bool:
-    """From a listing of its dir: on NFS a bare stat may trust a cached 'no such file' for a minute."""
-    try:
-        return path.name in os.listdir(path.parent)
-    except OSError:
-        return path.exists()
-
-
 def identity() -> dict:
     out: dict = {"uid": os.getuid(), "euid": os.geteuid()}
     try:
@@ -407,12 +403,6 @@ def identity() -> dict:
     except OSError:
         out["pid_ns_inode"], out["pid_ns"] = None, "unknown"
     return out
-
-
-def write_json(path: Path, data: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
-    os.replace(tmp, path)
 
 
 def start_gpuclk(a: argparse.Namespace) -> tuple[subprocess.Popen | None, object]:
@@ -472,14 +462,8 @@ def run(a: argparse.Namespace) -> int:
                   "python": sys.version.split()[0], "proc": str(a.proc), "sys": str(a.sys), "every_s": a.every,
                   "watch": {"title_prefix": a.title_prefix, "regex": a.watch}, "status": "running",
                   "start_epoch": round(time.time(), 3), **identity()}
-    try:
-        os.setpriority(os.PRIO_PROCESS, 0, 19)
-    except OSError as e:
-        info["nice_error"] = str(e)
-    info["nice"] = os.getpriority(os.PRIO_PROCESS, 0)
-    got: list[str] = []
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda s, _f: got.append(signal.Signals(s).name))
+    info.update(daemon.lower_priority(idle=False))
+    got = daemon.stop_signals()
     s = Sampler(a.out, a.host, a.proc, a.sys, a.title_prefix, a.watch or None)
     s.open()
     acct = Account(a.every)
@@ -488,7 +472,7 @@ def run(a: argparse.Namespace) -> int:
     def status(**final) -> None:
         info.update(acct.fields(), rows=s.rows, errors=s.errors, nic=s.nic_info, gpus=sorted(set(s.cards.values())),
                     gpu_pauses=s.gpu_pauses, kfd=s.kfd_state or "read", now_epoch=round(time.time(), 3), **final)
-        write_json(status_path, info)
+        daemon.write_json(status_path, info)
 
     reason = None
     t_start = due = next_status = time.monotonic()
@@ -496,7 +480,7 @@ def run(a: argparse.Namespace) -> int:
         while True:
             if got:
                 reason = f"signal {got[0]}"
-            elif stop_file_seen(a.stop_file):
+            elif daemon.stop_file_seen(a.stop_file):
                 reason = "stop-file"
             elif a.duration and time.monotonic() - t_start >= a.duration:
                 reason = "duration"
@@ -508,7 +492,7 @@ def run(a: argparse.Namespace) -> int:
             if m0 >= next_status:
                 status()
                 next_status = m0 + STATUS_EVERY_S
-            due = max(due + a.every, time.monotonic())  # a slow tick does not pile up
+            due = daemon.next_due(due, a.every)
             time.sleep(max(due - time.monotonic(), 0.0))
     except Exception:  # noqa: BLE001 - the status file keeps why
         info["traceback"] = traceback.format_exc()

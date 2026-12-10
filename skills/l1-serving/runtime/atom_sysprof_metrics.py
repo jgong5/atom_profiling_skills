@@ -39,12 +39,17 @@ import math
 import os
 import re
 import shutil
-import signal
 import sys
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+_runtime = os.path.dirname(os.path.abspath(__file__))
+if _runtime not in sys.path:
+    sys.path.insert(0, _runtime)
+
+import daemon  # noqa: E402
 
 KEEP_VERSION = "atom.sysprof.keep/1"
 KINDS = ("atom", "router", "mooncake")
@@ -159,34 +164,6 @@ def gzip_into(path: Path) -> str:
     return f"gzipped to {gz.name}"
 
 
-def write_json(path: Path, data: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1) + "\n")
-    os.replace(tmp, path)
-
-
-def lower_priority() -> str:
-    out = []
-    try:
-        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
-        out.append("SCHED_IDLE")
-    except (OSError, AttributeError) as e:
-        out.append(f"policy unchanged ({e})")
-    try:
-        os.setpriority(os.PRIO_PROCESS, 0, 19)
-    except OSError as e:
-        out.append(f"nice unchanged ({e})")
-    return f"{', '.join(out)}, nice {os.getpriority(os.PRIO_PROCESS, 0)}"
-
-
-def stop_file_seen(path: Path) -> bool:
-    """From a listing of its dir: on NFS a bare stat may trust a cached 'no such file' for a minute."""
-    try:
-        return path.name in os.listdir(path.parent)
-    except OSError:
-        return path.exists()
-
-
 def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
     active = {n: tg for n, tg in targets.items() if tg["kind"] != "mooncake" or a.mooncake}
     listed = {}
@@ -195,15 +172,14 @@ def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
         if n not in active:
             listed[n]["note"] = "kind mooncake is off by default (--mooncake): a third-party endpoint"
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    write_json(a.out.parent / "targets.json", listed)
+    daemon.write_json(a.out.parent / "targets.json", listed)
     if not active:
         log("no target to scrape")
         return 2
-    got: list[str] = []
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda s, _f: got.append(signal.Signals(s).name))
+    got = daemon.stop_signals()
     kinds = ", ".join(n + "=" + tg["kind"] for n, tg in active.items())
-    log(f"start: {len(active)} targets ({kinds}), every {a.interval:g} s, {lower_priority()}, pid {os.getpid()}")
+    sched = ", ".join(f"{k} {v}" for k, v in daemon.lower_priority().items())
+    log(f"start: {len(active)} targets ({kinds}), every {a.interval:g} s, {sched}, pid {os.getpid()}")
     ok, errors, streak = dict.fromkeys(active, 0), dict.fromkeys(active, 0), dict.fromkeys(active, 0)
     rounds, why, t_start = 0, "", time.monotonic()
     due = t_start
@@ -211,7 +187,7 @@ def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
         while True:
             if got:
                 why = f"signal {got[0]}"
-            elif stop_file_seen(a.stop_file):
+            elif daemon.stop_file_seen(a.stop_file):
                 why = "stop-file"
             elif a.duration and time.monotonic() - t_start >= a.duration:
                 why = "duration"
@@ -231,10 +207,10 @@ def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
                     ok[name], streak[name] = ok[name] + 1, 0
             out.flush()
             rounds += 1
-            due = max(due + a.interval, time.monotonic() + min(1.0, a.interval))  # a slow round does not pile up
+            due = daemon.next_due(due, a.interval, min(1.0, a.interval))
             while not got and time.monotonic() < due:
                 time.sleep(min(0.25, max(due - time.monotonic(), 0.0)))
-                if stop_file_seen(a.stop_file):
+                if daemon.stop_file_seen(a.stop_file):
                     break
     done = "kept as .jsonl (--no-gzip)" if a.no_gzip else gzip_into(a.out)
     per = ", ".join(f"{n} {ok[n]} ok / {errors[n]} failed" for n in active)

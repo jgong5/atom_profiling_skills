@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""runtime/atom_sysprof_collector.py run from an installed runtime dir: it arms the writer of a drain file and stops
+on its stop file."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUNTIME = Path(__file__).resolve().parents[2] / "skills" / "l1-serving" / "runtime"
+sys.path.insert(0, str(RUNTIME))
+import drain  # noqa: E402
+
+
+def test_collector_arms_the_drain_writer_and_stops_on_its_stop_file(tmp_path):
+    rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"))
+    nd, pid = tmp_path / "node", os.getpid()
+    (nd / "spans").mkdir(parents=True)
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        life = int(f.read().rsplit(b")", 1)[1].split()[19])
+    meta = json.dumps({"role": "runner", "rank": 3, "title": "ATOM::TP3"}).encode()
+    ring = bytearray(drain.BASE)
+    drain.HDR.pack_into(ring, 0, drain.HDR_MAGIC, 1, pid, drain.REC.size, 1024, 0, 0,
+                        time.clock_gettime_ns(time.CLOCK_BOOTTIME), len(meta))
+    ring[drain.HDR.size : drain.HDR.size + len(meta)] = meta
+    (nd / "spans" / "spans-h2-1-1.bin").write_bytes(b"")  # another host's
+    fd = os.open(nd / "spans" / drain.drain_name("h1", pid, life), os.O_RDWR | os.O_CREAT)  # held: this is the writer
+    p = None
+    try:
+        drain.write_header(fd, ring, drain.write_block(fd))
+        p = subprocess.Popen([sys.executable, "-I", str(rt / "atom_sysprof_collector.py"), "--out", str(nd),
+                              "--host", "h1", "--stop-file", str(nd / "STOP"), "--stop-timeout", "5"],
+                             stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 30
+        while not (nd / "procs.jsonl").exists() or not (nd / "procs.jsonl").stat().st_size:
+            assert p.poll() is None, p.communicate()[1]
+            assert time.monotonic() < deadline, "the collector armed nothing"
+            time.sleep(0.2)
+        (nd / "STOP").touch()
+        assert p.wait(timeout=30) == 0, p.communicate()[1]
+    finally:
+        os.close(fd)
+        if p is not None and p.poll() is None:
+            p.kill()
+    rec = json.loads((nd / "procs.jsonl").read_text())
+    assert (rec["pid"], rec["role"], rec["rank"], rec["title"], rec["start_ticks"]) == (pid, "runner", 3, "ATOM::TP3",
+                                                                                        life)
+    cj = json.loads((nd / "collector.json").read_text())
+    assert (cj["status"], cj["stop_reason"], cj["sched"]["nice"]) == ("stopped", "stop-file", 19)
+    assert cj["skipped"] == {"spans-h2-1-1.bin": "not a drain file of host h1"}

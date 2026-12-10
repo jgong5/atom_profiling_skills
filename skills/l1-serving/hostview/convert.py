@@ -21,7 +21,7 @@ The raw streams are symlinked, never copied (``cp -rL RUN`` makes a copy that ho
   telemetry/scrape.jsonl[.gz]    the same files; with --cut or --keep one rewritten scrape.jsonl.gz: the records of
                                  [the kit window's start + A - pad, its start + B + pad] ('window': the whole window
                                  +- pad) and, with --keep, only the series the skill's scraper keeps (its keep-list
-                                 from the package's copy, sampling/scrape.py). Streamed a line at a time: a record
+                                 from runtime/atom_sysprof_metrics.py). Streamed a line at a time: a record
                                  outside the cut is skipped by its stamp, never decoded
   the scrape's target names      telemetry/targets.json: prefill and the router on P, decode<i> on D<i>, store<k> on
                                  P (kind mooncake), each with keep 'kit' (an absent series may be one the kit's
@@ -73,11 +73,11 @@ def parse_cut(text: str | None) -> tuple[float, float] | str | None:
 
 
 def keep_list():
-    """The skill scraper's module, its keep() and KEEP_VERSION: the package's copy (sampling/scrape.py, the same
-    bytes as runtime/atom_sysprof_metrics.py), found wherever the package is."""
-    from hostview.sampling import scrape
+    """The skill scraper's module, its keep() and KEEP_VERSION: runtime/atom_sysprof_metrics.py, on the path the
+    package sets."""
+    import atom_sysprof_metrics
 
-    return scrape
+    return atom_sysprof_metrics
 
 
 def _link(dst: Path, src: Path) -> None:
