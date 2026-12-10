@@ -63,8 +63,7 @@ def _cells(tp, min_intervals: int) -> list[dict]:
 
 
 def decode_config(run: str | None, node: str) -> dict | None:
-    """Decode node D<i>-*'s launch config from its launch argv (the run's RunSource: a skill run's launch snapshot of
-    decode<i>, a kit run's d<i>/env.txt ARGS line): {key: the flag's value as launched, "on" for a flag without one,
+    """Decode node D<i>-*'s launch config from its launch argv (the run's launch snapshot of decode<i>): {key: the flag's value as launched, "on" for a flag without one,
     DEFAULTS or None when absent} per CONFIG key; None without the argv."""
     from hostview.runsrc import open_run
 

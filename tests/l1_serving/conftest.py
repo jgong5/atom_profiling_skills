@@ -12,15 +12,6 @@ sys.path[:0] = [str(ROOT / "skills" / "l1-serving"), str(ROOT / "shared")]
 
 
 @pytest.fixture
-def kit_run(tmp_path, monkeypatch):
-    """The synthetic kit-layout run of kitrun_fixture: (run dir, point)."""
-    import kitrun_fixture
-
-    monkeypatch.delenv("ATOM_SYSPROF_OVERLAY", raising=False)
-    return kitrun_fixture.build(tmp_path / "runs"), kitrun_fixture.POINT
-
-
-@pytest.fixture
 def sp():
     """The host view's modules (sp.load(name) imports one of them); check and catalog loaded."""
     return types.SimpleNamespace(

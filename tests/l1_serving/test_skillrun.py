@@ -29,7 +29,7 @@ def test_open_run_picks_the_source(skill_run, tmp_path):
     from hostview.runsrc import SkillRun, open_run
 
     assert isinstance(open_run(skill_run), SkillRun)
-    with pytest.raises(ValueError, match="neither run.json"):
+    with pytest.raises(ValueError, match="no run.json"):
         open_run(tmp_path)
     bad = tmp_path / "bad"
     bad.mkdir()

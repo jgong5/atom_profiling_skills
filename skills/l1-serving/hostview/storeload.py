@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Store-load path per request, from the producer's log (``RunSource.log``, stdlib only).
+"""Store-load path per request, from the producer's log (``SkillRun.log``, stdlib only).
 
 The trace's spans cannot see a load from its queueing at the head to its data being
 ready on a stage: no span covers a load thread's whole load, and the head's dispatch
@@ -78,8 +78,7 @@ SLOT_WAIT_BINS_MS = (
 
 
 def point_window(run: Path, point: str) -> tuple[float, float]:
-    """A point's window (epoch s) through the run's source: a skill run's sysprof-point.json, a kit run's
-    point.json."""
+    """A point's window (epoch s) through the run's source (its sysprof-point.json)."""
     from hostview.runsrc import open_run
 
     return open_run(run).window(point)
@@ -327,8 +326,7 @@ def write_summary(w, parent: int, ts_ns: int, s: dict) -> None:
 
 
 def analyze(run: Path, t0: float, t1: float, threads: int | None = None, point: str | None = None) -> dict:
-    """summarize() of the run's producer log (its RunSource: a kit run's p/server.log, a skill run's prefill log
-    over ``point``) over [t0, t1]."""
+    """summarize() of the run's prefill log over ``point`` (SkillRun.log) over [t0, t1]."""
     from hostview.runsrc import open_run
 
     return analyze_log(open_run(run).log("prefill", point), t0, t1, threads)
@@ -403,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("run", type=Path)
     ap.add_argument(
-        "--point", help="the run's point (RUN/points/<P>: its window, sysprof-point.json or a kit's point.json)"
+        "--point", help="the run's point (RUN/points/<P>: its window, sysprof-point.json)"
     )
     ap.add_argument("--window-from", type=float)
     ap.add_argument("--window-to", type=float)

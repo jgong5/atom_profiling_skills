@@ -44,22 +44,3 @@ cl AS (
 )
 SELECT thread, tid, sum(value * dur) / sum(dur) AS cores_mean FROM cl WHERE dur > 0
 GROUP BY thread, tid ORDER BY cores_mean DESC;
-
--- The kit's CPU-layout probe's hot threads (>= 5% of a core in a 30 s probe):
--- one row per thread and probe, from the process-scoped probe tracks named
--- 'thread <comm> (<tid>)' (one slice per probe).
-CREATE PERFETTO TABLE atom_probe_thread(
-  process STRING, thread STRING, at_s DOUBLE, cpu_pct DOUBLE, utime_pct DOUBLE, stime_pct DOUBLE,
-  runq_ms_per_s DOUBLE, state STRING, affinity STRING
-) AS
-SELECT p.name AS process, substr(t.name, 8) AS thread,
-  (s.ts - (SELECT ts FROM atom_window)) / 1e9 AS at_s,
-  EXTRACT_ARG(s.arg_set_id, 'debug.cpu_pct') AS cpu_pct,
-  EXTRACT_ARG(s.arg_set_id, 'debug.utime_pct') AS utime_pct,
-  EXTRACT_ARG(s.arg_set_id, 'debug.stime_pct') AS stime_pct,
-  EXTRACT_ARG(s.arg_set_id, 'debug.runq_ms_per_s') AS runq_ms_per_s,
-  EXTRACT_ARG(s.arg_set_id, 'debug.state') AS state,
-  EXTRACT_ARG(s.arg_set_id, 'debug.affinity') AS affinity
-FROM slice s JOIN process_track t ON s.track_id = t.id JOIN process p USING (upid)
-WHERE t.name GLOB 'thread *' AND t.name NOT GLOB 'thread probe*'
-ORDER BY cpu_pct DESC;

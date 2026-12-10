@@ -147,7 +147,7 @@ def test_phase_ranges_are_read_from_the_head_of_a_large_export(tmp_path):
 
 
 def test_event_loop_overhead_with_a_thousands_separator():
-    from hostview.legacy.kit_run import _rh_aiperf_log
+    from hostview.export.importer import _rh_aiperf_log
 
     t = sf.W0 + 1.5
     late, errs, ev, last, n = _rh_aiperf_log(

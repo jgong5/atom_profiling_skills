@@ -2,73 +2,44 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Import a run directory into one run-level Perfetto trace.
+"""Import one point of a run directory (``runsrc.SkillRun``) into one run-level Perfetto trace.
 
-Every input is read through the run's RunSource (``runsrc.open_run``): ``KitRun`` for a perf-kit run, ``SkillRun``
-for the skill's run-directory contract. A skill run's streams are the kit's file names; what differs is said below
-and in ``RunImporter``. Sources of a kit run (all optional except sweep.json and the point's point.json):
+Every stream is shifted onto the reference clock by its host's clock offset. Sources, all optional:
 - ``telemetry/sched-<host>.csv`` / ``procinfo-<host>.csv``: per-process CPU,
   run-queue wait and thread count at 1 Hz -> process counter tracks.
 - ``telemetry/{gpu,nic,mem}-<host>.csv``: node counters at 1 Hz.
-- ``telemetry/gpuclk-<host>.csv`` / ``gpumap-<host>.csv`` (the kit add-on's gpuclk
-  sampler): each GPU's sclk, power, power cap and junction temperature at 1 Hz
-  on the node, and per PP stage on ``PP stage <k> GPU (<pci>)``: the GPU its
-  runner holds (``kfdvram-<host>.csv`` pid -> KFD gpu_id -> gpumap's PCI
-  address) with that GPU's busy %. Runs before the sampler have neither.
-- ``telemetry/scrape.jsonl``: Prometheus samples every ~10 s -> engine tracks
-  (PP stage parts and loop parts, pd-send phases, scheduler queues, admission
-  stops and gate-closed seconds, deferred-free legs, decode steps, router
-  branches, Store masters). Series a kit's scrape whitelist dropped are absent.
-  The PP stages are the union of the pp-stage family's ``pp_rank`` (older:
-  ``stage``) labels and pd-send's ``pp_rank`` labels; without the pp-stage family
-  a stage carries the device timer's busy share (``gpu_forward_seconds``, compute
-  + upstream wait: an upper bound of compute, never 'device: compute share').
-  Decode steps: see 'A decode's steps' below. Failed requests carry ``error = 1``
-  on their slice.
-- ``points/<point>/cpu/threads-*.csv`` (kits with the CPU-layout probe, and their
-  convert-kit runs): a 30 s per-thread CPU probe of the producer's processes. Its
-  role registry names every process (stage, rank); its hot threads become probe slices.
-- ``<run>/sysprof/<host>/procs.jsonl`` (sysprof collector): the same registry.
-- GC pauses (``atom:gc_pause_seconds``): from the scrape when the keep-list
-  keeps them, else not measured (coverage gc-pause).
-- ``store_check_actual.{json,txt}`` / ``store_check.{json,txt}``: the Store's planned,
-  came-up and usable capacity (usable: the smallest per-rank pool x the ranks, since
-  a hit is the shortest per-rank prefix) -> an ``atom.store_capacity`` instant.
-- ``store-start.log`` / ``store-d<i>.log``: per Store node and NUMA node the memory
-  before the Store started (free, page cache, pinned, reserve, compaction, the owners'
-  autosize) -> one ``atom.store_start`` instant per node (``capacity.store_start_nodes``).
-- ``p/server.log`` ``[OFFLOAD-LOAD-PROF]`` lines: the Store-load path per request over
-  the point's window (``storeload.py``) -> one ``store load summary`` instant.
-- ``points/<point>/profile_export.jsonl`` (``aiperf.AiperfDir``, read once): aiperf per-request records ->
-  request lanes (request slice with a TTFT child; the session instance and its
-  parent, ``x_correlation_id`` / ``parent_correlation_id``, for ``atom.sessions``).
-- ``router/router.log``, the point's AIPerf log (``logs/aiperf.log``, else the console capture ``aiperf.log``;
-  its zone and phases per ``aiperf.py``), the records and the sched csv: router / client health per second
-  from the client's start
-  (``router_client_health``, ``atom.router``).
+- ``telemetry/gpuclk-<host>.csv`` / ``gpumap-<host>.csv`` (the gpuclk sampler): each GPU's sclk, power, power cap
+  and junction temperature at 1 Hz on the node, and per PP stage on ``PP stage <k> GPU (<pci>)``: the GPU its
+  runner holds (``kfdvram-<host>.csv`` pid -> KFD gpu_id -> gpumap's PCI address) with that GPU's busy %.
+- ``telemetry/scrape.jsonl[.gz]``: Prometheus samples every ~10 s -> engine tracks, one per row of
+  ``tracks.ENGINE_TRACKS`` (PP stage parts and loop parts, pd-send phases, scheduler queues, admission stops and
+  gate-closed seconds, deferred-free legs, decode steps, GC pauses, router branches, Store masters) and the few
+  that combine two series. The PP stages are the union of the pp-stage family's ``pp_rank`` labels and pd-send's
+  ``pp_rank`` labels; without the pp-stage family a stage carries the device timer's busy share
+  (``gpu_forward_seconds``, compute + upstream wait: an upper bound of compute, never 'device: compute share').
+  Failed requests carry ``error = 1`` on their slice. Error records count as rounds a target was down;
+  ``.jsonl.gz`` (one gzip member per stopped scraper) and ``.jsonl`` (a scraper killed after a resume) are both
+  read, a record in both once; targets map to nodes through ``telemetry/targets.json``, and a target it does not
+  list is said, not guessed.
+- ``sysprof/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
+- ``logs/<server>.log``: the producer's 'Scheduled prefill batch' passes, 'Gates closed' summaries,
+  ``[OFFLOAD-LOAD-PROF]`` (``storeload.py``: one ``store load summary`` instant) and ``[OFFLOAD-LOOKUP-STATS]``
+  (``atom.store_lookups``) lines; each decode's '[Cache Pool]' prefix-cache retention.
+- the point's AIPerf dir (``aiperf.AiperfDir``, read once): per-request records -> request lanes (request slice with
+  a TTFT child; the session instance and its parent, ``x_correlation_id`` / ``parent_correlation_id``, for
+  ``atom.sessions``).
+- the router's log, the point's AIPerf log (its zone and phases per ``aiperf.py``), the records and the sched csv:
+  router / client health per second from the client's start (``router_client_health``, ``atom.router``).
 - A decode's steps: ``atom:forward_steps_total`` (dp_rank 0 when labelled), else ATOM main's
-  ``atom:decode_batch_size_count{dp_rank="0"}`` (STEPS_STAND_IN), named by a 'decode steps source' instant, the
-  process label ``decode_steps=`` and the target's forward-steps coverage.
-- AgentX hand-off inputs (``atom.agentx``): producer computed / HBM-hit /
-  Store-hit tok/s, KV blocks held by finished requests, pd-send phase seconds
-  per stage, decode prompt / prefix-cached tok/s and finished requests (scrape);
-  each decode's prefix-cache retention from ``d<i>/server.log`` '[Cache Pool]'
-  lines; the producer's gate seconds from ``p/server.log`` 'Gates closed' when
-  the scrape whitelist dropped them.
+  ``atom:decode_batch_size_count{dp_rank="0"}`` (``tracks.STEPS_STAND_IN``), named by a 'decode steps source'
+  instant, the process label ``decode_steps=`` and the target's forward-steps coverage.
 
-A skill run adds (``RunImporter``): the 'profiling window' args from sysprof-point.json (``pointsum``), one
-``atom.launch`` instant per server, router and service (its launch snapshot; a server's node tag and its launch
-facts: seats, graph sizes and token budget with their sources, ``launchfacts``), one ``atom.clock`` instant per host
-with an offset, ``atom.coverage`` instants (``coverage``: what was measured and the status of what was not),
-``atom.store_lookups`` from ``[OFFLOAD-LOOKUP-STATS]`` (kit runs too, when the log has the line), every stream
-shifted by its host's clock offset, and on a host with several nodes the GPU tracks split per node and the NICs on
-a host-level process. Scrape error records count as rounds a target was down; ``.jsonl.gz`` (one gzip member per
-stopped scraper) and ``.jsonl`` (a scraper killed after a resume) are both read, a record in both once; targets map to
-nodes through ``telemetry/targets.json``, and a target it does not list is said, not guessed. A kit run gets the
-``atom.coverage`` instants too, its engine families with the kit's keep-list as a cause (``coverage.CAUSE_KIT``),
-and ``run_schema`` in ``atom.contract`` names the layout (kit | skill).
-KFD rows with ``#tick`` coverage lines (the skill's node sampler writes a row on change) count a delta across a gap
-the ticks cover; older CSVs keep the 5 s rule.
+Also the 'profiling window' args from sysprof-point.json (``pointsum``), one ``atom.launch`` instant per server,
+router and service (its launch snapshot; a server's node tag and its launch facts: seats, graph sizes and token
+budget with their sources, ``launchfacts``), one ``atom.clock`` instant per host with an offset, ``atom.coverage``
+instants (``coverage``: what was measured and the status of what was not), and on a host with several nodes the GPU
+tracks split per node and the NICs on a host-level process. KFD rows with ``#tick`` coverage lines (the node sampler
+writes a row on change) count a delta across a gap the ticks cover; older CSVs keep the 5 s rule.
 
 Processes are named as the sysprof contract names them ("EngineCore_PP0
 (head)", "EngineCore_PP3", "TP0 (stage 3)", "pd-send pp3", "EngineCore",
@@ -98,8 +69,9 @@ import launchfacts
 from hostview import CONTRACT
 from hostview import coverage as cov
 from hostview.aiperf import LOG, AiperfDir, Record
-from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, KitRun, Node, RunSource, open_run
-from hostview.trace.writer import TraceWriter, discard, node_pid
+from hostview.export.tracks import ENGINE_TRACKS
+from hostview.runsrc import LOG_ATOM, POINT_SCHEMA, Node, SkillRun
+from hostview.trace.writer import TraceWriter, node_pid
 
 S = 1_000_000_000
 _LABEL = re.compile(r'(\w+)="([^"]*)"')
@@ -112,16 +84,11 @@ _CACHE_POOL = re.compile(r"\[Cache Pool\s*\] used \d+ \(\d+%\), free \d+ \(\d+%\
 _GATE_SECS = re.compile(r"(\w+) ([\d.]+)s")
 _QUANTILE_HISTS = ("atom:pd_send_phase_seconds_bucket", "atom:pd_kv_transfer_seconds_bucket", "atom:request_queue_time_seconds_bucket")
 _PP_STAGE = ("atom:pp_stage_seconds_total", "atom:pp_stage_steps_total")  # the pp-stage family (ROCm/ATOM#4369)
+_FORWARD_STEPS = next(t for t in ENGINE_TRACKS if t.coverage == "forward-steps")  # its stand-in names its source
 _PASS = re.compile(r"Scheduled prefill batch: \d+ reqs, (\d+) new tokens")
 _LOOKUPS = re.compile(r"\[OFFLOAD-LOOKUP-STATS\] lookups=(\d+) uneven_lookups=(\d+) stranded_objects=(\d+)")
 KFD_TICK_GAP_S = 45.0  # tick lines further apart: the sampler stopped between them (it writes one every 30 s)
 _SMALL_PASS = 16320  # new tokens; a pass below it left the default 16,384 budget unfilled
-# pp_stage_seconds parts beyond the device / host ones the stage table reads.
-_LOOP_PARTS = ("util", "held", "meta", "idle", "connector", "rpc", "kv", "report")
-# ATOM main has no forward_steps_total; this counter stands in for it (exact on P/D decode targets)
-STEPS_STAND_IN = ('atom:decode_batch_size_count{dp_rank="0"} (stand-in for atom:forward_steps_total: decode batches '
-                  "with decode rows, mixed steps included; dp_rank is the flattened dp*pp+pp_rank index)")
-_PROBE_HOT_PCT = 5.0  # a probed thread at >= this % of a core gets its own probe track
 _USER_HZ = 100  # /proc/<pid>/stat start time unit when the collector does not say (clk_tck)
 _STAGE_GPU_MIB = 256  # a stage process's GPU: where it holds >= this much VRAM (a context alone is ~2 MiB)
 # gpuclk-<host>.csv column -> (track name, unit); the node's tracks are "gpu<i> <name> (<pci>)"
@@ -140,54 +107,6 @@ _CONTRACT_ROLE = {
 
 def _ns(t: float) -> int:
     return round(t * S)
-
-
-_STORE_TXT = re.compile(r"came up with ([\d,.]+) of ([\d,.]+) GiB planned; usable ([\d,.]+) GiB, set by pool (\d+) "
-                        r"\(([\d,.]+) of ([\d,.]+) GiB\)")
-_STORE_PLAN_TXT = re.compile(r"Store check: ([\d,.]+) GiB in all")
-
-
-def store_capacity(run: str | Path) -> dict:
-    """The run's Store capacity: planned / came-up / usable GiB and the limiting pool, from the kit's
-    store_check_actual.json (else its .txt line), the plan from store_check.json / .txt when no actual
-    check ran; {} when the run has neither (a run without a Store)."""
-    run = Path(run)
-    out: dict = {}
-    try:
-        a = json.loads((run / "store_check_actual.json").read_text())
-        o = a.get("owners") or {}
-        if o.get("planned"):
-            lim = o.get("limiting_pool")
-            pool = (o.get("pools") or {}).get(str(lim)) if lim is not None else None
-            if isinstance(pool, dict):  # {"have": GiB, "planned": GiB} as well as [have, planned]
-                pool = [pool.get("have"), pool.get("planned")]
-            out = {"planned_gib": float(o["planned"]), "have_gib": o.get("have"), "usable_gib": o.get("usable"),
-                   "limiting_pool": lim, "source": "store_check_actual.json"}
-            if pool:
-                out["limiting_pool_gib"], out["limiting_pool_planned_gib"] = pool[0], pool[1]
-    except (OSError, ValueError, AttributeError):
-        pass
-    if not out:
-        try:
-            m = _STORE_TXT.search((run / "store_check_actual.txt").read_text(errors="replace"))
-        except OSError:
-            m = None
-        if m:
-            f = [float(x.replace(",", "")) for x in m.groups()]
-            out = {"have_gib": f[0], "planned_gib": f[1], "usable_gib": f[2], "limiting_pool": int(f[3]),
-                   "limiting_pool_gib": f[4], "limiting_pool_planned_gib": f[5], "source": "store_check_actual.txt"}
-    if not out:
-        try:
-            out = {"planned_gib": float(json.loads((run / "store_check.json").read_text())["store_gib"]),
-                   "source": "store_check.json (plan only: no actual check)"}
-        except (OSError, ValueError, KeyError, TypeError):
-            try:
-                m = _STORE_PLAN_TXT.search((run / "store_check.txt").read_text(errors="replace"))
-            except OSError:
-                m = None
-            if m:
-                out = {"planned_gib": float(m.group(1).replace(",", "")), "source": "store_check.txt (plan only: no actual check)"}
-    return {k: x for k, x in out.items() if x is not None}
 
 
 def _labels(key: str) -> tuple[str, dict[str, str]]:
@@ -237,7 +156,7 @@ class Proc:
     stage: int | None = None
     rank: int | None = None
     title: str = ""
-    stage_source: str = ""  # registry (sysprof / probe), spawn order, parent
+    stage_source: str = ""  # registry (sysprof), spawn order, parent
     engine_label: str = ""  # the `process` label of the engine's own metrics (GC)
     ns_pid: int | None = None  # pid in the server container, when a registry maps it
     labels: list[str] = field(default_factory=list)
@@ -255,15 +174,14 @@ class RegEntry:
 
 
 class RunImporter:
-    """One point of a run dir (any RunSource) into a trace. A skill run's streams are shifted onto the reference
-    clock by their host's offset (``_sh``): node telemetry by the node's host, the scrape by the scraper's, the AIPerf
-    records and log by the load host's, an engine log by its server's (``runsrc.LogSlice``)."""
+    """One point of a run dir into a trace. Streams are shifted onto the reference clock by their host's offset
+    (``_sh``): node telemetry by the node's host, the scrape by the scraper's, the AIPerf records and log by the load
+    host's, an engine log by its server's (``runsrc.LogSlice``)."""
 
-    def __init__(self, run: Path, point: str, out: str, pad_s: float = 600.0, src: RunSource | None = None):
+    def __init__(self, run: Path, point: str, out: str, pad_s: float = 600.0, src: SkillRun | None = None):
         self.run = Path(run)
         self.point = point
-        self.src = src or open_run(self.run)  # every input is read through it
-        self.kit = isinstance(self.src, KitRun)
+        self.src = src or SkillRun(self.run)  # every input is read through it
         d = self.src.aiperf_dir(point)
         self.aiperf = AiperfDir(d) if d is not None else None  # its records are read once, here and in client health
         self.w = TraceWriter(out)
@@ -283,8 +201,6 @@ class RunImporter:
         self.host_up: dict[str, int] = {}  # a host with several nodes -> its host-level process
         self.gpu_sets: dict[int, tuple[set[str] | None, str]] = {}  # node idx -> _node_gpus, read once
         self.sched_up: int | None = None  # the producer's scheduler process (engine metrics)
-        self.probes = self._thread_probes()  # a kit's, or the one convert-kit carried; [] without
-        self.probe_node: int | None = None  # the node the probe's registry mapped to
 
     def _in(self, t: float) -> bool:
         return self.t0 <= t <= self.t1
@@ -304,7 +220,6 @@ class RunImporter:
         w.clock_identity(_ns(self.t0))
         lane = self._run_track()
         self.node_tracks()
-        self._probe_tracks()
         self._engine_tracks()
         self._requests()
         router_client_health(self)
@@ -331,10 +246,8 @@ class RunImporter:
         w = self.w
         run_proc = w.process(node_pid(511, 1), "run", ["role=run"], rank=0)
         lane = w.track(run_proc, "run phases")
-        contract = {"contract": CONTRACT, "source": "legacy kit import", "run": str(self.run), "point": self.point,
-                    "run_schema": self.src.schema}
-        if not self.kit:
-            contract.update(source="sysprof export-run", point_schema=POINT_SCHEMA)
+        contract = {"contract": CONTRACT, "source": "sysprof export-run", "run": str(self.run), "point": self.point,
+                    "run_schema": self.src.schema, "point_schema": POINT_SCHEMA}
         w.instant(lane, _ns(self.t0), "atom.contract", contract)
         w.slice(lane, _ns(self.t0), _ns(self.win[0]) - _ns(self.t0), "before window (warm-up)")
         args = self.src.point_args(self.point)
@@ -343,32 +256,10 @@ class RunImporter:
 
         if overlay_problems():
             self.sources["overlay"] = "; ".join(overlay_problems())
-        if self.kit:
-            self._kit_store(lane)
-        else:
-            self._launches(lane)
-            self._clocks(lane)
+        self._launches(lane)
+        self._clocks(lane)
         w.ui_state(_ns(self.win[0]), _ns(self.win[1]))  # the UI opens on the window, not the warm-up pad
         return lane
-
-    def _kit_store(self, lane: int) -> None:
-        """The kit's Store check files and Store start logs (a skill run reads neither)."""
-        from hostview.capacity import store_start_nodes
-
-        w = self.w
-        sc = store_capacity(self.run)
-        if sc:
-            w.instant(lane, _ns(self.t0), "atom.store_capacity", sc)
-            self.sources["store capacity"] = (f"{sc['source']}: planned {sc['planned_gib']:,.0f} GiB"
-                                              + (f", usable {sc['usable_gib']:,.0f}" if "usable_gib" in sc else ""))
-        try:
-            starts = store_start_nodes(self.run)
-        except Exception as e:  # noqa: BLE001 - an optional source: said in the sources
-            starts, self.sources["store start"] = [], f"not read: {type(e).__name__}: {e}"
-        for a in starts:  # the Store's start logs: memory per NUMA node before it started
-            w.instant(lane, _ns(self.t0), "atom.store_start", a)
-        if starts:
-            self.sources["store start"] = f"{len(starts)} Store start logs ({', '.join(a['file'] for a in starts)})"
 
     def _launches(self, lane: int) -> None:
         """One atom.launch instant per server, router and service: its launch snapshot (argv, filtered env, GPUs,
@@ -401,9 +292,7 @@ class RunImporter:
 
     def _server_key(self, n: Node, server: str) -> str:
         """A server's key in the trace: its node tag, or '<tag>/<server>' when its node runs several servers, so their
-        launch facts and decode views stay apart (a kit run has one server a node)."""
-        if self.kit:
-            return n.tag
+        launch facts and decode views stay apart."""
         on = [s for s in self.src.servers() if s["kind"] == "server" and s.get("node") == n.name]
         return f"{n.tag}/{server}" if len(on) > 1 else n.tag
 
@@ -423,34 +312,8 @@ class RunImporter:
             self.cov[f"clock {host}"] = "present" if "warning" not in args else f"present ({args['warning']})"
 
     # -- role registry ------------------------------------------------------------
-    def _thread_probes(self) -> list[tuple[float, float, list[dict]]]:
-        """The CPU-layout probe's per-thread CSVs: (start, end, rows) each; [] when the run has no probe."""
-        d = self.src.probe_dir(self.point)
-        if not d.is_dir():
-            return []
-        ends: dict[str, float] = {}
-        lay = d / "layout.jsonl"
-        if lay.exists():
-            for line in lay.read_text().splitlines():
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # a torn last line
-                if ev.get("event") == "probe" and ev.get("out"):
-                    ends[Path(ev["out"]).name] = float(ev["t"])
-        out = []
-        for p in sorted(d.glob("threads-*.csv")):
-            with p.open() as f:
-                rows = list(csv.DictReader(f))
-            t1 = ends.get(p.name)
-            if t1 is None:
-                m = re.match(r"threads-(\d+)s-", p.name)
-                t1 = self.win[0] + float(m.group(1)) + 30.0 if m else self.win[0]
-            out.append((t1 - 30.0, t1, rows))  # cpu_layout's --probe-interval default
-        return out
-
     def _registry(self, n: Node) -> list[RegEntry]:
-        """Role registry entries for node ``n``: sysprof procs.jsonl, else the thread probe."""
+        """Role registry entries for node ``n``: its collector's procs.jsonl."""
         out: list[RegEntry] = []
         nd = next((d for m, d in self.src.collector_dirs() if m.idx == n.idx), None)
         pj = nd / "procs.jsonl" if nd is not None and (nd / "procs.jsonl").exists() else None
@@ -479,16 +342,7 @@ class RunImporter:
                     elif t.startswith("ATOM::EngineCore"):
                         role, key = "head", ""
                 out.append(RegEntry(int(r["pid"]), int(ticks), role, key, "sysprof"))
-            if out:
-                return out
-        for _, _, rows in self.probes:
-            for r in rows:
-                if r["pid"] == r["tid"] and r.get("start_ticks"):
-                    out.append(RegEntry(int(r["pid"]), int(r["start_ticks"]), r["role"], r["key"], "probe"))
-        seen: dict[int, RegEntry] = {}
-        for e in out:
-            seen.setdefault(e.ns_pid, e)
-        return list(seen.values())
+        return out
 
     @staticmethod
     def _clk_tck(node_dir: Path) -> int:
@@ -570,11 +424,9 @@ class RunImporter:
         entries = self._registry(n)
         reg = self._map_ns(entries, every) if entries else {}
         if entries and 2 * len(reg) < len(entries):
-            reg = {}  # the probe ran on another node; a few start ticks match by chance
+            reg = {}  # a few start ticks match by chance
         if reg:
             self.sources[f"registry {n.tag}"] = f"{entries[0].source}: {len(reg)}/{len(entries)} processes mapped to host pids"
-            if entries[0].source == "probe":
-                self.probe_node = n.idx
         for hp, e in reg.items():
             every[hp].ns_pid = e.ns_pid
         api = [p for p in every.values() if "openai_server" in p.cmdline]
@@ -740,65 +592,6 @@ class RunImporter:
             w.counter(rq, ts, round(r, 2))
             w.counter(th, ts, n)
             last_t = t
-
-    def _probe_tracks(self) -> None:
-        """Per process the probe's hot threads, one track each, a slice per 30 s probe.
-        Process-scoped tracks, not thread tracks: span views read thread tracks."""
-        if not self.probes or self.probe_node is None:
-            return
-        n = self.nodes[self.probe_node]
-        by_ns: dict[int, tuple[Node, Proc]] = {}
-        for pr in self.procs.get(n.idx, {}).values():
-            if pr.ns_pid is not None and (n.idx, pr.pid) in self.proc_uuid:
-                by_ns[pr.ns_pid] = (n, pr)
-        tracks: dict[tuple[int, int], int] = {}
-        hot = 0
-        for t0, t1, rows in self.probes:
-            per_pid: dict[int, list[dict]] = defaultdict(list)
-            for r in rows:
-                per_pid[int(r["pid"])].append(r)
-            for nsp, rs in per_pid.items():
-                if nsp not in by_ns:
-                    continue
-                n, pr = by_ns[nsp]
-                up = self.proc_uuid[(n.idx, pr.pid)]
-                rs.sort(key=lambda r: -float(r["cpu_pct"]))
-                tot = sum(float(r["cpu_pct"]) for r in rs)
-                key = (n.idx, -nsp)
-                if key not in tracks:
-                    tracks[key] = self.w.track(up, "thread probe (30 s, all threads)", rank=0)
-                top = ", ".join(f"{r['comm']}:{r['tid']} {float(r['cpu_pct']):.0f}%" for r in rs[:8])
-                self.w.slice(
-                    tracks[key],
-                    _ns(t0),
-                    _ns(t1) - _ns(t0),
-                    f"{tot / 100:.2f} cores in {len(rs)} threads",
-                    {"cores": round(tot / 100, 3), "threads": len(rs), "runq_ms_per_s": round(sum(float(r["runq_ms_per_s"]) for r in rs), 1), "top": top},
-                )
-                for r in rs:
-                    if float(r["cpu_pct"]) < _PROBE_HOT_PCT:
-                        break
-                    tid = int(r["tid"])
-                    k = (n.idx, tid)
-                    if k not in tracks:
-                        tracks[k] = self.w.track(up, f"thread {r['comm']} ({tid})", rank=1 + len(tracks))
-                        hot += 1
-                    self.w.slice(
-                        tracks[k],
-                        _ns(t0),
-                        _ns(t1) - _ns(t0),
-                        f"{float(r['cpu_pct']):.0f}% of a core",
-                        {
-                            "cpu_pct": float(r["cpu_pct"]),
-                            "utime_pct": float(r["utime_pct"]),
-                            "stime_pct": float(r["stime_pct"]),
-                            "runq_ms_per_s": float(r["runq_ms_per_s"]),
-                            "state": r["state"],
-                            "last_cpu": int(r["last_cpu"] or -1),
-                            "affinity": r["affinity"],
-                        },
-                    )
-        self.sources["thread probes"] = f"{len(self.probes)} x 30 s, {hot} threads >= {_PROBE_HOT_PCT:.0f}% of a core"
 
     # -- node counters --------------------------------------------------------------
     def _node_gpus(self, n: Node) -> tuple[set[str] | None, str]:
@@ -1374,6 +1167,34 @@ class RunImporter:
                 k += 1
         return k
 
+    def _emit_rows(self, scope: str, up: int, s, want: dict[str, str] | None = None, **fields: str) -> None:
+        """Every ENGINE_TRACKS row of ``scope`` from samples ``s`` on process ``up``: ``want`` selects the scope's
+        series (a stage's pp_rank, a GC process), ``fields`` fill the names; a row with ``each`` writes one track per
+        value of those labels. A row with a stand-in is written by its scope's own code."""
+        for row in ENGINE_TRACKS:
+            if row.scope != scope or row.stand_in:
+                continue
+            series = f"{row.metric}_count" if row.kind == "mean" else row.metric
+            scale = row.scale / (len(self._label_values(s, series, row.per)) or 1) if row.per else row.scale
+            for vals in itertools.product(*(self._label_values(s, series, x, row.nonzero) for x in row.each)):
+                sel = {**row.labels, **(want or {}), **dict(zip(row.each, vals, strict=True))}
+                name = row.name.format(**fields, **sel)
+                if row.kind == "rate":
+                    self._emit_rate(up, name, row.unit, s, lambda m, x=row.metric, sel=sel: self._sum(m, x, **sel), scale)
+                elif row.kind == "gauge":
+                    self._emit_gauge(up, name, row.unit, s, lambda m, x=row.metric, sel=sel, k=scale: self._gauge(m, x, sel, k))
+                else:
+                    self._emit_ratio(up, name, row.unit, s, lambda m, x=f"{row.metric}_sum", sel=sel: self._sum(m, x, **sel),
+                                     lambda m, x=series, sel=sel: self._sum(m, x, **sel), scale)
+
+    @classmethod
+    def _gauge(cls, m: Sample, metric: str, want: dict[str, str], scale: float) -> float | None:
+        """A gauge row's value: its unlabeled series as scraped when it selects no label (an int stays an int), else
+        the sum of its matching series; times scale."""
+        v = None if want else m.get(metric)
+        v = cls._sum(m, metric, **want) if v is None else v
+        return v if v is None or scale == 1.0 else v * scale
+
     def _window_quantiles(self, s, name: str, want: dict[str, str]) -> dict[str, float] | None:
         """p50 / p90 / p99 of histogram ``name`` (outcome ok) over the window: bucket deltas between the
         first and last scrape inside it, linear inside a bucket (as the readout)."""
@@ -1428,7 +1249,7 @@ class RunImporter:
         for k, n in self._atom_targets(("prefill",)):
             if sc.get(k):
                 self._prefill(n, sc[k])
-        if self.sched_up is None and not self.kit and self.src.server("prefill"):  # no producer scrape: its log alone
+        if self.sched_up is None and self.src.server("prefill"):  # no producer scrape: its log alone
             self.sched_up = self.w.process(P.vpid(), f"{P.tag} · Store (server log)", [f"node={P.tag}"],
                                            rank=P.idx * 1000 + 7)
             self._store_load(self.sched_up)
@@ -1445,20 +1266,18 @@ class RunImporter:
             S0 = node.get(tg[stores[0]].node, P)
             up = self.w.process(S0.vpid(), f"{S0.tag} · Store masters (metrics)", [f"node={S0.tag}"], rank=S0.idx * 1000 + 8)
             for k in stores:
-                s = sc[k]
-                self._emit_gauge(up, f"{k} allocated GiB", "GiB", s, lambda m: (m.get("master_allocated_bytes") or 0) / 2**30)
-                self._emit_rate(up, f"{k} evicted GiB/s", "GiB/s", s, lambda m: m.get("master_evicted_size_bytes"), 1 / 2**30)
+                self._emit_rows("store", up, sc[k], target=k)
         self._engine_coverage(sc)
         self._store_lookups(P)
 
     def _engine_coverage(self, sc) -> None:
         """Per scrape target: its rounds (M-SCR when it was down in every one), each engine family its role exports
         (coverage.ENGINE, M-PR) and the device timer (M-DT); a family no target's role exports is M-NA. The cause of
-        an absent family: the keep-list the scrape was taken with (a kit run's: the kit's)."""
-        tg, meta = self.tg, ({} if self.kit else self.src.targets_json())
+        an absent family: the keep-list the scrape was taken with."""
+        tg, meta = self.tg, self.src.targets_json()
         roles = {s.get("role") for s in self.src.servers() if s["kind"] == "server"}
         judged: set[str] = set()  # families a scraped target gave a status
-        where = "the kit's target names" if self.kit else "telemetry/targets.json"
+        where = "telemetry/targets.json"
         for k in sorted(set(self.rounds) - set(tg)):
             self.cov[f"scrape {k}"] = (f"not measured: no /metrics scrape of {k} (no node for it in {where}: "
                                        f"{self.rounds[k][0]} records not read)")
@@ -1474,15 +1293,15 @@ class RunImporter:
             if t.kind != "atom" or not sc.get(k):
                 continue
             names = set().union(*(m.by_name.keys() for _, m in sc[k]))
-            cause = cov.CAUSE_KIT if self.kit else cov.scrape_cause(meta.get(k, {}).get("keep"))
+            cause = cov.scrape_cause(meta.get(k, {}).get("keep"))
             for fam, (_m, _c, fam_roles) in cov.ENGINE.items():
                 if t.role in fam_roles:
-                    if self.cov.get(f"{fam} {k}") != f"present ({STEPS_STAND_IN})":  # _decode's stand-in
+                    if self.cov.get(f"{fam} {k}") != f"present ({_FORWARD_STEPS.stand_in[2]})":  # _decode's stand-in
                         self.cov[f"{fam} {k}"] = cov.engine_status(fam, names, cause)
                     judged.add(fam)
             moved = any(r > 0 for x in ("atom:decode_batch_size_count", "atom:prefill_batch_tokens_count")
                         for _, r in self._rate_series(sc[k], lambda m, x=x: self._sum(m, x)))
-            self.cov[f"device timer {k}"] = cov.device_timer_status(k, names, moved, cause)
+            self.cov[f"device timer {k}"] = cov.device_timer_status(k, names, moved)
         for fam, (_m, _c, fam_roles) in cov.ENGINE.items():
             if not roles & set(fam_roles):
                 self.cov[fam] = f"not applicable: no {' or '.join(fam_roles)} server in the deployment"
@@ -1490,15 +1309,11 @@ class RunImporter:
                 self.cov[fam] = (f"not measured: no /metrics scrape of a {' or '.join(sorted(roles & set(fam_roles)))} "
                                  "server (scraper not run, target down or not in telemetry/targets.json)")
 
-    def _stage_label(self, s) -> str:
-        """The pp-stage family's stage label: pp_rank (ATOM main's convention), else stage (older builds)."""
-        return "pp_rank" if any(self._label_values(s, x, "pp_rank") for x in _PP_STAGE) else "stage"
-
-    def _prefill_stages(self, s, lab: str) -> tuple[list[str], str]:
-        """The producer's PP stages: the union of the pp-stage family's stage labels and pd-send's pp_rank labels;
+    def _prefill_stages(self, s) -> tuple[list[str], str]:
+        """The producer's PP stages: the union of the pp-stage family's and pd-send's pp_rank labels;
         without the pp-stage family, also the device timer's pp_rank labels (tp_rank 0) of the busy interim.
         (stages, what named them: pp-stage | pd-send | device timer)."""
-        pp = {v for x in _PP_STAGE for v in self._label_values(s, x, lab)}
+        pp = {v for x in _PP_STAGE for v in self._label_values(s, x, "pp_rank")}
         send = set(self._label_values(s, "atom:pd_send_phase_seconds_count", "pp_rank"))
         if pp:
             return sorted(pp | send, key=int), "pp-stage"
@@ -1516,10 +1331,8 @@ class RunImporter:
 
     def _prefill(self, P: Node, s) -> None:
         w = self.w
-        lab = self._stage_label(s)
-        stages, how = self._prefill_stages(s, lab)
+        stages, how = self._prefill_stages(s)
         parts = set(self._label_values(s, "atom:pp_stage_seconds_total", "part"))
-        loops = [x for x in _LOOP_PARTS if f"loop_{x}" in parts]
         self.sources["pp stage parts"] = ", ".join(sorted(parts)) or "none"
         if how != "pp-stage" and stages:
             self.sources["pp stage list"] = (f"{how} labels (no pp-stage series); device busy share where the device "
@@ -1535,70 +1348,26 @@ class RunImporter:
             )
             if how != "pp-stage":
                 self._stage_busy(up, s, st)
-            for part, label in (
-                ("gpu_forward", "device: compute share"),
-                ("gpu_recv_wait", "device: upstream wait share"),
-                ("prepare", "host: prepare share"),
-                ("launch", "host: launch share"),
-                ("send", "host: send share"),
-                ("post", "host: post share"),
-                ("recv_wait", "host: recv wait share"),
-                ("kv_status", "host: kv_status share"),
-                ("connector", "host: connector share"),
-                ("out_wait", "reporter: out_wait share"),
-                ("ack_wait", "reporter: ack_wait share"),
-                *((f"loop_{x}", f"loop: {x} share") for x in loops),
-            ):
-                self._emit_rate(up, label, "fraction of wall", s,
-                                lambda m, p=part, st=st: self._sum(m, "atom:pp_stage_seconds_total", part=p, **{lab: st}))
-            self._emit_rate(up, "steps/s", "1/s", s, lambda m, st=st: self._sum(m, "atom:pp_stage_steps_total", **{lab: st}))
+            self._emit_rows("stage", up, s, {"pp_rank": st})
             self._emit_ratio(
                 up,
                 "gpu forward ms/step",
                 "ms",
                 s,
-                lambda m, st=st: self._sum(m, "atom:pp_stage_seconds_total", part="gpu_forward", **{lab: st}),
-                lambda m, st=st: self._sum(m, "atom:pp_stage_steps_total", **{lab: st}),
+                lambda m, st=st: self._sum(m, "atom:pp_stage_seconds_total", part="gpu_forward", pp_rank=st),
+                lambda m, st=st: self._sum(m, "atom:pp_stage_steps_total", pp_rank=st),
                 1000.0,
             )
-            # ms/send mixes ok and failed sends; the window quantiles count ok sends only
-            for ph in ("queue", "write", "notify", "lookup"):
-                self._emit_ratio(
-                    up,
-                    f"pd-send {ph} ms/send",
-                    "ms",
-                    s,
-                    lambda m, ph=ph, st=st: self._sum(m, "atom:pd_send_phase_seconds_sum", phase=ph, pp_rank=st),
-                    lambda m, ph=ph, st=st: self._sum(m, "atom:pd_send_phase_seconds_count", phase=ph, pp_rank=st),
-                    1000.0,
-                )
-            self._emit_rate(up, "pd-send sends/s", "1/s", s, lambda m, st=st: self._sum(m, "atom:pd_send_phase_seconds_count", phase="total", pp_rank=st))
             self._emit_quantiles(up, s, [(f"pd_send_{ph}", "atom:pd_send_phase_seconds", {"phase": ph, "pp_rank": st})
                                          for ph in ("queue", "write", "total")])
             self._pd_send_ranks(up, s, st)
-            self._agentx_stage(up, s, st)
         up = w.process(P.vpid(), f"{P.tag} · scheduler (engine metrics)", [f"node={P.tag}", "source=10 s scrape"], rank=P.idx * 1000 + 1)
-        for g in ("requests_running", "requests_waiting", "requests_parked_kv_load", "requests_partial_prefill", "requests_deferred_free", "kv_cache_usage_ratio"):
-            self._emit_gauge(up, g, "", s, lambda m, g=g: m.get(f"atom:{g}"))
-        self._emit_rate(up, "requests finished/s", "1/s", s, lambda m: m.get("atom:requests_finished_total"))
-        self._emit_rate(up, "prompt tokens/s (incl. cached)", "tok/s", s, lambda m: m.get("atom:prompt_tokens_total"))
-        gates = self._label_values(s, "atom:prefill_admission_stops_total", "reason")
-        for g in gates:
-            self._emit_rate(up, f"admission stops/s gate={g} (count per pass, not time)", "1/s", s, lambda m, g=g: self._sum(m, "atom:prefill_admission_stops_total", reason=g))
-        # Time-weighted: seconds each gate was closed while a request waited (gates closed together each count).
+        self._emit_rows("scheduler", up, s)
         closed = self._label_values(s, "atom:prefill_admission_gate_seconds_total", "gate", nonzero=True)
-        dp = len(self._label_values(s, "atom:prefill_admission_gate_seconds_total", "dp_rank")) or 1  # a share per rank
-        for g in closed:
-            self._emit_rate(up, f"admission gate closed share gate={g}", "fraction of wall", s,
-                            lambda m, g=g: self._sum(m, "atom:prefill_admission_gate_seconds_total", gate=g), 1 / dp)
-        absent = cov.CAUSE_KIT if self.kit else f"{cov.CAUSE_SCRAPE} (coverage prefill-admission)"
-        self.sources["admission gate seconds"] = ", ".join(closed) if closed else absent
-        # Finished requests still holding blocks, by the connector leg holding them (request-seconds -> mean held).
+        self.sources["admission gate seconds"] = ", ".join(closed) if closed else (
+            f"{cov.CAUSE_SCRAPE} (coverage prefill-admission)")
         legs = self._label_values(s, "atom:requests_deferred_free_seconds_total", "leg", nonzero=True)
-        for leg in legs:
-            self._emit_rate(up, f"deferred free held leg={leg}", "requests", s, lambda m, leg=leg: self._sum(m, "atom:requests_deferred_free_seconds_total", leg=leg))
-        self.sources["deferred free legs"] = ", ".join(legs) if legs else (
-            cov.CAUSE_KIT if self.kit else f"{cov.CAUSE_SCRAPE} (coverage deferred-free)")
+        self.sources["deferred free legs"] = ", ".join(legs) if legs else f"{cov.CAUSE_SCRAPE} (coverage deferred-free)"
         self._agentx_prefill(up, s, bool(closed))
         self._emit_quantiles(up, s, [("request_queue", "atom:request_queue_time_seconds", {})])
         self.sched_up = up
@@ -1625,10 +1394,8 @@ class RunImporter:
         except Exception as e:  # noqa: BLE001 - an optional source: the summary says why
             s = {"status": "not measured", "reason": f"storeload failed: {type(e).__name__}: {e}"}
         storeload.write_summary(self.w, up, _ns(self.win[1]), s)
-        where = "p/server.log" if self.kit else "prefill log"
-        self.sources["store load"] = s.get("reason") or f"{where} [OFFLOAD-LOAD-PROF]: {s['rank_loads']:,} rank-loads"
-        if not self.kit:
-            self._offload_coverage(s)
+        self.sources["store load"] = s.get("reason") or f"prefill log [OFFLOAD-LOAD-PROF]: {s['rank_loads']:,} rank-loads"
+        self._offload_coverage(s)
 
     def _store_of(self, server: str) -> bool | None:
         """Whether ``server`` runs a KV Store tier: its launch env's ATOM_KV_OFFLOAD or a mooncake_store connector in
@@ -1677,14 +1444,13 @@ class RunImporter:
                 peak, peak_t = per_min, tb
         inside = [r for r in rows if w0 <= r[0] <= w1]
         if not inside:
-            if not self.kit:
-                store = self._store_of(server)
-                log = self.src.log("prefill", self.point)
-                self.cov[f"store lookups {server}"] = (
-                    "not applicable: no Store in the deployment" if store is False else
-                    f"not measured: no log for {server} ({self.src.log_reason('prefill', self.point)})" if log is None
-                    or log.fmt != LOG_ATOM else
-                    f"not measured: no [OFFLOAD-LOOKUP-STATS] line of {server} in the window")
+            store = self._store_of(server)
+            log = self.src.log("prefill", self.point)
+            self.cov[f"store lookups {server}"] = (
+                "not applicable: no Store in the deployment" if store is False else
+                f"not measured: no log for {server} ({self.src.log_reason('prefill', self.point)})" if log is None
+                or log.fmt != LOG_ATOM else
+                f"not measured: no [OFFLOAD-LOOKUP-STATS] line of {server} in the window")
             return
         base, end = next((r for r in reversed(rows) if r[0] < w0), inside[0]), inside[-1]
         up = self.sched_up
@@ -1704,90 +1470,41 @@ class RunImporter:
         self.w.instant(self.w.track(up, "store lookups (server log)"), _ns(w1), "atom.store_lookups", args)
         self.sources["store lookups"] = (f"{len(inside)} [OFFLOAD-LOOKUP-STATS] lines in the window; " + (
             f"peak {args['stranded_objects']:,} stranded objects/min" if peak is not None else args["status"]))
-        if not self.kit:
-            self.cov[f"store lookups {server}"] = "present" if peak is not None else args["status"]
+        self.cov[f"store lookups {server}"] = "present" if peak is not None else args["status"]
 
     @classmethod
     def _decode_steps(cls, s) -> tuple:
-        """(pick, source) of a decode target's step counter: atom:forward_steps_total of the target model's decode
-        phase (of dp_rank 0 when its series carry the label: each DP rank counts its own steps), else STEPS_STAND_IN;
-        (None, why) without either."""
-        labels = [lab for _, m in s for lab, _ in m.series("atom:forward_steps_total")]
+        """(pick, source) of a decode target's step counter, the forward-steps row: atom:forward_steps_total of the
+        target model's decode phase (of dp_rank 0 when its series carry the label: each DP rank counts its own steps),
+        else the row's stand-in, named by its source; (None, why) without either."""
+        row = _FORWARD_STEPS
+        labels = [lab for _, m in s for lab, _ in m.series(row.metric)]
         if labels:
-            want = {"model": "target", "phase": "decode", **({"dp_rank": "0"} if any("dp_rank" in x for x in labels) else {})}
-            return (lambda m: cls._sum(m, "atom:forward_steps_total", **want)), "atom:forward_steps_total"
-        if any(m.by_name.get("atom:decode_batch_size_count") for _, m in s):
-            return (lambda m: cls._sum(m, "atom:decode_batch_size_count", dp_rank="0")), STEPS_STAND_IN
-        return None, "not measured: no atom:forward_steps_total or atom:decode_batch_size_count series"
+            want = {**row.labels, **({"dp_rank": "0"} if any("dp_rank" in x for x in labels) else {})}
+            return (lambda m: cls._sum(m, row.metric, **want)), row.metric
+        metric, want, source = row.stand_in
+        if any(m.by_name.get(metric) for _, m in s):
+            return (lambda m: cls._sum(m, metric, **want)), source
+        return None, f"not measured: no {row.metric} or {metric} series"
 
     def _decode(self, n: Node, s, target: str = "") -> None:
+        row = _FORWARD_STEPS
         pick, src = self._decode_steps(s)
-        stand_in = src if src == STEPS_STAND_IN else None
+        stand_in = src if src == row.stand_in[2] else None
         key = self._server_key(n, target) if target else n.tag
         labels = ([f"node={n.tag}", "source=10 s scrape"] + ([f"server={target}"] if target else [])
                   + ([f"decode_steps={stand_in}"] if stand_in else []))
         up = self.w.process(n.vpid(), f"{key} · decode engine (engine metrics)", labels, rank=n.idx * 1000 + 2)
-        if pick is not None and self._emit_rate(up, "decode steps/s", "1/s", s, pick) and stand_in and target:
-            self.cov[f"forward-steps {target}"] = f"present ({stand_in})"
-        if src != "atom:forward_steps_total":  # the engine's own counter needs no label; any other source says itself
+        if pick is not None and self._emit_rate(up, row.name, row.unit, s, pick) and stand_in and target:
+            self.cov[f"{row.coverage} {target}"] = f"present ({stand_in})"
+        if src != row.metric:  # the engine's own counter needs no label; any other source says itself
             self.w.instant(self.w.track(up, "decode steps source"), _ns(self.win[0]), "decode steps source",
                            {"source": src})
             self.sources[f"decode steps {key}"] = src
-        self._emit_ratio(
-            up,
-            "decode batch (mean, dp_rank 0)",
-            "seqs",
-            s,
-            lambda m: self._sum(m, "atom:decode_batch_size_sum", dp_rank="0"),
-            lambda m: self._sum(m, "atom:decode_batch_size_count", dp_rank="0"),
-        )
-        self._emit_ratio(
-            up,
-            "gpu forward ms/step (tp_rank 0)",
-            "ms",
-            s,
-            lambda m: self._sum(m, "atom:gpu_forward_seconds_sum", tp_rank="0", pp_rank="0"),
-            lambda m: self._sum(m, "atom:gpu_forward_seconds_count", tp_rank="0", pp_rank="0"),
-            1000.0,
-        )
-        self._emit_ratio(
-            up,
-            "P->D kv transfer s (mean)",
-            "s",
-            s,
-            lambda m: self._sum(m, "atom:pd_kv_transfer_seconds_sum"),
-            lambda m: self._sum(m, "atom:pd_kv_transfer_seconds_count"),
-        )
-        # The parts of the ratios above, for ratios of window means (a mean of 10 s ratios is biased).
-        for name, unit, base, want in (
-            ("gpu forward share (tp_rank 0)", "fraction of wall", "atom:gpu_forward_seconds_sum", {"tp_rank": "0", "pp_rank": "0"}),
-            ("gpu forwards/s (tp_rank 0)", "1/s", "atom:gpu_forward_seconds_count", {"tp_rank": "0", "pp_rank": "0"}),
-            ("decode batch rows/s (dp_rank 0)", "rows/s", "atom:decode_batch_size_sum", {"dp_rank": "0"}),
-            ("decode batches/s (dp_rank 0)", "1/s", "atom:decode_batch_size_count", {"dp_rank": "0"}),
-            ("P->D kv transfers in flight", "transfers", "atom:pd_kv_transfer_seconds_sum", {}),
-            ("P->D kv transfers/s", "1/s", "atom:pd_kv_transfer_seconds_count", {}),
-        ):
-            self._emit_rate(up, name, unit, s, lambda m, b=base, w=want: self._sum(m, b, **w))
-        self._emit_rate(up, "decode context tok/s (dp_rank 0)", "tok/s", s, lambda m: self._sum(m, "atom:decode_context_tokens_sum", dp_rank="0"))
-        # compare's engine rows (atom_metrics_engine): generated tokens, MTP acceptance, preemptions
-        for name, unit, metric in (("generated tok/s", "tok/s", "atom:generation_tokens_total"),
-                                   ("mtp accepted tokens/s", "tok/s", "atom:mtp_accepted_tokens_total"),
-                                   ("mtp decode steps/s", "1/s", "atom:mtp_decode_steps_total"),
-                                   ("preemptions/s", "1/s", "atom:preemptions_total")):
-            self._emit_rate(up, name, unit, s, lambda m, x=metric: self._sum(m, x))
-        # The other TP ranks' forward parts: the slowest rank's forward per interval (rank skew).
-        for r in self._label_values(s, "atom:gpu_forward_seconds_count", "tp_rank"):
-            if r == "0":
-                continue
-            for name, unit, base in (("gpu forward share", "fraction of wall", "atom:gpu_forward_seconds_sum"),
-                                     ("gpu forwards/s", "1/s", "atom:gpu_forward_seconds_count")):
-                self._emit_rate(up, f"{name} (tp_rank {r})", unit, s, lambda m, b=base, r=r: self._sum(m, b, tp_rank=r, pp_rank="0"))
-        for st in ("running", "waiting", "waiting_kv"):
-            self._emit_gauge(up, f"requests {st}", "", s, lambda m, st=st: self._sum(m, "atom:scheduler_requests", state=st))
-        self._emit_gauge(up, "kv_cache_usage_ratio", "", s, lambda m: m.get("atom:kv_cache_usage_ratio"))
+        self._emit_rows("decode", up, s)
         self._emit_quantiles(up, s, [("pd_kv_transfer", "atom:pd_kv_transfer_seconds", {}),
                                      ("request_queue", "atom:request_queue_time_seconds", {})])
-        self._agentx_decode(n, up, s, target, key)
+        self._cache_pool_from_log(n, up, target, key)
 
     # -- GC pauses ------------------------------------------------------------------
     def _gc(self, sc) -> None:
@@ -1799,7 +1516,7 @@ class RunImporter:
             if s:
                 found.append((n, s, "scrape"))
         if not found:
-            self.sources["gc pauses"] = cov.CAUSE_KIT if self.kit else f"{cov.CAUSE_SCRAPE} (coverage gc-pause)"
+            self.sources["gc pauses"] = f"{cov.CAUSE_SCRAPE} (coverage gc-pause)"
             return
         for n, s, src in found:
             by_label = {pr.engine_label: pr for pr in self.procs.get(n.idx, {}).values() if pr.engine_label}
@@ -1811,10 +1528,7 @@ class RunImporter:
                 if up is None:
                     unmatched.append(lab)
                     up = self.w.process(n.vpid(), f"{n.tag} · {lab} (GC metrics)", [f"node={n.tag}", f"process={lab}", f"source={src}"], rank=n.idx * 1000 + 9)
-                self._emit_rate(up, "gc pause share", "fraction of wall", s, lambda m, lab=lab: self._sum(m, "atom:gc_pause_seconds_sum", process=lab))
-                for g in ("0", "1", "2"):
-                    self._emit_rate(up, f"gc pause ms/s gen{g}", "ms/s", s, lambda m, lab=lab, g=g: self._sum(m, "atom:gc_pause_seconds_sum", process=lab, generation=g), 1000.0)
-                    self._emit_rate(up, f"gc collections/s gen{g}", "1/s", s, lambda m, lab=lab, g=g: self._sum(m, "atom:gc_pause_seconds_count", process=lab, generation=g))
+                self._emit_rows("gc", up, s, {"process": lab})
             note = f"{n.tag} {src}: {len(labels)} processes"
             if unmatched:
                 note += f" ({len(unmatched)} without an OS process: {', '.join(unmatched[:4])})"
@@ -1822,20 +1536,9 @@ class RunImporter:
 
     def _router(self, P: Node, s) -> None:
         up = self.w.process(P.vpid(), f"{P.tag} · router (metrics)", [f"node={P.tag}", "source=10 s scrape"], rank=P.idx * 1000 + 3)
-        self._emit_gauge(up, "admission queued", "", s, lambda m: self._sum(m, "mesh_admission_queued_requests"))
-        self._emit_rate(up, "requests/s", "1/s", s, lambda m: self._sum(m, "mesh_router_requests_total"))
-        self._emit_rate(up, "request errors/s", "1/s", s, lambda m: self._sum(m, "mesh_router_request_errors_total"))
-        for name, base, scale, unit in (
-            ("ttft s (mean)", "mesh_router_ttft_seconds", 1.0, "s"),
-            ("tpot ms (mean)", "mesh_router_tpot_seconds", 1000.0, "ms"),
-            ("request duration s (mean)", "mesh_router_request_duration_seconds", 1.0, "s"),
-        ):
-            self._emit_ratio(up, name, unit, s, lambda m, b=base: self._sum(m, f"{b}_sum"), lambda m, b=base: self._sum(m, f"{b}_count"), scale)
-        pools = self._label_values(s, "mesh_route_branch_total", "pool")
-        for pool in pools:
-            branches = self._label_values(s, "mesh_route_branch_total", "branch")
-            for br in branches:
-                self._emit_rate(up, f"route {pool}/{br} per s", "1/s", s, lambda m, pool=pool, br=br: self._sum(m, "mesh_route_branch_total", pool=pool, branch=br))
+        self._emit_rows("router", up, s)
+        for pool in self._label_values(s, "mesh_route_branch_total", "pool"):
+            for br in self._label_values(s, "mesh_route_branch_total", "branch"):
                 self._emit_ratio(
                     up,
                     f"route {pool}/{br} share",
@@ -1844,28 +1547,6 @@ class RunImporter:
                     lambda m, pool=pool, br=br: self._sum(m, "mesh_route_branch_total", pool=pool, branch=br),
                     lambda m, pool=pool: self._sum(m, "mesh_route_branch_total", pool=pool),
                 )
-                self._emit_ratio(
-                    up,
-                    f"route {pool}/{br} selected worker active requests (mean)",
-                    "requests",
-                    s,
-                    lambda m, pool=pool, br=br: self._sum(m, "mesh_route_selected_worker_active_requests_sum", pool=pool, branch=br),
-                    lambda m, pool=pool, br=br: self._sum(m, "mesh_route_selected_worker_active_requests_count", pool=pool, branch=br),
-                )
-            self._emit_rate(up, f"route {pool} prefix match ratio sum/s", "1/s", s,
-                            lambda m, pool=pool: self._sum(m, "mesh_route_prefix_match_ratio_sum", pool=pool))
-            self._emit_rate(up, f"route {pool} prefix matches/s", "1/s", s,
-                            lambda m, pool=pool: self._sum(m, "mesh_route_prefix_match_ratio_count", pool=pool))
-            self._emit_ratio(
-                up,
-                f"route {pool} prefix match ratio (mean)",
-                "ratio",
-                s,
-                lambda m, pool=pool: self._sum(m, "mesh_route_prefix_match_ratio_sum", pool=pool),
-                lambda m, pool=pool: self._sum(m, "mesh_route_prefix_match_ratio_count", pool=pool),
-            )
-            for kind in self._label_values(s, "mesh_route_cache_tokens_total", "kind"):
-                self._emit_rate(up, f"route {pool} {kind} tokens/s", "tok/s", s, lambda m, pool=pool, kind=kind: self._sum(m, "mesh_route_cache_tokens_total", pool=pool, kind=kind))
 
     # -- requests (aiperf) ------------------------------------------------------------
     def _requests(self) -> None:
@@ -1936,25 +1617,9 @@ class RunImporter:
         self.notes.append(f"requests: {len(reqs)} in {len(tracks)} lanes (sub-agent requests overlap their parent's)")
 
     # -- AgentX hand-off inputs (atom.agentx) ---------------------------------------------
-    def _agentx_stage(self, up: int, s, st: str) -> None:
-        """pd-send phase seconds per second (Little's L: sends queued / workers busy in that phase)."""
-        for ph in ("queue", "lookup", "write", "notify"):
-            self._emit_rate(up, f"pd-send {ph} seconds/s", "s/s", s, lambda m, ph=ph: self._sum(m, "atom:pd_send_phase_seconds_sum", phase=ph, pp_rank=st))
-
     def _agentx_prefill(self, up: int, s, gates_scraped: bool) -> None:
-        """Producer prompt tiers, KV held by finished requests, queue time; gate seconds from the log
-        when the scrape whitelist dropped them."""
-        for name, unit, metric in (
-            ("prefill computed tok/s", "tok/s", "atom:prefill_batch_tokens_sum"),
-            ("prefill passes/s", "1/s", "atom:prefill_batch_tokens_count"),
-            # attention context per pass (sum of its rows' chunk ends): atom.stagefit's ctx/step
-            ("prefill context tok/s", "tok/s", "atom:prefill_context_tokens_sum"),
-            ("prefix hit HBM tok/s", "tok/s", "atom:prefix_cache_cached_tokens_total"),
-            ("prefix hit Store tok/s", "tok/s", "atom:prefix_cache_offload_tokens_total"),
-            ("request queue seconds/s", "s/s", "atom:request_queue_time_seconds_sum"),
-            ("requests queued/s", "1/s", "atom:request_queue_time_seconds_count"),
-        ):
-            self._emit_rate(up, name, unit, s, lambda m, x=metric: self._sum(m, x))
+        """KV held by finished requests; gate seconds from the log when the scrape whitelist dropped them; the
+        producer's passes from its log."""
 
         def held(m):
             a, b = self._sum(m, "atom:kv_cache_blocks_deferred_free"), self._sum(m, "atom:kv_cache_blocks_total")
@@ -1997,21 +1662,7 @@ class RunImporter:
             self.w.counter(n_tr, _ns(tb), len(toks))
             if toks:
                 self.w.counter(s_tr, _ns(tb), round(sum(x < _SMALL_PASS for x in toks) / len(toks), 4))
-        where = "p/server.log" if self.kit else "prefill log"
-        self.sources["prefill passes"] = f"{where} 'Scheduled prefill batch' ({sum(map(len, by_sec.values()))} passes)"
-
-    def _agentx_decode(self, n: Node, up: int, s, server: str = "", key: str = "") -> None:
-        """Decode-side prefix hits (prefix_cache_cached / prompt tokens), finished requests, queue time
-        (includes the wait for P->D KV); the prefix cache's LRU from the log."""
-        for name, unit, metric in (
-            ("prompt tokens/s", "tok/s", "atom:prompt_tokens_total"),
-            ("prefix cached tok/s", "tok/s", "atom:prefix_cache_cached_tokens_total"),
-            ("requests finished/s", "1/s", "atom:requests_finished_total"),
-            ("request queue seconds/s", "s/s", "atom:request_queue_time_seconds_sum"),
-            ("requests queued/s", "1/s", "atom:request_queue_time_seconds_count"),
-        ):
-            self._emit_rate(up, name, unit, s, lambda m, x=metric: self._sum(m, x))
-        self._cache_pool_from_log(n, up, server, key or n.tag)
+        self.sources["prefill passes"] = f"prefill log 'Scheduled prefill batch' ({sum(map(len, by_sec.values()))} passes)"
 
     def _log_lines(self, server: str, marker: str):
         """(epoch, line) of the lines of ``server``'s log holding ``marker`` inside the imported range, on the
@@ -2044,7 +1695,7 @@ class RunImporter:
                     tr = tr or self.w.counter_track(up, f"admission gate closed share gate={g}", "fraction of wall")
                     self.w.counter(tr, _ns(tb), round(d.get(g, 0.0) / (tb - ta), 4))
         if gates:
-            self.sources["admission gate seconds"] = f"p/server.log 'Gates closed' ({len(rows)} summaries): {', '.join(gates)}"
+            self.sources["admission gate seconds"] = f"prefill log 'Gates closed' ({len(rows)} summaries): {', '.join(gates)}"
 
     def _cache_pool_from_log(self, n: Node, up: int, server: str = "", key: str = "") -> None:
         """'[Cache Pool]' lines of the decode's server.log (~15 s): retained (evictable) prefix blocks
@@ -2062,8 +1713,7 @@ class RunImporter:
             if tb > ta and eb >= ea:
                 self.w.counter(ret, _ns(tb), rb)
                 self.w.counter(ev, _ns(tb), round((eb - ea) / (tb - ta), 2))
-        where = f"{n.role.lower()}/server.log" if self.kit else f"{server} log"
-        self.sources[f"decode prefix cache {key}"] = f"{where} '[Cache Pool]': {len(rows)} lines"
+        self.sources[f"decode prefix cache {key}"] = f"{server} log '[Cache Pool]': {len(rows)} lines"
 
 
 def _merge(spans: list[list[float]]) -> list[list[float]]:
@@ -2081,18 +1731,6 @@ def _covers(spans: list[list[float]], a: float, b: float) -> bool:
     """Whether one of the merged ``spans`` holds [a, b]."""
     i = bisect.bisect_right([s[0] for s in spans], a) - 1
     return i >= 0 and spans[i][1] >= b
-
-
-def import_kit_run(run: str, point: str, out: str) -> list[str]:
-    try:
-        imp = RunImporter(Path(run), point, out)
-        imp.run_all()
-    except BaseException:
-        discard(out)  # a failed import leaves no trace, under any name
-        raise
-    imp.notes += [f"{k}: {v}" for k, v in sorted(imp.sources.items())]
-    imp.notes.append(f"packets: {imp.w.packets}")
-    return imp.notes
 
 
 # -- router / client health (atom.router: atom_router_health*, atom_router_events) ----------------------
@@ -2317,10 +1955,8 @@ def router_client_health(imp: RunImporter) -> None:
     after _requests (it reads the node loop's processes; its process comes after every other)."""
     w, ad = imp.w, imp.aiperf
     ash = imp._sh(imp.src.load_host())  # the AIPerf host's offset
-    start = imp.src.client_start(imp.point) if imp.kit else None  # the kit's client.txt, else the log's first line
-    if start is None and ad is not None:
-        start = ad.client_start()
-        start = start - ash if start is not None else None
+    start = ad.client_start() if ad is not None else None  # the AIPerf log's first line
+    start = start - ash if start is not None else None
     lo, hi = min(imp.t0, start or imp.t0), imp.t1
     s0, s1 = int(lo), int(hi)
     node = next((n for n in imp.nodes if any(pr.kind == "router" for pr in imp.procs.get(n.idx, {}).values())), imp.nodes[0])
@@ -2346,7 +1982,7 @@ def router_client_health(imp: RunImporter) -> None:
     log = imp.src.log("router", imp.point)
     finals: dict[str, tuple[int, float]] = {}
     if log is not None:
-        rsh = 0 if imp.kit else round(imp._sh(imp.src.host_of((imp.src.server("router") or {}).get("node"))))
+        rsh = round(imp._sh(imp.src.host_of((imp.src.server("router") or {}).get("node"))))
         sec, rev, finals, nlines = _rh_router_log(log.path, lo, hi, {e["x_request_id"] for e in errors}, rsh)
         for name, key in (("requests started/s", "started"), ("responses 2xx/s", "2xx"), ("responses 4xx/s", "4xx"),
                           ("responses 5xx/s", "5xx"), ("attempt failures/s", "fail"), ("GoAway/s", "goaway"),

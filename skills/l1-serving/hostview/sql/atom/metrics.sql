@@ -413,19 +413,13 @@ UNION ALL SELECT 'process CPU', 'share at >= 0.95 core', atom_node_role(node) ||
 UNION ALL SELECT 'process CPU', 'run-queue wait ms/s', atom_node_role(node) || ' · ' || role, atom_node_host(node), runq_ms_per_s, 'ms/s', 'time', -1,
   'atom_proc_cpu' FROM atom_proc_cpu
 
--- threads: sysprof's per-thread counters (summed per thread name), else the kit's 30 s probe
+-- threads: sysprof's per-thread counters (summed per thread name)
 UNION ALL SELECT 'threads', 'cores', atom_node_role(t.node) || ' · ' || substr(t.process, instr(t.process, ' · ') + 3) || ' · ' || t.thread,
   atom_node_host(t.node), sum(t.cores_mean), 'cores', 'cores', 0, 'atom_thread_cpu_proc'
 FROM atom_thread_cpu_proc t GROUP BY t.upid, t.thread HAVING sum(t.cores_mean) >= 0.05
 UNION ALL SELECT 'threads', 'share at >= 0.95 core', atom_node_role(t.node) || ' · ' || substr(t.process, instr(t.process, ' · ') + 3) || ' · ' || t.thread,
   atom_node_host(t.node), max(t.sat_share), 'fraction', 'share', -1, 'atom_thread_cpu_proc'
 FROM atom_thread_cpu_proc t GROUP BY t.upid, t.thread HAVING sum(t.cores_mean) >= 0.05
-UNION ALL SELECT 'threads (kit probe)', 'cores', scope, host, sum(cpu_pct) / 100.0 / count(DISTINCT at_s), 'cores', 'cores', 0, 'atom_probe_thread'
-FROM (SELECT atom_node_role(substr(process, 1, instr(process, ' · ') - 1)) || ' · ' || substr(process, instr(process, ' · ') + 3)
-        || ' · ' || iif(instr(thread, ' (') > 0, substr(thread, 1, instr(thread, ' (') - 1), thread) AS scope,
-        atom_node_host(substr(process, 1, instr(process, ' · ') - 1)) AS host, cpu_pct, at_s
-      FROM atom_probe_thread WHERE instr(process, ' · ') > 0)
-GROUP BY scope
 
 -- spans (sysprof traces only): each loop thread's split, PP stage host work and pacing
 UNION ALL SELECT 'loops (spans)', 'steps/s', ls.scope, ls.host, steps / win.s, '1/s', 'rate', 1, 'atom_loop_split' FROM _atom_m_loop ls, win

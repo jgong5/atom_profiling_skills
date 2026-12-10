@@ -5,8 +5,8 @@
 """Capacity ledger: how far a P/D point is from being bound by GPU compute alone, and where the gap goes.
 
 From the point's trace (engine metrics, client records; ``atom.capacity``) and, when the run directory is
-readable, the producer's per-pass log, its launch env (both through the run's ``RunSource``: a skill run's prefill
-log slice and launch snapshot, a kit run's p/server.log and p/env.txt) and the Store start logs:
+readable, the producer's per-pass log, its launch env (both through the run's ``SkillRun``: its prefill log slice
+and launch snapshot) and the Store start logs:
 
 1. **Pass time** per PP stage, ``t = a + b x new tokens + c x context`` (a: the per-pass fixed cost). With the
    per-pass log: each 10 s scrape's GPU seconds of the stage (F x wall) = a x its steps + b x the new tokens + c x
@@ -126,17 +126,13 @@ def _contract(tp) -> tuple[str | None, str | None]:
 
 
 def _source(run: str | None):
-    """The run dir's RunSource (runsrc.open_run), None when it is not readable as a run."""
+    """The run dir's source (runsrc.open_run), None when it is not readable as a run."""
     from hostview.runsrc import open_run
 
     try:
         return open_run(run) if run else None
     except (OSError, ValueError):
         return None
-
-
-def _log_name(src) -> str:
-    return "p/server.log" if getattr(src, "schema", "") == "kit" else "the prefill log"
 
 
 def _ipc_boundary(run: str | None, point: str | None = None) -> bool | None:
@@ -167,19 +163,19 @@ def _env_inflight(run: str | None, pp: int, point: str | None = None) -> tuple[i
     env = (f"ATOM_PP_MAX_INFLIGHT=0 in {where}" if m else f"no ATOM_PP_MAX_INFLIGHT in {where} (ATOM main's default 0)"
            if snap else "no launch env of the producer (ATOM main's default 0 assumed)")
     if ipc:
-        return 2 * pp, f"{env}: 2 x {pp} stages (the IPC stage boundary, {_log_name(src)})"
+        return 2 * pp, f"{env}: 2 x {pp} stages (the IPC stage boundary, the prefill log)"
     return pp, f"{env}: {pp} stages" + ("" if ipc is False else
-                                        f" (the IPC boundary unknown: no {_log_name(src)}; 2 x over it)")
+                                        " (the IPC boundary unknown: no prefill log; 2 x over it)")
 
 
 def log_passes(run: str | None, t_lo: float, t_hi: float,
                point: str | None = None) -> tuple[list[tuple[float, int, int, int, float]], str]:
-    """The head's prefill passes in [t_lo, t_hi] from the producer's log on its clock (RunSource.log): (epoch, new
+    """The head's prefill passes in [t_lo, t_hi] from the producer's log on its clock (SkillRun.log): (epoch, new
     tokens, context = sum over its rows of done + new, rows, position work = sum of new x (done + new / 2))."""
     src = _source(run)
     log = src.log("prefill", point) if src else None
     if log is None or log.fmt != "atom":
-        return [], f"no per-pass log ({_log_name(src) if src else 'no readable run dir'}" + (
+        return [], f"no per-pass log ({'the prefill log' if src else 'no readable run dir'}" + (
             f": {log.fmt} format, not parsed)" if log else ")")
     out = []
     try:
@@ -193,8 +189,8 @@ def log_passes(run: str | None, t_lo: float, t_hi: float,
                 out.append((float(t), int(g.group(5)), sum(d + n for d, n in zip(done, new)), int(g.group(4)),
                             sum(n * (d + n / 2) for d, n in zip(done, new))))
     except OSError as e:
-        return [], f"{_log_name(src)} unreadable ({e.strerror})"
-    return out, f"{_log_name(src)} 'Scheduled prefill batch' ({len(out)} passes in the imported range)"
+        return [], f"the prefill log unreadable ({e.strerror})"
+    return out, f"the prefill log 'Scheduled prefill batch' ({len(out)} passes in the imported range)"
 
 
 # -- part 1: pass time ----------------------------------------------------------------------
@@ -531,30 +527,9 @@ def _store_log(path: Path) -> dict | None:
     return {"file": path.name, "host": h["host"] if h else None, "numa": numa, "owners": owners}
 
 
-_NUMA_KEYS = ("free_gib", "page_cache_gib", "pins_gib", "reserve_gib", "total_gib", "compaction_timed_out_s",
-              "free_2m_gib", "owners_factor", "owners_gib", "owners_planned_gib")
-
-
 def _store_logs(run: str | None) -> list[Path]:
     d = Path(run) if run else None
     return sorted(d.glob("store-start.log")) + sorted(d.glob("store-d*.log")) if d and d.is_dir() else []
-
-
-def store_start_nodes(run: str | None) -> list[dict]:
-    """One flat dict per Store start log (an importer's ``atom.store_start`` instant args): file, host, per NUMA
-    node k ``numa<k>_<key>`` (_NUMA_KEYS), per owner line i ``owner<i>_{role,host,gib,planned_gib}``."""
-    out = []
-    for f in _store_logs(run):
-        nd = _store_log(f)
-        if not nd:
-            continue
-        a: dict = {"file": nd["file"], "host": nd["host"] or ""}
-        for k, x in sorted(nd["numa"].items()):
-            a.update({f"numa{k}_{key}": x[key] for key in _NUMA_KEYS if x.get(key) is not None})
-        for i, o in enumerate(nd["owners"]):
-            a.update({f"owner{i}_{key}": o[key] for key in ("role", "host", "gib", "planned_gib")})
-        out.append(a)
-    return out
 
 
 def _nodes_from_trace(tp) -> list[dict]:
@@ -580,18 +555,11 @@ def _nodes_from_trace(tp) -> list[dict]:
 def store_shrink(run: str | None, capacity: dict | None = None, tp=None) -> dict:
     """Why the Store came up below its plan: per Store node and NUMA node the free memory and page cache before the
     Store started, compaction, and the owners' autosize, from the trace's ``atom.store_start`` instants, else the
-    kit's Store start logs; {"measured": False, "needs": ...} when neither has them."""
+    run dir's Store start logs; {"measured": False, "needs": ...} when neither has them."""
     if capacity is None and tp is not None:
         r = _rows(tp, "SELECT substr(a.key, 7) AS k, coalesce(a.real_value, a.int_value, a.string_value) AS x FROM slice s "
                       "JOIN args a USING (arg_set_id) WHERE s.name = 'atom.store_capacity' AND a.key GLOB 'debug.*'")
         capacity = {x["k"]: x["x"] for x in r} or None
-    if capacity is None and run:
-        try:
-            from hostview.legacy.kit_run import store_capacity
-
-            capacity = store_capacity(run)
-        except Exception:  # noqa: BLE001 - no Store check: the ratio is not known
-            capacity = {}
     cap = capacity or {}
     ratio = cap["usable_gib"] / cap["planned_gib"] if cap.get("usable_gib") and cap.get("planned_gib") else None
     out = {"usable_gib": cap.get("usable_gib"), "planned_gib": cap.get("planned_gib"), "have_gib": cap.get("have_gib"),
@@ -657,7 +625,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     out: dict = {"version": LEDGER_VERSION, "run": run, "point": point}
     a = _rows(tp, "SELECT * FROM atom_cap_a")
     if not a:
-        from hostview.coverage import ENGINE_CHANGE
+        from hostview.export.tracks import ENGINE_CHANGE
 
         return {**out, "skipped": ("no PP stage engine metrics (atom:pp_stage_seconds_total arrives with "
                                    f"{ENGINE_CHANGE}); a device-busy share alone is an upper bound of compute")}
@@ -932,7 +900,7 @@ def render_md(led: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m hostview.capacity", description=__doc__.split("\n")[0])
     ap.add_argument("trace")
-    ap.add_argument("--run", help="the kit run dir (default: the trace's own)")
+    ap.add_argument("--run", help="the run dir (default: the trace's own)")
     ap.add_argument("--budget", type=float, help="tokens a full step (default: the run's max-num-batched-tokens)")
     ap.add_argument("--hop-us", type=float, default=0.0, help="PP hop transfer that blocks the receiver, us a token")
     ap.add_argument("--aux-us", help="per hop, comma list: transfer that lands before the receiver's forward ends, us a token")

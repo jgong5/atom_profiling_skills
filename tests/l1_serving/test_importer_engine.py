@@ -100,17 +100,6 @@ def test_capacity_inputs_through_the_run_source(tmp_path):
         16384.0, "ATOM main's default (no --max-num-batched-tokens in launch/prefill.json)")
 
 
-def test_kit_inputs_through_the_run_source(kit_run):
-    from hostview import capacity, decode_index, stagefit
-
-    run, point = kit_run
-    assert stagefit.token_budget(str(run)) == (16384.0, "p/env.txt")
-    inflight, why = capacity._env_inflight(str(run), 2, point)
-    assert inflight == 4 and why == "ATOM_PP_MAX_INFLIGHT=0 in p/env.txt: 2 x 2 stages (the IPC stage boundary, p/server.log)"
-    cfg = decode_index.decode_config(str(run), "D0-b2")
-    assert cfg is not None and cfg["seats"] == "64"
-
-
 def test_decode_config_from_a_launch_snapshot(tmp_path):
     from hostview import decode_index
 
@@ -184,3 +173,61 @@ def test_card_and_compare(pr_trace, sp, tp_bin):
     assert eng["producer GPU us/token, busiest stage (engine computed tokens)"].a > 0 and not any(r.note for r in rows.values())
     cfg, _inst, notes = compare._config_diff(a, a)
     assert (cfg, notes) == ([], [])  # one run's launches against themselves
+
+
+def _export(run, out: str) -> dict[str, list]:
+    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+    from hostview.export.run import export_run
+
+    export_run(str(run), out, point=sf.POINT, agg_jobs=1)
+    return trace_canon.decoded(out)
+
+
+def _counter(tracks: dict[str, list], suffix: str) -> list[tuple[int, float]]:
+    (ev,) = [ev for k, ev in tracks.items() if k.endswith(suffix)]
+    return [(ts, v) for _, ts, v in ev]
+
+
+def test_an_engine_track_row_reaches_the_trace(tmp_path, monkeypatch):
+    """A row added to ENGINE_TRACKS is a track of its scope's process, one per value of its each labels; the
+    coverage families are the rows' (the decode steps' stand-in on its forward-steps row)."""
+    from hostview import coverage
+    from hostview.export import importer, tracks
+
+    rows = (tracks.EngineTrack("scheduler", "running x2", "", "gauge", "atom:requests_running", scale=2.0),
+            tracks.EngineTrack("decode", "forwards/s tp_rank={tp_rank} (new)", "1/s", "rate",
+                               "atom:gpu_forward_seconds_count", each=("tp_rank",)))
+    monkeypatch.setattr(importer, "ENGINE_TRACKS", tracks.ENGINE_TRACKS + rows)
+    got = _export(sf.build(tmp_path / "runs", pr=True), str(tmp_path / "t.pftrace"))
+    assert {v for _, v in _counter(got, "P-a · scheduler (engine metrics) / running x2")} == {8}  # requests_running 4
+    assert {v for _, v in _counter(got, "D0-a · decode engine (engine metrics) / forwards/s tp_rank=1 (new)")} == {8.0}
+    assert sorted(k for k in got if k.endswith("(new)")) == [
+        f"{node} · decode engine (engine metrics) / forwards/s tp_rank={r} (new)"
+        for node, r in (("D0-a", "0"), ("D0-a", "1"), ("D1-b", "1"))]  # one track per tp_rank the target exports
+    steps = tracks.ENGINE_TRACKS[[t.coverage for t in tracks.ENGINE_TRACKS].index("forward-steps")]
+    assert steps.stand_in[2] == tracks.STEPS_STAND_IN and coverage.ENGINE["forward-steps"][1].endswith(
+        'atom:decode_batch_size_count{dp_rank="0"} stands in')
+    assert set(coverage.ENGINE) == {t.coverage for t in tracks.ENGINE_TRACKS if t.coverage}
+
+
+def test_prefill_passes_from_the_log_per_scrape_interval(tmp_path):
+    """'Scheduled prefill batch' lines counted per scrape interval of the producer (log seconds int(a)+1 .. int(b)),
+    and the share of them below 16,320 new tokens."""
+    from hostview.runsrc import SkillRun
+
+    run = sf.build(tmp_path / "runs")
+    got = _export(run, str(tmp_path / "t.pftrace"))
+    log = SkillRun(run).log("prefill", sf.POINT)
+    with log.path.open() as f:
+        passes = [(t, "4000 new" in line) for t, line in log.stamped(f, "Scheduled prefill batch")]
+    scrapes = [ts / 1e9 for ts, _ in _counter(got, "P-a · scheduler (engine metrics) / requests_running")]
+    want_n, want_share = [], []
+    for a, b in zip(scrapes, scrapes[1:]):
+        small = [s for t, s in passes if int(a) < int(t) <= int(b)]
+        want_n.append(len(small))
+        if small:
+            want_share.append(round(sum(small) / len(small), 4))
+    n = _counter(got, "P-a · scheduler (engine metrics) / prefill passes per interval (server.log)")
+    share = _counter(got, "P-a · scheduler (engine metrics) / prefill small-pass share (< 16,320 new tok)")
+    assert [v for _, v in n] == want_n and sum(want_n) > 10 and 0 < sum(want_share) < len(want_share)
+    assert [v for _, v in share] == want_share

@@ -13,8 +13,7 @@ more traces give a wide table. Beside the trace: an ``atom.agentx`` module's
 tables when that module exists, and the engine rows (``atom_metrics_engine``:
 producer computed tokens and prefix hits, batch tokens, queue p90, per-token GPU
 time, pipeline efficiency, Store loads, decode context, generated tokens,
-acceptance, preemptions, P->D p90) read from the trace's engine tracks for a kit
-and a skill run alike. An engine row whose series one trace lacks is 'not
+acceptance, preemptions, P->D p90) read from the trace's engine tracks. An engine row whose series one trace lacks is 'not
 comparable: <series> absent on A' (a build that gains a metric is no change).
 
 Two traces also get a verdict line that splits the tok/s/GPU
@@ -28,9 +27,8 @@ tok/s/GPU ratio is a product of factors (feed or seats, step fullness, request
 mix, context per token, slow nodes and the rows they pile up, per-token cost)
 and each factor is read as one of those causes; only a role whose host changed
 can read the node. The config change: each server's launch argv and filtered
-environ (the ``atom.launch`` instants of a skill run), a kit run's sweep env;
-a server without a launch snapshot leaves the config not read, and a kit run
-against a skill run diffs argv only (config sources differ).
+environ (the ``atom.launch`` instants); a server without a launch snapshot
+leaves the config not read.
 """
 
 from __future__ import annotations
@@ -58,9 +56,8 @@ SECTION_ORDER = (
     "run", ENGINE, NORM, "producer", "producer scheduler", "producer PP stage", "P->D transfer", "decode", "router",
     AGENTX, AGENTX_DETAIL, "Store", "GPU", "GC (engine metrics)", "GC (spans)", "node", "loops (spans)",
     "PP stage host (spans)", "head spans", "pd-send (spans)", "other counters", "process CPU", "threads",
-    "threads (kit probe)",
 )
-DETAIL = {"process CPU", "threads", "threads (kit probe)", AGENTX_DETAIL}  # not in 'what moved'
+DETAIL = {"process CPU", "threads", AGENTX_DETAIL}  # not in 'what moved'
 RESULT = (  # (section, metric, scope): the headline rows
     ("run", TOK_GPU, "run"), ("run", "req/s (client)", "run"), ("run", "TTFT p50", "run"),
     ("run", "TPOT p90", "run"), ("run", "latency mean", "run"), ("run", "requests in flight (client)", "run"),
@@ -101,7 +98,7 @@ class Run:
     nodes: dict[str, str] = field(default_factory=dict)  # role tag -> host
     rows: dict[tuple[str, str, str], Metric] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-    norm: dict = field(default_factory=dict)  # stage fit / decode index readings, the verdict page's role, launches, a kit's sweep env
+    norm: dict = field(default_factory=dict)  # stage fit / decode index readings, the verdict page's role, launches
     absent: dict[tuple[str, str, str], tuple[Metric, str]] = field(default_factory=dict)  # engine rows without a series
 
     def add(self, m: Metric) -> None:
@@ -116,8 +113,8 @@ class Run:
 
 
 # -- loading ---------------------------------------------------------------------
-def load(path: str, label: str, kit: bool = True, refs: dict | None = None) -> Run:
-    """A trace's rows; ``kit`` also reads the run dir the trace names (a kit run's sweep env and launch argv)."""
+def load(path: str, label: str, refs: dict | None = None) -> Run:
+    """A trace's rows, and the verdict page beside it."""
     run = Run(path=path, label=label)
     tp = _tp(path)
     try:
@@ -147,7 +144,7 @@ def load(path: str, label: str, kit: bool = True, refs: dict | None = None) -> R
         run.norm["send_spans"] = _send_spans(tp)
     finally:
         tp.close()
-    _side_files(run, kit)
+    _side_files(run)
     run.norm["send_mode"] = _send_mode(run)
     return run
 
@@ -165,19 +162,24 @@ def _send_spans(tp) -> tuple[str | None, str]:
     return ("runner", "pd.xfer spans on a runner, no pd-send process") if r["xfer"] else (None, "")
 
 
+def _producer_env(run: Run) -> dict | None:
+    """The prefill server's launch env (its atom.launch snapshot); None without one."""
+    for d in (run.norm.get("launch") or {}).values():
+        snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
+        if snap is not None:
+            return snap[1]
+    return None
+
+
 def _send_mode(run: Run) -> tuple[str | None, str]:
     """How the producer sends P->D, (mode, source): 'send process' (ATOM_PD_SEND_PROCESS on) or 'runner' (its send
-    workers, ATOM's default): the prefill server's launch env, a kit run's sweep env, else the spans; None unknown."""
+    workers, ATOM's default): the prefill server's launch env, else the spans; None unknown."""
     for d in (run.norm.get("launch") or {}).values():
         snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
         if snap is not None:
             x = snap[1].get("ATOM_PD_SEND_PROCESS")
             return ("send process" if str(x).lower() in SEND_PROCESS_ON else "runner",
                     f"{d['name']} launch env ATOM_PD_SEND_PROCESS={'unset (the default 0)' if x is None else x}")
-    env = run.norm.get("env") or {}
-    if "ATOM_PD_SEND_PROCESS" in env:
-        x = env["ATOM_PD_SEND_PROCESS"]
-        return "send process" if str(x).lower() in SEND_PROCESS_ON else "runner", f"sweep env ATOM_PD_SEND_PROCESS={x}"
     return run.norm.get("send_spans") or (None, "")
 
 
@@ -810,8 +812,8 @@ def _decode_norm(tp, run: Run, ref: dict) -> None:
                        "time", -1, "decode_index"))
 
 
-def _side_files(run: Run, kit: bool) -> None:
-    """The verdict page beside the trace (limiting role, validity) and, with kit, the run's sweep env (config)."""
+def _side_files(run: Run) -> None:
+    """The verdict page beside the trace (limiting role, validity)."""
     r, p = str(run.meta.get("run") or "").rstrip("/"), run.meta.get("point")
     f = Path(run.path).parent / "verdict.json"
     if r and p and f.is_file():
@@ -825,12 +827,6 @@ def _side_files(run: Run, kit: bool) -> None:
                                    "invalid": v.get("invalid") or ""}
         elif v:
             run.notes.append(f"verdict.json beside the trace is another point's ({v.get('point')}): not read")
-    s = Path(r) / "sweep.json" if kit and r else None
-    if s and s.is_file():
-        try:
-            run.norm["env"] = json.loads(s.read_text()).get("env") or {}
-        except (OSError, ValueError) as e:
-            run.notes.append(f"sweep.json: unreadable ({e})")
 
 
 def _env_change(k: str, va, vb) -> str:
@@ -872,51 +868,9 @@ def _snapshot(d: dict) -> tuple[list[str], dict] | None:
         return None
 
 
-def _kit_argv(run: Run) -> dict[str, list[str]]:
-    """A kit run's servers' argv (prefill / decode<i>, the run dir's ARGS lines) through its RunSource; {} when the
-    trace names no readable kit run."""
-    from hostview.runsrc import KitRun
-
-    r = str(run.meta.get("run") or "")
-    if not r or not KitRun.detect(r):
-        return {}
-    src = KitRun(r)
-    names = ["prefill"] + [f"decode{i}" for i in range(int(src.sweep().get("n_decode", 0)))]
-    return {n: s["argv"] for n in names if (s := src.launch(n)) and s.get("argv")}
-
-
-def _skill_aliases(run: Run) -> dict[str, str]:
-    """A skill run's launch names by the kit's server names: prefill, decode<i> (decode servers in name order)."""
-    srv = [d for d in run.norm.get("launch", {}).values() if d.get("kind") == "server"]
-    out = {d["name"]: d["name"] for d in srv if d.get("role") == "prefill"}
-    pre = next(iter(out), None)
-    out = {"prefill": pre} if pre else {}
-    for i, d in enumerate(sorted((d for d in srv if d.get("role") == "decode"), key=lambda d: d["name"])):
-        out[f"decode{i}"] = d["name"]
-    return out
-
-
 def _config_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str], list[str]]:
     """(config differences, instrumentation-only differences, notes). Config None = not read: a server without a launch
-    snapshot, no sweep env, or a kit run against a skill run (env not attributed, argv still diffed in the notes)."""
-    ka, kb = (r.meta.get("run_schema") != "skill" for r in (a, b))
-    if ka and kb:  # two kit runs: the sweep env
-        ea, eb = a.norm.get("env"), b.norm.get("env")
-        if ea is None or eb is None:
-            return None, [], []
-        cfg, inst = _env_items(ea, eb)
-        return cfg, inst, []
-    if ka != kb:  # a kit run's env against a launch snapshot: argv only, by server alias
-        kit, skill = (a, b) if ka else (b, a)
-        kargv, alias = _kit_argv(kit), _skill_aliases(skill)
-        notes = ["config sources differ (kit env vs launch snapshot): env diff not attributed"]
-        for k in sorted(set(kargv) & set(alias)):
-            snap = _snapshot(skill.norm["launch"][alias[k]])
-            if snap is None:
-                continue
-            ma, mb = (flags(kargv[k]), flags(snap[0])) if ka else (flags(snap[0]), flags(kargv[k]))
-            notes += _env_items(ma, mb, f"{k} argv: ")[0]
-        return None, [], notes
+    snapshot."""
     la, lb = a.norm.get("launch") or {}, b.norm.get("launch") or {}
     if not la or not lb:
         return None, [], [f"config not read: no atom.launch instant in {' and '.join(n for n, x in (('A', la), ('B', lb)) if not x)}"]
@@ -994,13 +948,13 @@ def _bands(a: Run, b: Run, cfg: list[str] | None, notes: list[str]) -> list[Band
     out = []
     pa, pb = a.norm.get("producer") or {}, b.norm.get("producer") or {}
     if pa.get("t1") and pb.get("t1"):
-        ea, eb = a.norm.get("env"), b.norm.get("env")
-        # the stage fit's binding stages pace the pipeline only under one PP partition; the trace does not carry it
+        ea, eb = _producer_env(a), _producer_env(b)
+        # the stage fit's binding stages pace the pipeline only under one PP partition (the producer's launch env)
         unread = ea is None or eb is None
         split = unread or ea.get("PP_PARTITION") != eb.get("PP_PARTITION")
         k = "busiest" if split else "t1"
         what = ("stage fit, busiest stage, median of 30 s intervals: the PP partition "
-                + ("was not read (no sweep env)" if unread else "changed") if split
+                + ("was not read (no launch env of the producer)" if unread else "changed") if split
                 else f"stage fit, binding stages {pa['t1_stages']}, median of 30 s intervals")
         if pa[k] and pb[k]:
             out.append(Band("producer", "P", what, pa[k], pb[k], pa["host"], pb["host"], pa[k]["ratio"] > SLOW,
@@ -1308,8 +1262,8 @@ def _attribution_md(v: dict) -> list[str]:
               "| factor | class | reads as | effect on tok/s/GPU |", "|---|---|---|---|"]
         L += [f"| {f['factor']} | {f['class']} | {f['reads']} | {_pc(f['effect'])} |" for f in v["factors"]]
     L.append("")
-    L.append("- config (launch argv and env, a kit run's sweep env): " + (
-        "not read (a server without a launch snapshot, no kit run dir, --no-kit, or a kit run against a skill run)"
+    L.append("- config (launch argv and env): " + (
+        "not read (a server without a launch snapshot)"
         if v["config"] is None else "; ".join(v["config"]) or "same"))
     if v["instrumentation"]:
         L.append("- instrumentation only (not counted as config): " + "; ".join(v["instrumentation"]))
@@ -1469,7 +1423,7 @@ def main_compare(args) -> int:
     except (OSError, ValueError) as e:
         print(f"compare: reference not readable ({e})", flush=True)
         return 2
-    runs = [load(p, lab, kit=not args.no_kit, refs=refs) for p, lab in zip(paths, labels)]
+    runs = [load(p, lab, refs=refs) for p, lab in zip(paths, labels)]
     if len(runs) == 2:
         rows = diff(runs[0], runs[1], args.min_rel)
         if args.json:

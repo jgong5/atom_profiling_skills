@@ -4,12 +4,11 @@
 
 """``export-run``: a run directory -> one Perfetto trace (contract section 3).
 
-With ``--point``: everything the run importer writes (``legacy.kit_run``: engine
+With ``--point``: everything the run importer writes (``export.importer``: engine
 scrape, node CSVs, aiperf request lanes) plus every ``<RUN>/sysprof/<node>/``
-node dir. The run dir's source is picked by ``runsrc.open_run``: ``run.json``
-(the skill's contract, SkillRun) or ``sweep.json`` (a kit run, KitRun). Without
-``--point``: only the node dirs, over a window given in epoch seconds (a bench
-run); run.json or sweep.json, when present, still names the nodes.
+node dir; the run dir is the skill's contract (``run.json``, ``runsrc.SkillRun``).
+Without ``--point``: only the node dirs, over a window given in epoch seconds (a
+bench run); run.json, when present, still names the nodes.
 
 Clocks: a skill run's hosts carry clock offsets (run.json). The importer shifts
 each stream it reads by its host's offset; here every node dir's data (spans,
@@ -17,10 +16,10 @@ samples, thread and process CPU, tracepoint notes) is written shifted by its
 node's host offset (``TraceWriter.shift_ns``). A drift above 1 ms between a
 host's start and end offsets is a note and an ``atom.clock`` warning.
 
-A sysprof process is ``node_pid(node, container pid)``: the pid import-kit
+A sysprof process is ``node_pid(node, container pid)``: the pid the importer
 gives a process its registry (the same procs.jsonl) maps to the container, so
-the kit's per-process counters and the sysprof threads share one process,
-named and labelled here. A kit process that only shares the number (a host
+the importer's per-process counters and the sysprof threads share one process,
+named and labelled here. An imported process that only shares the number (a host
 pid, ``pid_ns=host``, of another comm and title) keeps its own process; the
 sysprof one then moves to the node's container namespace (``CONTAINER_NS + node``).
 
@@ -71,8 +70,8 @@ from hostview.export.process import (
     write_process,
 )
 from hostview.export.tpnotes import TpNotes
-from hostview.legacy.kit_run import RunImporter, router_client_health
-from hostview.runsrc import KitRun, SkillRun, open_run
+from hostview.export.importer import RunImporter, router_client_health
+from hostview.runsrc import SkillRun
 from hostview.trace.writer import TraceWriter, node_pid
 
 S = 1_000_000_000
@@ -92,7 +91,7 @@ class MergedWriter(TraceWriter):
         super().__init__(path)
         self.claims: dict[int, tuple[str, list[str], int | None]] = {}
         self.claimed_uuid: dict[int, int] = {}
-        self.foreign: set[int] = set()  # claimed pids a kit process with a host pid took
+        self.foreign: set[int] = set()  # claimed pids an imported process with a host pid took
         self.threads: dict[tuple[int, int], int] = {}
 
     def thread(self, parent: int, pid: int, tid: int, name: str) -> int:
@@ -125,7 +124,7 @@ class MergedWriter(TraceWriter):
 
 
 def _same_process(ours: list[str], kits: list[str]) -> bool:
-    """A kit process with a host pid of our number is ours when its comm or title is
+    """An imported process with a host pid of our number is ours when its comm or title is
     our title's (one pid namespace: a bench, or a container sharing the host's)."""
     title = next((lb[6:] for lb in ours if lb.startswith("title=")), "")
     kv = dict(lb.split("=", 1) for lb in kits if "=" in lb)
@@ -144,8 +143,8 @@ class _RunPart(RunImporter):
     def write(self) -> None:
         lane = self._run_track()
         self.node_tracks()  # as RunImporter.run_all
-        for name in ("_probe_tracks", "_engine_tracks", "_requests"):
-            getattr(self, name)()
+        self._engine_tracks()
+        self._requests()
         router_client_health(self)
         self.finish(lane)
 
@@ -166,7 +165,7 @@ def _fill_roles(procs: dict[str, ProcRec], tag: str, problems: list[Problem]) ->
 
 
 def _proc_counters(w: TraceWriter, up: int, path: str, t_range: tuple[int, int], cpu_name: str) -> None:
-    """proc/<key>.csv (whole-process ticks, threads, RSS) -> the kit's process counter names
+    """proc/<key>.csv (whole-process ticks, threads, RSS) -> the importer's process counter names
     (CPU as ``cpu_name``)."""
     f = complete_lines(path)
     first = f.readline()
@@ -365,7 +364,7 @@ def export_run(
 ) -> list[str]:
     """``cut`` (seconds after the window start; one (A, B) or several): those parts are
     exported in detail (+-``CUT_PAD_S``), the first is the profiling window, each a
-    'detail window'; kit data keeps its range. ``aggregate`` (default: on with a cut)
+    'detail window'; the importer's data keeps its range. ``aggregate`` (default: on with a cut)
     adds the whole uncut range's per-second span sums (``export.aggregate``) and a
     'full window'. An hour of PP8 spans is ~10^8 slices: cut it, aggregate the rest."""
     runp = Path(run)
@@ -400,20 +399,20 @@ class ExportIncomplete(Exception):
 def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tuple[float, float] | None, pad_s: float,
             cuts: list[tuple[float, float]], agg_on: bool, bin_s: int, agg_jobs: int | None, notes: list[str]) -> int:
     """export_run's body: everything into w (left open); the number of export problems."""
-    src = open_run(runp) if point or SkillRun.detect(runp) or KitRun.detect(runp) else None
-    kit = _RunPart(runp, point, w, src) if point else None  # the run importer's part
-    full = kit.win if kit is not None else window  # the point's (uncut) window
-    if kit is not None:
-        full_range = (_ns(kit.t0), _ns(kit.t1))
-        kit_nodes = kit.nodes
+    src = SkillRun(runp) if point or SkillRun.detect(runp) else None
+    imp = _RunPart(runp, point, w, src) if point else None  # the run importer's part
+    full = imp.win if imp is not None else window  # the point's (uncut) window
+    if imp is not None:
+        full_range = (_ns(imp.t0), _ns(imp.t1))
+        run_nodes = imp.nodes
     else:
         full_range = (_ns(full[0] - pad_s), _ns(full[1] + pad_s))
-        kit_nodes = src.nodes() if src is not None else []
+        run_nodes = src.nodes() if src is not None else []
     details = _detail_windows(full, cuts, bin_s if agg_on else None, notes)
     win = details[0] if details else full
     if details:
-        if kit is not None:
-            kit.win = win  # import-kit's 'profiling window' slice: the SQL's window
+        if imp is not None:
+            imp.win = win  # the importer's 'profiling window' slice: the SQL's window
         for k, (f, t) in enumerate(details):
             notes.append(f"cut {k + 1}: {'profiling' if k == 0 else 'detail'} window {f:.0f}-{t:.0f} "
                          f"({t - f:g} s, +{f - full[0]:g} s)")
@@ -421,27 +420,26 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
     else:
         ranges = [full_range]
 
-    # node dir -> (index, tag): the run's nodes by name (a kit's: its hosts, also by short name), else appended
-    by_host = {n.name: n for n in kit_nodes}
-    by_short = {n.short: n for n in kit_nodes} if isinstance(src, KitRun) else {}
-    spans_of = {n.name: str(d) for n, d in src.spans_dirs()} if isinstance(src, SkillRun) else {}
-    offset_of = {n.idx: src.clock_offsets().get(n.host, 0.0) for n in kit_nodes} if src is not None else {}
+    # node dir -> (index, tag): the run's nodes by name, else appended
+    by_host = {n.name: n for n in run_nodes}
+    spans_of = {n.name: str(d) for n, d in src.spans_dirs()} if src is not None else {}
+    offset_of = {n.idx: src.clock_offsets().get(n.host, 0.0) for n in run_nodes} if src is not None else {}
     placed: list[tuple[NodeDir, NodeCtx]] = []
-    next_idx = len(kit_nodes)
+    next_idx = len(run_nodes)
     for nd in node_dirs(run):
         short = nd.host.rsplit("-", 1)[-1]
-        n = by_host.get(nd.host) or by_short.get(short)
+        n = by_host.get(nd.host)
         if n is not None and spans_of.get(n.name) and spans_of[n.name] != os.path.join(nd.path, "spans"):
             nd.extra_spans.append(spans_of[n.name])  # attach mode: the servers' own spans dir
         if n is not None:
             placed.append((nd, NodeCtx(n.idx, n.tag)))
         else:
-            placed.append((nd, NodeCtx(next_idx, f"N{next_idx}-{short}" if kit_nodes else short)))
+            placed.append((nd, NodeCtx(next_idx, f"N{next_idx}-{short}" if run_nodes else short)))
             next_idx += 1
     if next_idx >= CONTAINER_NS:
         raise SystemExit(f"export-run: {next_idx} nodes, at most {CONTAINER_NS - 1}")
 
-    # claims: every sysprof process's pid, name and labels, before the kit names processes
+    # claims: every sysprof process's pid, name and labels, before the importer names processes
     plan: list[tuple[NodeDir, NodeCtx, list[tuple[ProcRec, int]]]] = []
     problems: list[Problem] = []
     for nd, ctx in placed:
@@ -483,13 +481,13 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
         if agg_on:
             t_first = min(t_first, full_range[0])
         w.claim(RUN_PID, "run", ["role=run"], 0)
-        w.clock_identity(min(t_first, _ns(kit.t0)) if kit is not None else t_first)
-        if kit is not None:
-            kit.write()
-            notes.extend(kit.notes)
+        w.clock_identity(min(t_first, _ns(imp.t0)) if imp is not None else t_first)
+        if imp is not None:
+            imp.write()
+            notes.extend(imp.notes)
         run_u = w.process(RUN_PID, "run", ["role=run"], 0)
-        lane = w.track(run_u, "sysprof" if kit is not None else "run phases")
-        if kit is None:
+        lane = w.track(run_u, "sysprof" if imp is not None else "run phases")
+        if imp is None:
             w.instant(lane, _ns(win[0]), "atom.contract", {"contract": CONTRACT, "source": "sysprof export-run", "run": run})
             w.slice(lane, _ns(win[0]), _ns(win[1]) - _ns(win[0]), "profiling window", {"what": "window given to export-run"})
             w.ui_state(_ns(win[0]), _ns(win[1]))
@@ -522,15 +520,15 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
             w.shift_ns = tp_notes.shift_ns = -round(offset_of.get(ctx.idx, 0.0) * S)
             if w.shift_ns:
                 notes.append(f"{ctx.tag}: clock offset {-w.shift_ns / 1e6:+.3f} ms applied")
-            # the kit's sched CSV counts every process of a node it has: a sysprof process
+            # the importer's sched CSV counts every process of a node it has: a sysprof process
             # it did not map is there under its host pid, so its own CPU gets another name
-            kit_counts_node = kit is not None and bool(kit.procs.get(ctx.idx))
+            kit_counts_node = imp is not None and bool(imp.procs.get(ctx.idx))
             for rec, tpid in entries:
                 tag = f"{ctx.tag} pid {rec.pid}"
                 try:
                     name, lbs, rank = w.claims[tpid]
                     kit_named = tpid in w.claimed_uuid
-                    if tpid in w.foreign:  # a kit process holds this number as a host pid
+                    if tpid in w.foreign:  # an imported process holds this number as a host pid
                         tpid = node_pid(CONTAINER_NS + ctx.idx, rec.pid)
                         notes.append(f"{tag}: a kit host pid has the same number; moved to {tpid}")
                         w.claim(tpid, name, lbs, rank)
@@ -566,7 +564,7 @@ def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tu
         notes.extend(tp_notes.write(w))
     except Exception as e:  # noqa: BLE001 - the slices are written; only the notes are lost
         problems.append(Problem("tp notes", "", f"tracepoint notes not written ({type(e).__name__}: {e})"))
-    if kit is not None and not len(tp_notes):  # a run's import says what the absent notes would have given
+    if imp is not None and not len(tp_notes):  # a run's import says what the absent notes would have given
         cov.write(w, lane, _ns(win[0]), {"tracepoints": cov.TP_UNMEASURED})
     for p in problems:
         notes.append(f"export problem: {p.note()}")
@@ -637,7 +635,7 @@ def _raise_on_sigterm(signum: int, _frame) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m hostview.export.run",
-                                 description="a run dir (run.json or kit files, and/or sysprof/<node>/ dirs) -> one trace")
+                                 description="a run dir (run.json and/or sysprof/<node>/ dirs) -> one trace")
     add_arguments(ap)
     return run_arguments(ap.parse_args(argv))
 

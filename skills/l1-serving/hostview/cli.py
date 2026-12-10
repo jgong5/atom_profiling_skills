@@ -89,15 +89,6 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-def cmd_import_kit(args) -> int:
-    from hostview.legacy.kit_run import import_kit_run
-
-    for note in import_kit_run(args.run, args.point, args.out):
-        print(note)
-    return 0
-
-
-
 MODULE_CMDS = ("capacity", "pointsum", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
 
 
@@ -105,12 +96,6 @@ def cmd_module(args) -> int:
     import importlib
 
     return importlib.import_module(f"hostview.{args.cmd}").main(args.rest)
-
-
-def cmd_convert_kit(args) -> int:
-    from hostview import convert
-
-    return convert.main(args.rest)
 
 
 def cmd_export_run(args) -> int:
@@ -129,8 +114,6 @@ def main(argv: list[str] | None = None) -> int:
         import importlib
 
         return importlib.import_module(f"hostview.{argv[0]}").main(argv[1:])
-    if argv and argv[0] == "convert-kit":  # its own CLI too (hostview.convert)
-        return cmd_convert_kit(argparse.Namespace(rest=argv[1:]))
     ap = argparse.ArgumentParser(prog="python -m hostview")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("card", help="print the bottleneck card of a trace")
@@ -150,8 +133,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--labels", help="comma-separated names, one per trace")
     p.add_argument("--min-rel", type=float, default=0.03, help="smallest relative change shown (default 0.03)")
     p.add_argument("--top", type=int, default=25, help="rows per section (0 = all)")
-    p.add_argument("--no-kit", action="store_true",
-                   help="do not read the run dir the trace names (a kit run's sweep env and launch argv)")
     p.add_argument("--stage-ref", help="stage-fit reference JSON (atom.stagefit) for the producer noise band "
                                        "(default: $ATOM_SYSPROF_STAGE_REF)")
     p.add_argument("--decode-ref", help="decode-index reference JSON (decode_index) for the decode noise band "
@@ -190,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=9001)
     p.add_argument("--ip-address", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     p.set_defaults(fn=cmd_serve)
-    p = sub.add_parser("export-run", help="a run dir (run.json or kit files, and/or sysprof/<node>/ dirs) -> one trace")
+    p = sub.add_parser("export-run", help="a run dir (run.json and/or sysprof/<node>/ dirs) -> one trace")
     p.add_argument("run")
     p.add_argument("--point", help="the run's point (points/<P>/): include everything the run importer writes")
     p.add_argument("-o", "--out", required=True, help="output .pftrace (.gz compresses)")
@@ -209,15 +190,5 @@ def main(argv: list[str] | None = None) -> int:
                    help="worker processes for the aggregates and the sample scans (default: CPUs allowed, at most "
                         "8, minus 1; 1 = in-process)")
     p.set_defaults(fn=cmd_export_run)
-    p = sub.add_parser("convert-kit", add_help=False,
-                       help=("one point of a perf-kit run as a sysprof run dir, raw streams symlinked (KIT_RUN "
-                             "--point P -o RUN [--cut A:B|window] [--pad S] [--keep] [--interactivity FILE])"))
-    p.add_argument("rest", nargs=argparse.REMAINDER)
-    p.set_defaults(fn=cmd_convert_kit)
-    p = sub.add_parser("import-kit", help="convert a perf-kit run directory into a run trace")
-    p.add_argument("run")
-    p.add_argument("point")
-    p.add_argument("out")
-    p.set_defaults(fn=cmd_import_kit)
     args = ap.parse_args(argv)
     return args.fn(args)

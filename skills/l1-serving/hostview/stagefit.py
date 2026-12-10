@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import statistics
 from pathlib import Path
 
@@ -47,8 +46,7 @@ MNBT_DEFAULT = 16384.0  # ATOM main's --max-num-batched-tokens default (engine/a
 
 
 def token_budget(run: str | None) -> tuple[float | None, str]:
-    """The producer's tokens per step (--max-num-batched-tokens) from its launch argv (the run's RunSource: a skill
-    run's launch snapshot, a kit run's p/env.txt ARGS line, else the kit's P_MNBT); a skill run's full argv without
+    """The producer's tokens per step (--max-num-batched-tokens) from its launch snapshot's argv; a full argv without
     the flag is ATOM main's default. (None, "") when nothing says. verdict.py's P3 reads it the same way."""
     from hostview.runsrc import open_run
 
@@ -61,12 +59,6 @@ def token_budget(run: str | None) -> tuple[float | None, str]:
     v = launchfacts.parse("max_num_batched_tokens", launchfacts.option(argv, ("--max-num-batched-tokens",)))
     if v is not None:
         return float(v), snap["source"]
-    if src is not None and src.schema == "kit":
-        try:
-            m = re.search(r"P_MNBT=(\d+)", (Path(run) / "kit.env").read_text(errors="replace"))
-        except OSError:
-            m = None
-        return (float(m.group(1)), "kit.env") if m else (None, "")
     if argv:
         return MNBT_DEFAULT, f"ATOM main's default (no --max-num-batched-tokens in {snap['source']})"
     return None, ""

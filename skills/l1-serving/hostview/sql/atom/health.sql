@@ -4,7 +4,7 @@
 --
 -- atom.health: did the point's GPUs run? Per GPU process its KFD-evicted time ('kfd evicted share*',
 -- 'kfd sampled', 'kfd evictions'), per node the sampler's spans ('kfd sampler') and the kernel memory
--- series ('<node> · node memory (kernel)'), from import-kit.
+-- series ('<node> · node memory (kernel)'), from the run importer.
 
 INCLUDE PERFETTO MODULE atom.base;
 

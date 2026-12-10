@@ -435,7 +435,7 @@ def test_s4_queue_vs_write_sources_in_order():
     ok, txt, src = verdict._pd_queue_write(v, {}, {}, by_tp)
     assert ok is None and src.endswith("spans: no send paired with a listener submit span; the queues there come from "
                                        "the tracepoints (read above)")
-    c = verdict._s4(v, {"summary": {"pd_util_max": 0.5}}, {}, spans)
+    c = verdict._s4(v, {"summary": {"pd_util_max": 0.5}}, spans)
     assert c.passed is False and "queue vs send per stage (mean): worst stage 0 9.0 vs 3.0 ms" in c.note
     assert "(source: spans (atom_pd_send_summary" in c.note
 
@@ -478,7 +478,7 @@ def _s4_verdict(verdict, tp_rows: list[dict]):
     v.producer = {"handoff": {"finished_per_s": 5.0, "deferred_free": None}, "segments": {}}
     verdict._hold(v, {"legs": {"send": 1.0}, "pdsend": []})
     v.tp = {"source": "run trace", "pd_send": tp_rows}
-    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, {}, None))
+    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, None))
     verdict._tp_criteria(v)
     return v
 
@@ -527,10 +527,9 @@ def test_engine_family_causes():
         x.schema, x.coverage = schema, cov
         return x
 
-    kit = verdict._engine_why(v("kit", {}), "prefill-admission")
-    assert kit == ("not measured: needs atom:prefill_admission_stops_total, atom:prefill_admission_gate_seconds_total "
-                   "(ROCm/ATOM#4369 (open)); absent from the scrape: the engine build lacks it or the kit's "
-                   "keep-list drops it")
+    no_row = verdict._engine_why(v("skill", {}), "prefill-admission")
+    assert no_row == ("not measured: needs atom:prefill_admission_stops_total, atom:prefill_admission_gate_seconds_total "
+                      "(ROCm/ATOM#4369 (open)); no coverage row of it in the trace")
     mpr = "not measured: needs atom:pd_send_phase_seconds (x); this ATOM build does not export it"
     assert verdict._engine_why(v("skill", {("pd-send-phase", "prefill"): mpr}), "pd-send-phase") == mpr
     re_import = verdict._engine_why(v("skill", {("pp-stage", "prefill"): "present"}), "pp-stage")
@@ -646,7 +645,8 @@ def test_the_fallback_summary_is_the_agents():
 
 
 def test_decode_steps_pick_dp_rank_0_then_the_stand_in():
-    from hostview.legacy.kit_run import STEPS_STAND_IN, RunImporter, Sample
+    from hostview.export.importer import RunImporter, Sample
+    from hostview.export.tracks import STEPS_STAND_IN
 
     fwd = {'atom:forward_steps_total{model="target",phase="decode",dp_rank="0"}': 10.0,
            'atom:forward_steps_total{model="target",phase="decode",dp_rank="1"}': 12.0,

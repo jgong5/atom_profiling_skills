@@ -324,18 +324,6 @@ aggregates. A trace takes its name only when complete: an export that lost
 data exits non-zero and leaves `<out>.partial`; a number from a trace whose
 export log lists problems is not a result.
 
-Older run directories of a site's own perf tooling (the legacy layout with
-`sweep.json` and per-point `point.json`) still read:
-`$SP import-kit <run> <point> out.pftrace`, or `$SP convert-kit <run>
---point <P> -o <new run> [--cut A:B|window --pad 60] [--keep]`, which writes
-one point as a sysprof run dir (raw streams symlinked; `--cut` and `--keep`
-rewrite only the scrape, a line at a time, with the scraper's keep-list
-from the package; the CPU-layout probe `points/<P>/cpu` comes along, so its
-role registry names the producer's processes when that node has no
-collector; what it does not carry is listed in `run.json`
-`converted_from.dropped`). Their coverage names the old scrape's keep-list
-as the cause of an absent series.
-
 ## 9. Reading a trace
 
 - Agents: `$SP card <trace>`, each row with its number and a note, then

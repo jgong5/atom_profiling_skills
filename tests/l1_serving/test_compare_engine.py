@@ -18,7 +18,7 @@ def cmp(sp, tp_bin, tmp_path):
     compare = sp.load("hostview.compare")
 
     def run(name: str, **kw):
-        return compare.load(st.build(tmp_path / f"{name}.pftrace", **kw), name, kit=False)
+        return compare.load(st.build(tmp_path / f"{name}.pftrace", **kw), name)
 
     return compare, run
 
@@ -83,9 +83,6 @@ def test_config_diff_from_launch_snapshots(cmp):
     assert cfg is None and notes == ["config not read: no launch snapshot for decode0"]
     ix = compare.Index(compare.diff(a, c, 0.03), a, c)
     assert compare.attribution(ix, 0.03)["config"] is None
-    k = run("k", run_schema="")  # a kit trace: its sweep env against a launch snapshot is not attributed
-    cfg, _inst, notes = compare._config_diff(k, a)
-    assert cfg is None and notes[0] == "config sources differ (kit env vs launch snapshot): env diff not attributed"
 
 
 def test_node_roles_cover_aggregated_nodes_and_server_keys(sp):

@@ -4,21 +4,15 @@
 
 """Where a run's inputs are: the source an importer reads instead of opening run-dir files itself.
 
-``RunSource`` is the protocol: nodes, a point's window and facts, the AIPerf dir, node telemetry, the /metrics
-scrape, server logs with their clock, launch snapshots, collector and spans dirs, clock offsets and the coverage of
-each input family. ``open_run`` picks the source of a run dir:
-
-- ``SkillRun``: the skill's run-directory contract (``run.json``, schema RUN_SCHEMA). Its manifest names the hosts
-  (exec prefix, clock offsets at the start and the end), the nodes (one pid namespace each: host, tag ``P`` /
-  ``D<i>`` / ``S<i>`` / ``R``, GPU set and its source, spans dir), the servers, router and services (role, node,
-  snapshot ``launch/<name>.json``, log locator), the load node and the observers. A point is
-  ``points/<P>/sysprof-point.json`` (``pointsum``; computed on the fly when absent) beside its AIPerf dir
-  ``aiperf/`` and its log slices ``logs/<server>.log``. Node telemetry is ``telemetry/<kind>-<host>.csv``, the
-  scrape ``telemetry/scrape.jsonl[.gz]`` with ``targets.json``, the collectors ``sysprof/<node>/``. A run that
-  ``convert-kit`` wrote from a kit run is a SkillRun too (run.json ``converted_from``).
-- ``KitRun``: a perf-kit run directory (``sweep.json``, ``points/<P>/point.json``, ``telemetry/``, ``p/``,
-  ``d<i>/`` and ``router/`` logs). A kit run's clock is UTC: its start is the run dir name's
-  ``-YYYYmmddHHMMSS`` suffix, and its windows and engine logs are UTC times of day.
+``SkillRun`` reads the skill's run-directory contract (``run.json``, schema RUN_SCHEMA): nodes, a point's window and
+facts, the AIPerf dir, node telemetry, the /metrics scrape, server logs with their clock, launch snapshots, collector
+and spans dirs, clock offsets and the coverage of each input family. Its manifest names the hosts (exec prefix, clock
+offsets at the start and the end), the nodes (one pid namespace each: host, tag ``P`` / ``D<i>`` / ``S<i>`` / ``R``,
+GPU set and its source, spans dir), the servers, router and services (role, node, snapshot ``launch/<name>.json``,
+log locator), the load node and the observers. A point is ``points/<P>/sysprof-point.json`` (``pointsum``; computed
+on the fly when absent) beside its AIPerf dir ``aiperf/`` and its log slices ``logs/<server>.log``. Node telemetry
+is ``telemetry/<kind>-<host>.csv``, the scrape ``telemetry/scrape.jsonl[.gz]`` with ``targets.json``, the
+collectors ``sysprof/<node>/``. Absent inputs are None / empty, never an exception.
 
 Clock offsets are a host's clock minus the reference (the driver's), ``shared/atomprof.clock_offset``'s sign: a
 stamp of that host maps to the reference as ``t - offset``.
@@ -32,7 +26,6 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
 
 VIRT_PID0 = 4_190_000  # virtual (non-OS) processes per node, below 2**22
 RUN_SCHEMA = "atom.sysprof.run/1"
@@ -42,9 +35,6 @@ _ATOM_TS = re.compile(r"^\[atom (\d\d):(\d\d):(\d\d)\] ")
 _MORE_TS = re.compile(r"^\[[\w.]+ (?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\] \d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
 _PCI = re.compile(r"^(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.\d$")  # the domain may be left out
 _TAG_ORDER = {"P": 0, "D": 1, "S": 2, "R": 3}
-_RUN_START = re.compile(r"-(\d{14})$")
-_CLIENT_START = re.compile(r"\bstart=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)Z")
-_ENV_LINE = re.compile(r"^([A-Z_][A-Z0-9_]*)=(.*)$")
 
 
 @dataclass
@@ -57,7 +47,7 @@ class Node:
     role: str  # "P", "D0", ...
     short: str = field(init=False)
     virt: int = 0
-    name: str = ""  # a skill run's [[node]] name (its sysprof/<name>/ dir); a kit run's host
+    name: str = ""  # the run's [[node]] name (its sysprof/<name>/ dir); its host when not given
     gpus: tuple[str, ...] = ()  # PCI ids or ROCR UUIDs
     gpu_source: str = ""  # spec | kfd | host-all | unidentified
 
@@ -160,240 +150,8 @@ def log_format(path: Path, env: dict | None = None) -> str:
     return LOG_MORE if more and not atom else LOG_ATOM
 
 
-class RunSource(Protocol):
-    """What an importer reads. Absent inputs are None / empty, never an exception."""
-
-    root: Path
-
-    schema: str  # "kit" | "skill"
-
-    def nodes(self) -> list[Node]: ...
-
-    def window(self, point: str) -> tuple[float, float]: ...  # epoch s on the reference clock
-
-    def point_args(self, point: str) -> dict: ...  # the 'profiling window' slice args
-
-    def aiperf_dir(self, point: str) -> Path | None: ...
-
-    def telemetry(self, host: str, kind: str) -> Path | None: ...
-
-    def scrape(self) -> tuple[Path, dict[str, Target]] | None: ...  # .jsonl or .jsonl.gz
-
-    def scrape_files(self) -> list[Path]: ...  # every scrape file, the gzipped one (older) first
-
-    def log(self, server: str, point: str | None = None) -> LogSlice | None: ...  # a server's name or role alias
-
-    def launch(self, name: str) -> dict | None: ...
-
-    def collector_dirs(self) -> list[tuple[Node, Path]]: ...
-
-    def spans_dirs(self) -> list[tuple[Node, Path]]: ...
-
-    def clock_offsets(self) -> dict[str, float]: ...  # host -> s
-
-    def coverage(self, point: str | None = None) -> dict[str, str]: ...  # family -> 'present' | status text
-
-    def targets(self, seen: Iterable[str] = ()) -> dict[str, Target]: ...  # seen: target names the scrape holds
-
-    def servers(self) -> list[dict]: ...  # name, role, node, kind (server | router | service)
-
-    def server_of(self, node: Node) -> str | None: ...  # the server the node runs (its log's name)
-
-    def scrape_host(self) -> str | None: ...  # whose clock stamps the scrape
-
-    def load_host(self) -> str | None: ...  # whose clock stamps the AIPerf records and log
-
-
-class KitRun:
-    """A perf-kit run directory as a RunSource, plus the kit-only inputs no other layout has (client.txt, the
-    CPU-layout probe)."""
-
-    schema = "kit"
-    _LOGS = {"prefill": ("p", "server.log"), "router": ("router", "router.log")}
-
-    def __init__(self, root: str | Path):
-        self.root = Path(root)
-        self._sweep: dict | None = None
-        self._points: dict[str, dict] = {}
-
-    @staticmethod
-    def detect(root: str | Path) -> bool:
-        return (Path(root) / "sweep.json").exists()
-
-    def sweep(self) -> dict:
-        if self._sweep is None:
-            self._sweep = json.loads((self.root / "sweep.json").read_text())
-        return self._sweep
-
-    def point(self, point: str) -> dict:
-        """The kit's points/<P>/point.json."""
-        if point not in self._points:
-            self._points[point] = json.loads((self.root / "points" / point / "point.json").read_text())
-        return self._points[point]
-
-    def start(self) -> dt.datetime:
-        """The run's start (UTC) from the dir name; ValueError without it."""
-        m = _RUN_START.search(self.root.name)
-        if not m:
-            raise ValueError(f"cannot read the run start from {self.root.name}")
-        return dt.datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(tzinfo=dt.UTC)
-
-    def nodes(self) -> list[Node]:
-        """sweep.json's hosts in order: P, then D0.. (n_decode), then N<i>; fresh objects each call."""
-        sweep = self.sweep()
-        roles = ["P"] + [f"D{i}" for i in range(int(sweep.get("n_decode", 0)))]
-        return [Node(i, h, roles[i] if i < len(roles) else f"N{i}") for i, h in enumerate(sweep["hosts"])]
-
-    def window(self, point: str) -> tuple[float, float]:
-        """point.json window_utc: the first wall times at or after the run's start."""
-        start = self.start()
-        out: list[dt.datetime] = []
-        for x in self.point(point)["window_utc"]:
-            t = dt.datetime.combine(start.date(), dt.time.fromisoformat(x), tzinfo=dt.UTC)
-            if t < start:
-                t += dt.timedelta(days=1)
-            if out and t < out[-1]:
-                t += dt.timedelta(days=1)
-            out.append(t)
-        return out[0].timestamp(), out[1].timestamp()
-
-    def point_args(self, point: str) -> dict:
-        pj = self.point(point)
-        infx = pj.get("infx", {})
-        args = {"window_utc": "-".join(pj["window_utc"]), "conc": pj.get("conc", 0), "topo": pj.get("topo", "")}
-        for k in ("tok_s_gpu", "tpot_p90_ms", "ttft_p50_s", "ttft_p90_s", "req_s"):
-            if k in infx:
-                args[k] = infx[k]
-        return args
-
-    def aiperf_dir(self, point: str) -> Path | None:
-        """A kit point dir is the AIPerf artifact dir (the client passes it as --output-artifact-dir)."""
-        d = self.root / "points" / point
-        return d if d.is_dir() else None
-
-    def telemetry(self, host: str, kind: str) -> Path | None:
-        p = self.root / "telemetry" / f"{kind}-{host}.csv"
-        return p if p.exists() else None
-
-    def targets(self, seen: Iterable[str] = ()) -> dict[str, Target]:
-        """The kit's fixed target names, and its Store masters (store<k>, from its telemetry/targets.json list or
-        ``seen``) on the producer node."""
-        n_decode = int(self.sweep().get("n_decode", 0))
-        out = {"prefill": Target("prefill", 0, "atom", "prefill"), "router": Target("router", 0, "router", "router")}
-        out.update({f"decode{i}": Target(f"decode{i}", i + 1, "atom", "decode") for i in range(n_decode)})
-        try:
-            listed = json.loads((self.root / "telemetry" / "targets.json").read_text())
-            names = [d.get("name") for d in listed if isinstance(d, dict)] if isinstance(listed, list) else []
-        except (OSError, ValueError):
-            names = []
-        for k in sorted({*names, *seen}):
-            if isinstance(k, str) and re.fullmatch(r"store\d*", k):
-                out[k] = Target(k, 0, "store", "store")
-        return out
-
-    def scrape(self) -> tuple[Path, dict[str, Target]] | None:
-        for name in ("scrape.jsonl", "scrape.jsonl.gz"):
-            if (p := self.root / "telemetry" / name).exists():
-                return p, self.targets()
-        return None
-
-    def scrape_files(self) -> list[Path]:
-        return [p for x in ("scrape.jsonl.gz", "scrape.jsonl") if (p := self.root / "telemetry" / x).exists()]
-
-    def servers(self) -> list[dict]:
-        """prefill on P, decode<i> on D<i>, the router on P: the kit's servers by its naming rule."""
-        nodes = self.nodes()
-        out = [{"name": "prefill", "role": "prefill", "node": nodes[0].host, "kind": "server"}]
-        out += [{"name": f"decode{n.role[1:]}", "role": "decode", "node": n.host, "kind": "server"}
-                for n in nodes if n.role.startswith("D")]
-        return out + [{"name": "router", "role": "router", "node": nodes[0].host, "kind": "router"}]
-
-    def _log_path(self, server: str) -> Path | None:
-        if server in self._LOGS:
-            return self.root.joinpath(*self._LOGS[server])
-        m = re.fullmatch(r"decode(\d+)", server)
-        return self.root / f"d{m.group(1)}" / "server.log" if m else None
-
-    def log(self, server: str, point: str | None = None) -> LogSlice | None:
-        """prefill / decode<i> / router: the run's whole log (a kit keeps one per server, not per point)."""
-        p = self._log_path(server)
-        return LogSlice(p, self.start().timestamp()) if p is not None and p.exists() else None
-
-    def launch(self, name: str) -> dict | None:
-        """prefill / decode<i> / router: the kit's env.txt, {"argv": the ARGS line split, "env": {NAME: value}}."""
-        p = self._log_path(name)
-        try:
-            text = (p.parent / "env.txt").read_text(errors="replace") if p is not None else None
-        except OSError:
-            return None
-        if text is None:
-            return None
-        lines = text.splitlines()[1:]  # the first is the kit's header: ROLE=<role> host=.. start=..
-        env = {m.group(1): m.group(2) for ln in lines if (m := _ENV_LINE.match(ln))}
-        args = next((ln[5:] for ln in lines if ln.startswith("ARGS ")), None)
-        return {"source": str((p.parent / "env.txt").relative_to(self.root)), "env": env,
-                "argv": args.split() if args is not None else None}
-
-    def collector_dirs(self) -> list[tuple[Node, Path]]:
-        """Per node its sysprof/<host> (or <short>) dir; the one holding procs.jsonl first."""
-        out = []
-        for n in self.nodes():
-            dirs = [d for x in (n.host, n.short) if (d := self.root / "sysprof" / x).is_dir()]
-            d = next((d for d in dirs if (d / "procs.jsonl").exists()), dirs[0] if dirs else None)
-            if d is not None:
-                out.append((n, d))
-        return out
-
-    def spans_dirs(self) -> list[tuple[Node, Path]]:
-        return [(n, d / "spans") for n, d in self.collector_dirs() if (d / "spans").is_dir()]
-
-    def clock_offsets(self) -> dict[str, float]:
-        return {}  # a kit run records none
-
-    def server_of(self, node: Node) -> str | None:
-        return "prefill" if node.role == "P" else f"decode{node.role[1:]}" if node.role.startswith("D") else None
-
-    def scrape_host(self) -> str | None:
-        return None
-
-    def load_host(self) -> str | None:
-        return None
-
-    def coverage(self, point: str | None = None) -> dict[str, str]:
-        """What the kit run dir alone decides (the importer adds each scraped target and engine family)."""
-        d = self.aiperf_dir(point) if point else None
-        out = {}
-        if point:
-            out["records"] = ("present" if d is not None and (d / "profile_export.jsonl").exists()
-                              else f"not measured: no AIPerf records for point {point}")
-        if not self.scrape_files():
-            for t in self.targets():
-                out[f"scrape {t}"] = f"not measured: no /metrics scrape of {t} (scraper not run)"
-        for n in self.nodes():
-            out[f"node telemetry {n.host}"] = ("present" if self.telemetry(n.host, "sched")
-                                               else f"not recorded: no node sampler on {n.host}")
-        for s in self.servers():
-            out[f"log {s['name']}"] = ("present" if self.log(s["name"]) else
-                                       f"not measured: no log for {s['name']} (not readable)")
-        return out
-
-    # -- kit-only inputs --------------------------------------------------------------------------
-    def client_start(self, point: str) -> float | None:
-        """The client's start (points/<P>/client.txt start=, UTC)."""
-        try:
-            g = _CLIENT_START.search((self.root / "points" / point / "client.txt").read_text())
-        except OSError:
-            return None
-        return dt.datetime.fromisoformat(g.group(1)).replace(tzinfo=dt.UTC).timestamp() if g else None
-
-    def probe_dir(self, point: str) -> Path:
-        """The CPU-layout probe's dir (threads-*.csv, layout.jsonl)."""
-        return self.root / "points" / point / "cpu"
-
-
-
 class SkillRun:
-    """The skill's run directory (run.json, RUN_SCHEMA) as a RunSource. The run.json keys it reads:
+    """The skill's run directory (run.json, RUN_SCHEMA). The run.json keys it reads:
 
       created_utc        the run's start, ISO UTC
       hosts[]            name, exec, clock.start / clock.end: {offset_us, uncertainty_us} (clock_offset rows)
@@ -405,8 +163,7 @@ class SkillRun:
       record.austin      the austin binary ('' when stacks are not recorded)
       atom.interactivity.root   the servers' ATOM tree, named when interactivity.py is absent (why: its cause)
 
-    A launch snapshot (``launch/<name>.json``): argv (the full command line), env (filtered, redacted), env_partial
-    (true: env holds some variables only, so an unset one is not known unset), log_clock {gmtoff: tm_gmtoff under the
+    A launch snapshot (``launch/<name>.json``): argv (the full command line), env (filtered, redacted), log_clock {gmtoff: tm_gmtoff under the
     server's TZ, source}, gpus, gpu_source, title_prefix. Inputs: the servers' ATOM ``interactivity.py`` at
     ``inputs/atom/interactivity.py``."""
 
@@ -627,11 +384,6 @@ class SkillRun:
     def collector_dirs(self) -> list[tuple[Node, Path]]:
         return [(n, d) for n in self.nodes() if (d := self.root / "sysprof" / n.name).is_dir()]
 
-    def probe_dir(self, point: str) -> Path:
-        """A converted kit run's CPU-layout probe (convert-kit links points/<P>/cpu: the producer's role registry
-        when its node has no collector); absent in a run the harness recorded."""
-        return self.root / "points" / point / "cpu"
-
     def spans_dirs(self) -> list[tuple[Node, Path]]:
         """Per node the drain files' dir: its collector dir's spans/ (launch mode), else the servers' own spans dir
         (attach mode, run.json nodes[].spans_dir)."""
@@ -712,7 +464,7 @@ class SkillRun:
             out[f"log {s['name']}"] = "present" if r is None else f"not measured: no log for {s['name']} ({r})"
             if s["kind"] == "server":
                 snap = self.launch(s["name"]) or {}
-                env = None if snap.get("env_partial") else snap.get("env")  # a converted kit's env.txt: some only
+                env = snap.get("env")
                 hooked = env.get("ATOM_SYSPROF_SPANS") == "1" if env is not None else s.get("node") in armed
                 # hooked, but its node's collector saw no drain file: nothing recorded
                 silent = hooked and s.get("node") in collected and s.get("node") not in armed
@@ -750,10 +502,8 @@ class SkillRun:
         return out
 
 
-def open_run(root: str | Path) -> SkillRun | KitRun:
-    """The run dir's source: SkillRun when it has run.json, KitRun when it has sweep.json."""
+def open_run(root: str | Path) -> SkillRun:
+    """The run dir's source; ValueError when it has no run.json."""
     if SkillRun.detect(root):
         return SkillRun(root)
-    if KitRun.detect(root):
-        return KitRun(root)
-    raise ValueError(f"{root}: neither run.json (a sysprof run) nor sweep.json (a kit run)")
+    raise ValueError(f"{root}: no run.json (not a host view run directory)")

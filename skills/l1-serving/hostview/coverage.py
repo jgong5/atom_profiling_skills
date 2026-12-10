@@ -24,29 +24,35 @@ card and the verdict read them instead of a silent 0 or pass.
           shown instead
   M-NA    not applicable: <reason>
 
-Engine metric families: each family's metric names, the ATOM change that brings them and the server roles that
-export them. The cause depends on the scrape (``scrape_cause``): the skill's scraper keeps every ``atom:`` series (its
-keep-list version is in targets.json), so a family absent there is one the build does not export; a kit's scrape
-(a kit run, or one convert-kit wrote: keep 'kit') may have dropped it.
+Engine metric families (``ENGINE``): each family's metric names, the ATOM change that brings them and the server
+roles that export them, a view of ``export.tracks.ENGINE_TRACKS``. The cause depends on the scrape (``scrape_cause``):
+the skill's scraper keeps every ``atom:`` series (its keep-list version is in targets.json), so a family absent there
+is one the build does not export.
 """
 
 from __future__ import annotations
 
-ENGINE_CHANGE = "ROCm/ATOM#4369 (open)"
-ENGINE: dict[str, tuple[tuple[str, ...], str, tuple[str, ...]]] = {
-    "pp-stage": (("atom:pp_stage_seconds_total", "atom:pp_stage_steps_total"), ENGINE_CHANGE, ("prefill",)),
-    "pd-send-phase": (("atom:pd_send_phase_seconds",), ENGINE_CHANGE, ("prefill",)),
-    "deferred-free": (("atom:requests_deferred_free_seconds_total",), ENGINE_CHANGE, ("prefill",)),
-    "prefill-admission": (("atom:prefill_admission_stops_total", "atom:prefill_admission_gate_seconds_total"),
-                          ENGINE_CHANGE, ("prefill",)),
-    "gc-pause": (("atom:gc_pause_seconds",), ENGINE_CHANGE, ("prefill", "decode", "standalone")),
-    "forward-steps": (("atom:forward_steps_total",),
-                      'not ported to ATOM main; atom:decode_batch_size_count{dp_rank="0"} stands in',
-                      ("decode", "standalone")),
-}
+import re
+
+from hostview.export.tracks import ENGINE_TRACKS
+
+
+def _engine() -> dict[str, tuple[tuple[str, ...], str, tuple[str, ...]]]:
+    """family -> (metrics, change, roles) over the ENGINE_TRACKS rows of each family, in row order; a histogram's
+    ``_sum`` / ``_count`` series count as its metric (``has`` finds every series of it)."""
+    out: dict[str, tuple[tuple[str, ...], str, tuple[str, ...]]] = {}
+    for t in ENGINE_TRACKS:
+        if t.coverage:
+            metrics, change, roles = out.get(t.coverage, ((), t.change, ()))
+            m = re.sub(r"_(sum|count)$", "", t.metric)
+            out[t.coverage] = (metrics + (m,) * (m not in metrics), change,
+                               roles + tuple(r for r in t.roles if r not in roles))
+    return out
+
+
+ENGINE = _engine()
 CAUSE_SKILL = "this ATOM build does not export it"
 CAUSE_SCRAPE = "absent from the scrape"
-CAUSE_KIT = "absent from the scrape: the engine build lacks it or the kit's keep-list drops it"
 FAMILY_KEY = {
     "records": "M-REC", "scrape": "M-SCR", "node telemetry": "M-NODE", "gpus": "M-GPU", "hook": "M-HOOK",
     "stacks": "M-AUS", "log": "M-LOG", "device timer": "M-DT", "offload profile": "M-OFF", "interactivity": "M-IA",
@@ -73,16 +79,14 @@ def engine_status(family: str, names: set[str], cause: str) -> str:
 
 def scrape_cause(keep) -> str:
     """Why a series is absent from a target's scrape, by the keep-list it was taken with (targets.json keep)."""
-    return CAUSE_SCRAPE if not keep else CAUSE_KIT if str(keep).startswith("kit") else CAUSE_SKILL
+    return CAUSE_SKILL if keep else CAUSE_SCRAPE
 
 
-def device_timer_status(server: str, names: set[str], steps_moved: bool, cause: str = CAUSE_SKILL) -> str:
+def device_timer_status(server: str, names: set[str], steps_moved: bool) -> str:
     """M-DT when the scheduler's batch counters move and no atom:gpu_forward_seconds series exists (the timer's
-    default is off; a kit's keep-list may also have dropped it); 'present' otherwise."""
+    default is off); 'present' otherwise."""
     if not steps_moved or has(names, "atom:gpu_forward_seconds"):
         return "present"
-    if cause == CAUSE_KIT:
-        return f"not measured: device timer off on {server} or atom:gpu_forward_seconds dropped ({cause})"
     return f"not measured: device timer off on {server} (set ATOM_ENABLE_METRICS_DEVICE_TIMER=1)"
 
 

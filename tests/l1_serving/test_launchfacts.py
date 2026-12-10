@@ -86,17 +86,3 @@ def test_callers_read_the_fixture_server_argv(tmp_path):
     prefill = json.loads((run / "launch" / "prefill.json").read_text())["argv"]
     assert compare.flags(prefill)["--kv-transfer-config"] == PD and compare.flags(prefill)["-pp"] == "2"
     assert stagefit.token_budget(str(run))[0] == lf.FALLBACK["max_num_batched_tokens"]
-
-
-def test_the_verdict_reads_a_kit_runs_launch_facts(kit_run):
-    from hostview import verdict
-
-    class TP:
-        def query(self, sql):
-            return []
-
-    v = verdict.Verdict(run=str(kit_run[0]), point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
-    v.schema, v.nodes = "kit", ["P-a", "D0-b"]
-    verdict._read_launch(TP(), v)
-    assert v.launch["P-a"]["gpus"] == 2 and v.launch["D0-b"]["gpus"] == 2  # -tp 1 -pp 2; -tp 2
-    assert v.launch["D0-b"]["facts"]["max_num_seqs"] == {"value": 64, "source": "launch argv (d0/env.txt) --max-num-seqs"}

@@ -24,7 +24,7 @@ SELECT b.pool, b.branch, b.per_s,
 FROM b ORDER BY b.pool, b.per_s DESC;
 
 
--- Router / client health : import-kit's '<node> · router / client health' process, per second from
+-- Router / client health : the run importer's '<node> · router / client health' process, per second from
 -- the client's start (warm-up included); router.log, aiperf.log, client records, sched csv run-queue max.
 CREATE PERFETTO TABLE _atom_rh_counter(ts LONG, metric STRING, value DOUBLE) AS
 SELECT c.ts, (SELECT t.name FROM track t WHERE t.id = c.track_id) AS metric, c.value FROM counter c

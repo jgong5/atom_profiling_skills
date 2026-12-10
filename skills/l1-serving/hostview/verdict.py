@@ -19,8 +19,7 @@ that are never mixed:
   none of these has no ceiling: what needs one is not measured (M-CEIL).
 
 Every criterion keeps its row. An absent input gives the exact status of the
-trace's ``atom.coverage`` instants (coverage.py; a kit import's name the
-kit's keep-list as the cause), and a criterion with any unmeasured term is not
+trace's ``atom.coverage`` instants (coverage.py), and a criterion with any unmeasured term is not
 judged (passed None), never a pass. Seats, CUDA-graph sizes and the token
 budget are the servers' launch facts (launchfacts.py). An aggregated
 deployment (nodes S<i>) is judged on its decode views; the P/D hand-off
@@ -45,7 +44,6 @@ import launchfacts
 from hostview import CONTRACT, decode_index, source_digest
 from hostview import coverage as cov
 from hostview.query import _rows, _tp
-from hostview.stagefit import token_budget
 
 VERDICT_VERSION = 6  # the page's rules: bump when a criterion or the role rule changes
 
@@ -172,7 +170,7 @@ class Verdict:
     head: dict = field(default_factory=dict)  # the PP head's cost (spans trace, atom.headreplay): share, GIL, blocks
     pace: dict = field(default_factory=dict)  # P5's pacing call (spans trace): which stage and resource paces
     tool: dict = field(default_factory=dict)  # tool version and source digest
-    schema: str = "kit"  # the trace's run_schema (atom.contract): skill, or kit (older kit imports write none)
+    schema: str = "skill"  # the trace's run_schema (atom.contract)
     coverage: dict = field(default_factory=dict)  # (family, scope) -> 'present' | status text (atom.coverage)
     nodes: list[str] = field(default_factory=list)  # the trace's node tags (P-*, D<i>-*, S<i>-*)
     launch: dict = field(default_factory=dict)  # server key (node tag, '<tag>/<server>' on a shared node) -> launch facts
@@ -204,7 +202,7 @@ def _instants(tp, name: str) -> list[dict]:
 def _read_coverage(tp, v: Verdict) -> None:
     """The run schema, the coverage instants and the node tags of the trace."""
     c = _instants(tp, "atom.contract")
-    v.schema = (c[0].get("run_schema") if c else None) or "kit"
+    v.schema = (c[0].get("run_schema") if c else None) or "skill"
     v.coverage = {(a.get("family") or "", a.get("scope") or ""): a.get("status") or "" for a in _instants(tp, "atom.coverage")}
     v.nodes = sorted(r["node"] for r in _rows(tp, NODES_SQL))
     gc = _rows(tp, "SELECT 1 AS x FROM process_counter_track WHERE name = 'gc pause share' LIMIT 1")
@@ -223,13 +221,12 @@ def _cov_status(v: Verdict, family: str, scope: str | None = None) -> str | None
 
 
 def _engine_why(v: Verdict, family: str) -> str:
-    """Why the trace lacks an engine family's tracks: its coverage status (M-PR, M-SCR, M-NA); the kit's cause on an
-    older kit import (no coverage); re-import only when the coverage says the scrape had the family."""
+    """Why the trace lacks an engine family's tracks: its coverage status (M-PR, M-SCR, M-NA); re-import only when the
+    coverage says the scrape had the family."""
     metrics, change, _roles = cov.ENGINE[family]
     st = _cov_status(v, family)
     if st is None:
-        cause = cov.CAUSE_KIT if v.schema == "kit" else "no coverage row of it in the trace"
-        return f"not measured: needs {', '.join(metrics)} ({change}); {cause}"
+        return f"not measured: needs {', '.join(metrics)} ({change}); no coverage row of it in the trace"
     if st == "present":
         return f"not measured: the scrape has {', '.join(metrics)} but the trace has no track of it ({REIMPORT} the run)"
     return st
@@ -263,8 +260,7 @@ def _absent(v: Verdict, family: str) -> str:
 def _read_launch(tp, v: Verdict) -> None:
     """Per server key (its node tag; '<tag>/<server>' when the node runs several servers, as its decode views are
     keyed) the server's launch facts: name, argv, facts (launchfacts: seats, graph sizes, token budget with their
-    sources), GPUs. A skill trace's atom.launch instants; a kit import writes none, so its run dir's env.txt ARGS
-    lines (KitRun.launch); a fact no source gives is the fallback summary."""
+    sources), GPUs, from the trace's atom.launch instants; a fact no source gives is the fallback summary."""
     for a in _instants(tp, "atom.launch"):
         if a.get("kind") != "server" or not a.get("tag"):
             continue
@@ -272,24 +268,6 @@ def _read_launch(tp, v: Verdict) -> None:
         facts = {**launchfacts.resolve(argv, None), **launchfacts.from_args(a)}
         v.launch[a.get("key") or a["tag"]] = {"name": a.get("name"), "argv": argv, "facts": facts,
                                                "gpus": a.get("server_gpus"), "snapshot": a.get("snapshot") or ""}
-    if v.schema != "kit" or not v.run or not Path(v.run).is_dir():
-        return
-    from hostview.runsrc import KitRun
-
-    src = KitRun(v.run)
-    for node in v.nodes:
-        m = re.match(r"(P|D(\d+))-", node)
-        if not m:
-            continue
-        name = "prefill" if m[1] == "P" else f"decode{m[2]}"
-        snap = src.launch(name) or {}
-        argv = snap.get("argv") or []
-        try:
-            gpus = launchfacts.server_gpus(argv) if argv else None
-        except ValueError:
-            gpus = None
-        v.launch[node] = {"name": name, "argv": argv, "gpus": gpus, "snapshot": snap.get("source") or "",
-                          "facts": launchfacts.resolve(argv, None, f"launch argv ({snap.get('source')})")}
 
 
 # -- producer -------------------------------------------------------------------------------
@@ -331,8 +309,7 @@ def _producer(tp, v: Verdict) -> None:
     feed = {r["ts"]: r for r in _rows(tp, "SELECT * FROM atom_v_feed_seg")}
     gates = bool(_rows(tp, "SELECT 1 AS x FROM atom_v_gate_summary LIMIT 1"))
     if not gates:  # no gate summary: an interval of no dominant gate is not 'gate none'
-        v.why["gates"] = _engine_why(v, "prefill-admission") + (
-            "; no 'Gates closed' summary in the producer log" if v.schema == "kit" else "")
+        v.why["gates"] = _engine_why(v, "prefill-admission")
         for f in feed.values():
             f["seg_ledger"] = "gate unmeasured" if f["seg_ledger"] == "gate none" else f["seg_ledger"]
     stages = sorted({r["stage"] for r in st})
@@ -346,7 +323,7 @@ def _producer(tp, v: Verdict) -> None:
     ms = {s: F[s] / SPS[s] * 1000 for s in stages}
     busy = {r["gpu_index"]: r["busy_pct"] for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'P-*'")}
     busy_src = "GPU rank in PCI order = stage (D)"
-    try:  # gpuclk maps each stage to its GPU by the KFD location id: use it when the kit sampled clocks
+    try:  # gpuclk maps each stage to its GPU by the KFD location id: use it when the gpuclk sampler ran
         tp.query("INCLUDE PERFETTO MODULE atom.gpu")
         mapped = {r["stage"]: r["busy_mean"] for r in _rows(tp, "SELECT stage, busy_mean FROM atom_stage_gpu WHERE busy_mean IS NOT NULL")}
         if len(mapped) == len(stages):
@@ -386,10 +363,10 @@ def _producer(tp, v: Verdict) -> None:
                 d[g][0] += f[g] * r["dt"]
                 d[g][1] += r["dt"]
     floor = segs.get("floor")
-    # a full step is the producer's token budget: its launch facts (a kit's env), else the full feed's, else ATOM's
-    step, step_src = token_budget(v.run) if v.schema == "kit" else (None, "")
+    # a full step is the producer's token budget: its launch facts, else the full feed's, else ATOM's
+    step, step_src = None, ""
     fact = ((v.launch.get(v.prefill_node) or {}).get("facts") or {}).get("max_num_batched_tokens")
-    if not step and fact and fact["source"] != launchfacts.FALLBACK_SOURCE:
+    if fact and fact["source"] != launchfacts.FALLBACK_SOURCE:
         step, step_src = float(fact["value"]), fact["source"]
     if not step and floor and floor["passes"]:
         step, step_src = floor["tok"] / floor["passes"], "full-feed tok/pass"
@@ -755,9 +732,8 @@ def _tw(rows: list[dict], key: str) -> float | None:
 
 def _gauge_why(v: Verdict, node: str, states: list[str]) -> str:
     """Why a decode's scheduler-state gauges are absent (ATOM main exports atom:scheduler_requests{state})."""
-    cause = cov.CAUSE_KIT if v.schema == "kit" else cov.CAUSE_SCRAPE
     return (f"not measured: no atom:scheduler_requests{{state={'|'.join(states)}}} series of {_server(v, node)} in the "
-            f"window ({cause})")
+            f"window ({cov.CAUSE_SCRAPE})")
 
 
 def _decode(tp, v: Verdict) -> None:
@@ -789,8 +765,7 @@ def _decode(tp, v: Verdict) -> None:
         facts = lf.get("facts") or launchfacts.resolve([], None)
         shape = launchfacts.decode_shape(lf.get("argv"), facts)
         seats, cg = shape["seats"], shape["ladder"]
-        cfg = (decode_index.decode_config(v.run, node) if v.schema == "kit" else
-               decode_index.config_from_argv(lf["argv"], facts) if lf.get("argv") else None)
+        cfg = decode_index.config_from_argv(lf["argv"], facts) if lf.get("argv") else None
         rr = [r for r in rows if r["node"] == node]
         steps = sum(r["steps"] for r in rr)
         dt = sum(r["dt"] for r in rr)
@@ -1206,21 +1181,18 @@ def _validity(v: Verdict) -> None:
     v.criteria[:0] = [v1, v2] + _store_validity(v)
 
 
-def _store(tp, v: Verdict, pj: dict) -> None:
-    """The Store's capacity (the importer's atom.store_capacity instant), its stranded objects (the importer's
-    atom.store_lookups instant, else a kit point.json: the peak minute's rank objects past an uneven hit) against
-    the objects it writes in a minute (a kit point.json's pools' puts), and whether the deployment has one: True
-    with a capacity, lookups or Store masters, False when the coverage says no Store, else None (unknown)."""
+def _store(tp, v: Verdict) -> None:
+    """The Store's capacity (an atom.store_capacity instant), its stranded objects (the importer's atom.store_lookups
+    instant: the peak minute's rank objects past an uneven hit), and whether the deployment has one: True with a
+    capacity, lookups or Store masters, False when the coverage says no Store, else None (unknown)."""
     caps = _instants(tp, "atom.store_capacity")
     cap = {**caps[0], "read_from": "trace (atom.store_capacity)"} if caps else {}
     lk = _instants(tp, "atom.store_lookups")
-    sl = lk[0] if lk else (pj.get("producer") or {}).get("store_lookups") or {}
-    puts = sum((x.get("puts_s") or 0.0) for x in (pj.get("store") or {}).values() if isinstance(x, dict))
+    sl = lk[0] if lk else {}
     masters = bool(_rows(tp, "SELECT 1 AS x FROM process WHERE name GLOB '* · Store master*' LIMIT 1"))
     no_store = any(st == NO_STORE for (f, _), st in v.coverage.items() if f in ("offload profile", "store lookups"))
     v.store = {"capacity": cap, "stranded_objects": sl.get("stranded_objects"), "lookups": sl.get("lookups"),
-               "uneven": sl.get("uneven"), "puts_per_min": puts * 60 if puts else None,
-               "lookups_source": "trace (atom.store_lookups)" if lk else "point.json producer.store_lookups" if sl else "",
+               "uneven": sl.get("uneven"), "lookups_source": "trace (atom.store_lookups)" if lk else "",
                "deployed": True if cap or sl or masters else (False if no_store else None)}
 
 
@@ -1253,16 +1225,11 @@ def _store_validity(v: Verdict) -> list[Criterion]:
         out.append(Criterion("V3", "system", "Store", None, t3, None, src, "n/a",
                              "not measured: Store plan (no atom.store_capacity in the trace; whether the deployment "
                              "runs a Store is not recorded)"))
-    so, pm = st.get("stranded_objects"), st.get("puts_per_min")
+    so = st.get("stranded_objects")
     t4 = f"stranded objects (peak minute) <= {STRANDED_OK:g} x the objects the Store writes in a minute"
     s4 = st.get("lookups_source") or "[OFFLOAD-LOOKUP-STATS] (producer log)"
     if st.get("deployed") is False:
         out.append(Criterion("V4", "system", "Store", None, t4, None, s4, "n/a", NO_STORE))
-    elif so is not None and pm:
-        out.append(Criterion("V4", "system", "Store", round(so / pm, 3), t4, so / pm <= STRANDED_OK,
-                             f"{s4}, store.*.puts_s", "M",
-                             f"{so:,} objects present on some ranks past an uneven hit (unusable); {pm:,.0f} objects written "
-                             f"per minute; {st.get('uneven') or 0:,} uneven of {st.get('lookups') or 0:,} lookups"))
     elif so is not None:
         out.append(Criterion("V4", "system", "Store", None, t4, None, s4, "n/a",
                              f"{so:,} stranded objects (peak minute); not judged: the Store's puts not measured: "
@@ -1342,26 +1309,18 @@ def _health_notes(v: Verdict) -> None:
 
 # -- verdict --------------------------------------------------------------------------------
 def _point(tp, v: Verdict) -> dict:
-    """The point's facts in a kit point.json's shape (conc, infx: tok_s_gpu / completed / errors, events): a skill
-    trace's 'profiling window' args (its sysprof-point.json), a kit import's points/<P>/point.json (kit only)."""
+    """The point's facts (conc, infx: tok_s_gpu / completed / errors, events): the trace's 'profiling window' args
+    (its sysprof-point.json)."""
     w = _rows(tp, "SELECT EXTRACT_ARG(arg_set_id, 'debug.run') AS run, EXTRACT_ARG(arg_set_id, 'debug.point') AS point "
                   "FROM slice WHERE name = 'atom.contract' AND EXTRACT_ARG(arg_set_id, 'debug.run') IS NOT NULL LIMIT 1")
     if w:
         v.run, v.point = w[0]["run"] or "", w[0]["point"] or ""
-    if v.schema != "kit":
-        a = (_instants(tp, "profiling window") or [{}])[0]
-        ev = {k[7:]: x for k, x in a.items() if k.startswith("events_") and k not in ("events_status", "events_outside_window")}
-        return {"conc": a.get("conc"), "source": "trace (profiling window args)",
-                "infx": {k: a[k] for k in ("tok_s_gpu", "completed", "errors", "cancelled") if a.get(k) is not None},
-                "events": ev or None, "events_status": a.get("events_status") or "",
-                "records_status": a.get("records_status") or ""}
-    f = Path(v.run) / "points" / v.point / "point.json" if v.run and v.point else None
-    if f and f.is_file():
-        try:
-            return json.loads(f.read_text())
-        except (OSError, ValueError) as e:
-            v.notes.append(f"point.json unreadable: {e}")
-    return {}
+    a = (_instants(tp, "profiling window") or [{}])[0]
+    ev = {k[7:]: x for k, x in a.items() if k.startswith("events_") and k not in ("events_status", "events_outside_window")}
+    return {"conc": a.get("conc"), "source": "trace (profiling window args)",
+            "infx": {k: a[k] for k in ("tok_s_gpu", "completed", "errors", "cancelled") if a.get(k) is not None},
+            "events": ev or None, "events_status": a.get("events_status") or "",
+            "records_status": a.get("records_status") or ""}
 
 
 def _fill(v: Verdict, pj: dict, ceiling: float) -> None:
@@ -1481,15 +1440,6 @@ REIMPORT = "re-import"
 UNJUDGED_SHOWN = (NO_DECODE, NO_PRODUCER, NO_SPARE, HANDOFF_UNREAD, REIMPORT)  # the page's not-judged reasons
 
 
-def _old_import(v: Verdict, pj: dict) -> None:
-    """A kit point whose point.json has producer / decode results but whose trace has no such engine metrics was
-    imported by an older import-kit: no role is judged on it (unjudged: re-import)."""
-    miss = [k for k, have in (("producer", bool(v.producer)), ("decode", bool(v.decode))) if pj.get(k) and not have]
-    if miss:
-        _unjudge(v, f"{REIMPORT}: the trace has no {' and no '.join(miss)} engine metrics the verdict reads although "
-                    "point.json has them (an older import-kit: re-run import-kit on the run)")
-
-
 def _held_missing(hk: dict) -> str:
     """The track the hand-off rule's held KV needs and the trace lacks, '' when it has both."""
     return HELD_TRACK if not hk else hk.get("missing", "")
@@ -1500,8 +1450,7 @@ def _track_why(v: Verdict, track: str) -> str:
     share; for the held KV, ATOM main's kv_cache_blocks gauges absent from the producer's scrape."""
     if track == KV_CLOSED_TRACK:
         return _engine_why(v, "prefill-admission")
-    cause = cov.CAUSE_KIT if v.schema == "kit" else cov.CAUSE_SCRAPE
-    return f"not measured: needs atom:kv_cache_blocks_deferred_free and atom:kv_cache_blocks_total; {cause}"
+    return f"not measured: needs atom:kv_cache_blocks_deferred_free and atom:kv_cache_blocks_total; {cov.CAUSE_SCRAPE}"
 
 
 def _handoff_rule(v: Verdict) -> tuple[bool, str]:
@@ -1695,23 +1644,18 @@ def _pd_queue_write(v: Verdict, hold: dict, s: dict, spans_pd: dict | None) -> t
     return None, f"queue vs write {cov.PD_SEND_UNMEASURED}", "; ".join(why)
 
 
-def _s4(v: Verdict, hold: dict, pj: dict, spans_pd: dict | None) -> Criterion:
+def _s4(v: Verdict, hold: dict, spans_pd: dict | None) -> Criterion:
     """S4 on a P/D run with a hand-off summary: pool utilization, queue vs write (_pd_queue_write names its source),
     transfer p99; GB/req shown, never judged."""
     s = hold.get("summary") or {}
     util = s.get("pd_util_max")
-    tr = pj.get("transfer") or {}
-    gb = tr.get("pd_bytes_per_req_gb")
     qt = v.quantiles
     p99 = {proc.split(" · ")[0]: x["pd_kv_transfer_p99_s"] for proc, x in qt.items() if "pd_kv_transfer_p99_s" in x}
-    if not p99:
-        p99 = {k: (d.get("pd_kv_transfer_s") or {}).get("p99") for k, d in (pj.get("decode") or {}).items()}
-        p99 = {k: x for k, x in p99.items() if x is not None}
     sq = [(proc, x) for proc, x in qt.items() if "pd_send_queue_p99_s" in x]
     worst_q = max(sq, key=lambda kv: kv[1]["pd_send_queue_p99_s"]) if sq else None
     qw_ok, qw, qsrc = _pd_queue_write(v, hold, s, spans_pd)
     # GB/req is shown, never judged: the verdict holds no model's bytes per request
-    gbr = gb if gb is not None else s.get("pd_gb_per_req")
+    gbr = s.get("pd_gb_per_req")
     nic = _absent(v, "node telemetry")
     gb_txt = ("GB/req " + (f"not measured (no NIC rx series of a decode node: {nic or 'no NIC rows in the node sampler'})"
                            if gbr is None else f"{gbr:.3f}")
@@ -1732,12 +1676,12 @@ def _s4(v: Verdict, hold: dict, pj: dict, spans_pd: dict | None) -> Criterion:
                      + ("; not judged: " + "; ".join(f"{k} not measured ({why[k]})" for k in unm) if unm and ok is None else ""))
 
 
-def _s4_again(v: Verdict, hold: dict, pj: dict, spans_pd: dict | None) -> None:
+def _s4_again(v: Verdict, hold: dict, spans_pd: dict | None) -> None:
     """S4 once the spans trace is read (its tracepoints and send summary are later sources than the run trace's)."""
     if not any(c.id == "S4" and c.scope == "pd-send" and c.source.startswith("atom_agentx_pdsend_stage, atom_agentx_summary;")
                for c in v.criteria):
         return
-    v.criteria = [_s4(v, hold, pj, spans_pd) if c.id == "S4" else c for c in v.criteria]
+    v.criteria = [_s4(v, hold, spans_pd) if c.id == "S4" else c for c in v.criteria]
 
 
 def _gate_criteria(v: Verdict, C) -> None:
@@ -2189,7 +2133,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         C(Criterion("S4", "system", "pd-send", None, t4, None, "atom_agentx_pdsend_stage, atom_agentx_summary", "n/a",
                     f"not measured: no hand-off summary ({_engine_why(v, 'pd-send-phase')})"))
     if s and not v.aggregated:
-        C(_s4(v, hold, pj, None))
+        C(_s4(v, hold, None))
     if p:
         _gate_criteria(v, C)
         _hold(v, hold)
@@ -2236,7 +2180,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         C(Criterion("C", "demand", "client", v.fill["concurrency"],
                     f"a side full: producer spare <= {SPARE_FULL:g} or queue > {QUEUE_FULL_X:g} x TTFT; decode seats >= "
                     f"{SEATS_FULL:g} or a D6 failure against its peers", None if gone else False,
-                    "point.json conc; computed tok/s vs the full rate, TTFT split, decode running / seats, D6",
+                    "the window's concurrency; computed tok/s vs the full rate, TTFT split, decode running / seats, D6",
                     "n/a" if gone else "M",
                     _fill_short(v) + (f"; not judged: {' and '.join(gone)} not measured" if gone else "")))
     elif p and v.binding_role != "producer":
@@ -2265,7 +2209,7 @@ def _client_errors(v: Verdict, pj: dict, C) -> None:
     """S7: failed requests per request and the request-level failure lines in the window; with no records the row
     stays (M-REC), and log lines not read leave a passing error rate not judged (M-LOG)."""
     infx, t7 = pj.get("infx") or {}, f"errors <= {ERRORS_OK:.0e} per request, no transfer / receive failures"
-    src = f"{pj.get('source') or 'point.json'} completed / errors, events"
+    src = f"{pj.get('source') or 'profiling window args'} completed / errors, events"
     if infx.get("completed") is None:
         rec = pj.get("records_status") or _cov_status(v, "records")
         C(Criterion("S7", "system", "client", None, t7, None, src, "n/a",
@@ -2966,7 +2910,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
         pj = _point(tp, v)
         _read_launch(tp, v)
         v.tool = {"tool": "atom.sysprof", "contract": CONTRACT, "verdict_version": VERDICT_VERSION, "source_digest": source_digest()}
-        _store(tp, v, pj)
+        _store(tp, v)
         _producer(tp, v)
         _avoidable(tp, v)
         _decode(tp, v)
@@ -3009,7 +2953,6 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
         tp.close()
     _ceiling(v, ceiling, ref)
     ceiling = v.ceiling["tok_s"]
-    _old_import(v, pj)
     _binding(v, hold, pj, ceiling)
     _criteria(v, hold, pj, ceiling)
     _validity(v)
@@ -3021,7 +2964,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
     if spans:
         _spans(spans_res["d"], v)  # P9-P12 read spans alone; P5 says when F is not measured
         _decode_spans(spans_res["d"], v)
-        _s4_again(v, hold, pj, spans_res["d"].get("pdsend") or {})
+        _s4_again(v, hold, spans_res["d"].get("pdsend") or {})
     _tp_criteria(v)
     if not v.invalid and not v.unjudged:  # no gains or levers on a role the metrics cannot judge
         _gains(v, pj, ceiling)
