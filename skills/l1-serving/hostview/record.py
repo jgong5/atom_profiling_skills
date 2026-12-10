@@ -7,7 +7,8 @@ user's servers over one AIPerf profiling phase, under ``<run_dir>/host``. Stdlib
 ATOM, and never starts, restarts or signals a server or AIPerf.
 
 Right after the consent the runtime goes into ``host/runtime`` on every place, so every agent command runs that copy;
-then the pre-check (a refused row stops the run before any observer), host facts and the clocks, the node sampler and
+then the pre-check (a refused row stops the run before any observer; the servers found on a node no [[server]] row
+names join the recording), host facts and the clocks, the node sampler and
 the scraper, the servers' launch snapshots. On the AIPerf log's profiling-start line the collectors start; once the
 phase completes they stop, then the observers, the clocks are taken again, the server logs are cut to the phase and
 each place's files are packed back. Every remote step goes through the place's exec prefixes and
@@ -199,11 +200,8 @@ class Driver:
             "nodes": [{"name": n["name"], "host": n["host"], "tag": tags[n["name"]], "exec": n["exec"],
                        "run_dir": n["run_dir"], "spans_dir": None, "gpus": [], "gpu_source": "unidentified"}
                       for n in s["nodes"]],
-            "servers": [{"name": x["name"], "role": x["role"], "node": x["node"], "url": x["url"], "snapshot": None,
-                         "log": None, "metrics": x["url"].rstrip("/") + "/metrics"} for x in s["servers"]],
-            "router": ({"name": "router", "node": s["router"]["node"], "url": s["router"].get("url"),
-                        "metrics": s["router"].get("metrics"), "snapshot": None, "log": None}
-                       if s["router"] else None),
+            "servers": [server_record(x) for x in s["servers"]],
+            "router": router_record(s["router"]) if s["router"] else None,
             "services": [{"name": x["name"], "node": x["node"], "url": x.get("url"), "metrics": x.get("metrics"),
                           "kind": x.get("kind"), "snapshot": None, "log": None} for x in s["services"]],
             "load": {"node": s["load"]["node"], "host": self.host_of[s["load"]["node"]], "url": s["load"]["url"]},
@@ -734,11 +732,26 @@ class Driver:
             analyze.write_findings(self.root)
 
     def precheck(self) -> None:
-        """The read-only pre-check through the installed agents: each row said; a refused row stops the run before
-        any observer starts."""
+        """The read-only pre-check through the installed agents: each row said; the rows it fills join spec.toml and
+        run.json, each noted; a refused row stops the run before any observer starts."""
+        names, router = {x["name"] for x in self.spec["servers"]}, self.spec["router"]
         rows = check(self.spec, self.hosts, self.nodes, self.growth_s)
         for r in rows:
             self.say(f"pre-check [{ {True: 'ok', False: 'REFUSED', None: 'note'}[r['ok']]}] {r['what']}: {r['text']}")
+        new = [x for x in self.spec["servers"] if x["name"] not in names]
+        new_router = self.spec["router"] if router is None else None
+        if new or new_router:
+            (self.root / "spec.toml").write_text(specmod.dump(self.spec))
+            self.m["servers"] += [server_record(x) for x in new]
+            if new_router:
+                self.m["router"] = router_record(new_router)
+            tags = node_tags(self.spec)
+            for n in self.m["nodes"]:
+                n["tag"] = tags[n["name"]]
+            for x in [*new, *([new_router] if new_router else [])]:
+                self.note(f"pre-check: {x['name']} found on node {x['node']}, which has no [[server]] row: recorded "
+                          f"at {x['url']}")
+            self.save()
         refused = [f"{r['what']}: {r['text']}" for r in rows if r["ok"] is False]
         if refused:
             raise Stop("pre-check refused: " + "; ".join(refused))
@@ -789,6 +802,18 @@ class Driver:
         return rc
 
 
+def server_record(x: dict) -> dict:
+    """A spec [[server]] row's run.json record."""
+    return {"name": x["name"], "role": x["role"], "node": x["node"], "url": x["url"], "snapshot": None, "log": None,
+            "metrics": x["url"].rstrip("/") + "/metrics"}
+
+
+def router_record(r: dict) -> dict:
+    """The spec [router] row's run.json record."""
+    return {"name": "router", "node": r["node"], "url": r.get("url"), "metrics": r.get("metrics"), "snapshot": None,
+            "log": None}
+
+
 def _terminate(signum, frame):
     raise Terminated()
 
@@ -819,9 +844,11 @@ def driver_alive(root: Path) -> dict | None:
 
 
 # -- plan, pre-check, analysis rows ------------------------------------------------------------------------------
-def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict[str, str]]:
-    """Each server's (and the router's) discovered process by its URL port; errors per node."""
-    out, errs, disc = {}, {}, {}
+def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict[str, str], dict[str, dict]]:
+    """Each server's (and the router's) discovered process by its URL port; errors per node; per node, the servers
+    and routers found there that no row names (a process a row names through another node of the same pid namespace
+    is named)."""
+    out, errs, disc, named = {}, {}, {}, set()
     for n, w in nodes.items():
         try:
             disc[n] = w.call("discover", {"title_prefix": spec["record"]["title_prefix"]}, timeout=120)
@@ -838,21 +865,74 @@ def discover(spec: dict, nodes: dict[str, Where]) -> tuple[dict[str, dict], dict
             (x for x in cands if port in (x.get("listening") or [])), None)
         if hit:
             out[name] = {**hit, "pid_ns": d.get("pid_ns")}
-    return out, errs
+            named.add((d.get("hostname"), d.get("pid_ns_inode"), hit.get("pid")))
+    unnamed = {n: {k: [{**x, "pid_ns": d.get("pid_ns")} for x in d.get(k, [])
+                       if (d.get("hostname"), d.get("pid_ns_inode"), x.get("pid")) not in named]
+                   for k in ("servers", "routers")} for n, d in disc.items()}
+    return out, errs, unnamed
+
+
+def draft_rows(found: dict, node: str, addr: str, taken: set[str]) -> tuple[list[dict], list[dict]]:
+    """The [[server]] rows and the [router] rows of the processes in one node's ``discover`` answer: the role from the
+    argv's kv role, the URL at ``addr``, ``log`` when stdout is a file; each server name is new to ``taken``, which
+    gains it."""
+    servers = []
+    for s in found.get("servers", []):
+        role = specmod.ROLES.get((s.get("kv") or {}).get("role") or "", "standalone")
+        name, i = (role if role == "prefill" else f"{role}0"), 1
+        while name in taken:
+            name, i = f"{role}{i}", i + 1
+        taken.add(name)
+        row = {"name": name, "role": role, "node": node, "url": f"http://{addr}:{s.get('port')}"}
+        if (s.get("log") or {}).get("kind") == "file":
+            row["log"] = s["log"]["path"]
+        servers.append(row)
+    routers = [{"node": node, "url": f"http://{addr}:{r['port']}",
+                "metrics": f"http://{addr}:{r['prometheus_port']}/metrics"} for r in found.get("routers", [])]
+    return servers, routers
+
+
+def fill(s: dict, found: dict[str, dict], unnamed: dict[str, dict]) -> list[dict]:
+    """The servers and routers no row names. On a node with no [[server]] row each server, and the first router when
+    the spec has no [router], joins ``s`` and ``found`` as a written row; every other one is a note row giving its
+    drafted row. The URL host is 127.0.0.1 on a host with no exec prefix, else the host's name."""
+    rows, taken = [], {x["name"] for x in [*s["servers"], *s["services"]]}
+    written, prefix = {x["node"] for x in s["servers"]}, {h["name"]: h["exec"] for h in s["hosts"]}
+    for nd in s["nodes"]:
+        n, u = nd["name"], unnamed.get(nd["name"]) or {}
+        servers, routers = draft_rows(u, n, nd["host"] if prefix[nd["host"]] else "127.0.0.1", taken)
+        for row, proc in zip(servers, u.get("servers", [])):
+            if n not in written:
+                s["servers"].append(row)
+                found[row["name"]] = proc
+            else:
+                rows.append(_row(f"{row['name']} not recorded", None, f"found on node {n}, whose [[server]] rows do "
+                                 f"not name it: to record it add the [[server]] row {json.dumps(row)}"))
+        for row in routers:
+            if n not in written and s["router"] is None:
+                s["router"] = {"name": "router", **row}
+            else:
+                rows.append(_row(f"router on {n} not recorded", None, f"no row names it: to record it give the "
+                                 f"[router] row {json.dumps(row)}"))
+    return rows
 
 
 def plan(s: dict) -> dict:
     """What `hostview record` will do: processes, intrusions, installs."""
     ld, rec = s["load"], s["record"]
+    bare = [n["name"] for n in s["nodes"] if n["name"] not in {x["node"] for x in s["servers"]}]
+    more = (f"; also each server{'' if s['router'] else ' and router'} the pre-check finds on node "
+            f"{', '.join(bare)}" if bare else "")
     procs = []
     if rec["node_telemetry"] != "off":
         where = [x["name"] for x in s["hosts" if rec["node_telemetry"] == "host" else "nodes"]]
         procs += [f"node sampler on {w} (runtime/atom_sysprof_node.py, 1 s, nice 19)" for w in where]
     if rec["scrape"]:
         n = len(s["servers"]) + bool(s["router"] and s["router"].get("metrics"))
-        procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every {rec['scrape_interval_s']:g} s")
-    procs += [f"collector on node {n} (SCHED_IDLE; austin {'at ' + rec['austin'] if rec['austin'] else 'off'})"
-              for n in sorted({x["node"] for x in s["servers"]})]
+        procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every {rec['scrape_interval_s']:g} s{more}")
+    austin = f"SCHED_IDLE; austin {'at ' + rec['austin'] if rec['austin'] else 'off'}"
+    procs += [f"collector on node {n} ({austin})" for n in sorted({x["node"] for x in s["servers"]})]
+    procs += [f"collector on node {n} once the pre-check finds a server there ({austin})" for n in bare]
     intr = ["observers: node sampler (/proc, /sys reads), /metrics scraper (HTTP GET), collectors (SCHED_IDLE)"]
     if rec["austin"]:
         intr.append(f"austin ptrace sampling of armed processes at {rec['rates']}")
@@ -884,8 +964,8 @@ def _row(what: str, ok, text: str) -> dict:
 
 def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: float = 10.0) -> list[dict]:
     """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused:
-    the run cannot go on) or None (a note, said why). The spans dir's growth over ``growth_s`` s sizes the run's disk
-    need."""
+    the run cannot go on) or None (a note, said why). The servers and router ``fill`` adds to ``s`` are checked as
+    written rows. The spans dir's growth over ``growth_s`` s sizes the run's disk need."""
     rec, ld = s["record"], s["load"]
     rows: list[dict] = []
     for n, w in nodes.items():
@@ -896,9 +976,10 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where], growth_s: f
                              f"{d.get('free_gib')} GiB free"))
         except (AgentError, ValueError) as e:
             rows.append(_row(f"run dir from {n}", False, f"{n} not reachable: {e}"))
-    found, errs = discover(s, nodes)
+    found, errs, unnamed = discover(s, nodes)
     for n, e in errs.items():
         rows.append(_row(f"discover {n}", None, e))
+    rows += fill(s, found, unnamed)
     for x in s["servers"]:
         name = x["name"]
         f = found.get(name)

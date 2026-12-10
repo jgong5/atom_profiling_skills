@@ -162,6 +162,77 @@ def test_the_pre_check_notes_a_py311_server_austin_a_log_and_a_gone_server_and_g
     assert "REFUSED" not in out
 
 
+# -- remote discovery: the pre-check finds what init could not --------------------------------------------------------
+def _server(pid, port, kv):
+    return {"pid": pid, "port": port, "kv": {"role": kv}, "hook": {"armed": True},
+            "parallel": {"gpus": 1, "tp": 1, "pp": 1, "dp": 1}, "log": {"kind": "pipe"}}
+
+
+READS = {"disk": {"writable": True, "free_gib": 100.0}, "host-facts": {"python": "3.12.3", "gpus": []},
+         "atom-root": {"root": "/opt/atom", "python": "3.12.3", "python_ok": True}}
+
+
+def test_remote_discovery_fills_a_node_without_rows_and_notes_the_rest(H, env, capsys, tmp_path):
+    from hostview import cli
+
+    calls = []
+    dr = driver(H, env, hosts=[{"name": "A", "exec": []}, {"name": "B", "exec": ["ssh", "B"]}],
+                nodes=[{"name": "N0", "host": "A"}, {"name": "N1", "host": "B"}],
+                servers=[{"name": "srv", "role": "standalone", "node": "N0", "url": "http://127.0.0.1:1"}],
+                load={"url": "http://127.0.0.1:1", "node": "N0"})
+    p = H.driver.render(H.driver.plan(dr.spec))  # what the consent names
+    assert "collector on node N1 once the pre-check finds a server there" in p
+    assert "1 targets every 1 s; also each server and router the pre-check finds on node N1" in p
+    n0 = {"servers": [_server(10, 1, "aggregated"), _server(11, 2, "decode")],
+          "routers": [{"pid": 12, "port": 3, "prometheus_port": 4}]}
+    n1 = {"servers": [_server(20, 8001, "prefill"), _server(21, 8002, "decode")], "routers": []}
+    dr.hosts = {h: Place(h, calls, answers=READS) for h in dr.hosts}
+    dr.nodes = {"N0": Place("N0", calls, answers={**READS, "discover": n0}),
+                "N1": Place("N1", calls, answers={**READS, "discover": n1})}
+    dr.growth_s = 0.0
+    dr.precheck()
+    out = capsys.readouterr().out
+    # N0 has a row: its unnamed decode server and router are said with their drafted rows, never recorded
+    assert ('pre-check [note] decode0 not recorded: found on node N0, whose [[server]] rows do not name it: to record '
+            'it add the [[server]] row {"name": "decode0", "role": "decode", "node": "N0", "url": "http://127.0.0.1:2"}'
+            in out)
+    assert 'pre-check [note] router on N0 not recorded' in out and '"url": "http://127.0.0.1:3"' in out
+    # N1 has none: its two servers join the spec copy and run.json, each noted, checked like a written row
+    m = rj(dr.root / "run.json")
+    want = {("prefill", "prefill", "http://B:8001"), ("decode1", "decode", "http://B:8002")}
+    toml = tomllib.loads((dr.root / "spec.toml").read_text())
+    assert {(x["name"], x["role"], x["url"]) for x in toml["server"] if x["node"] == "N1"} == want
+    assert {(x["name"], x["role"], x["url"]) for x in m["servers"]} == want | {("srv", "standalone",
+                                                                                "http://127.0.0.1:1")}
+    assert m["router"] is None and "router" not in toml
+    for name, url in (("prefill", "http://B:8001"), ("decode1", "http://B:8002")):
+        assert any(f"{name} found on node N1" in x and url in x for x in m["notes"]), name
+        assert f"pre-check [ok] {name} hook: armed" in out and f"pre-check [ok] {name} GPUs: 1" in out
+    assert {n["name"]: n["tag"] for n in m["nodes"]} == {"N0": "S0", "N1": "P"}
+    assert {t.split(",")[0] for t in dr.targets()} >= {"prefill=http://B:8001/metrics",
+                                                       "decode1=http://B:8002/metrics"}
+    dr.collectors(1.0)
+    assert ("N1", "collect-start") in {(w, c) for w, c, o in calls}
+    # init drafts nothing for B and runs nothing there: the pre-check fills its rows
+    reached = tmp_path / "reached"
+    assert cli.main(["init", "--discover", f"B=sh -c 'touch {reached}'", "-o", str(tmp_path / "i.toml")]) == 0
+    err = capsys.readouterr().err
+    assert not reached.exists() and "pre-check finds its servers and router and fills their rows" in err
+    assert "by hand" not in err
+
+
+def test_remote_discovery_leaves_out_a_process_another_node_names(H, env):
+    seen = {"hostname": "A", "pid_ns_inode": 7, "servers": [_server(10, 1, "aggregated")], "routers": []}
+    dr = driver(H, env, hosts=[{"name": "A", "exec": []}], nodes=[{"name": "N0"}, {"name": "N1"}],
+                servers=[{"name": "srv", "role": "standalone", "node": "N0", "url": "http://127.0.0.1:1"}],
+                load={"url": "http://127.0.0.1:1", "node": "N0"})
+    dr.hosts = {"A": Place("A", [], answers=READS)}
+    dr.nodes = {n: Place(n, [], answers={**READS, "discover": seen}) for n in ("N0", "N1")}
+    dr.growth_s = 0.0
+    dr.precheck()  # N1 has no row but sees srv's own process: not a second server
+    assert [x["name"] for x in rj(dr.root / "run.json")["servers"]] == ["srv"]
+
+
 # -- the run directory SkillRun reads --------------------------------------------------------------------------------
 def test_an_absent_interactivity_names_its_cause_in_run_json(H, env):
     from hostview.runsrc import SkillRun
