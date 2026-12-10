@@ -2393,10 +2393,11 @@ empty object the requirement says is absent.
 timeline is opened through `hostview.query`: at least one `request`
 slice, a counter track per report-data panel L1 reads, and every `ts` in
 epoch nanoseconds (1e18-1e20); `host.card` and `host.verdict.path` exist;
-a `collection` intrusion covers the recording; each `host.clocks` row has
-a method, and a null offset a method starting `not measured`; with
-`spans` true, `tp_state` is a string and `records_lost` an int; every
-`missing` status starts with one of coverage's statuses. Without `host`,
+a `collection` intrusion covers the recording's own (`host/run.json`);
+each `host.clocks` row has a method, and a null offset a method starting
+`not measured`; with `spans` true, `tp_state` is a string and
+`records_lost` an int, or null when `tp_state` starts `not measured` (no
+drain header was read); every `missing` status starts with one of coverage's statuses. Without `host`,
 as before. `accept.py sysprof` goes. Basis: D33 (check the named
 artifacts, not key presence); code: `tools/accept.py: check_l1` checks a
 Chrome timeline and `check_sysprof` carries the clock and status rules

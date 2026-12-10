@@ -77,24 +77,6 @@ L3_STANDALONE["run"].update(venue="standalone", command="python3 tests/kernels/t
                             consistency=None)
 L3_STANDALONE.update(pipeline={"ktrace": [KTRACE]}, viewers=viewer(KTRACE))
 
-SP_NAME = "sysprof-20261209T000000Z"
-SP_RUN = {"schema": "atom.sysprof.run/1", "run": SP_NAME, "mode": "attach"}
-SP_TRACE = "artifacts/C4/run.pftrace.gz"
-SYSPROF = {
-    "layer": "sysprof", "run": SP_NAME, "mode": "attach",
-    "points": [{"point": "C4", "status": "ok", "analysis": "ok", "card": "artifacts/C4/card.md",
-                "verdict": "artifacts/C4/verdict.md"},
-               {"point": "C8", "status": "failed: AIPerf exit 1", "analysis": "not run: no window for C8",
-                "card": "artifacts/C8/card.md", "verdict": "artifacts/C8/verdict.md"}],
-    "clock_offsets": [{"host": "local", "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"},
-                      {"host": "b", "offset_us": None, "uncertainty_us": None,
-                       "method": "not measured: b not reachable"}],
-    "intrusions": [{"kind": k, "start_us": T0, "end_us": T0 + 9, "what": k} for k in ("collection", "load")],
-    "viewers": viewer(SP_TRACE), "notes": [],
-}
-SP_FILES = {"run.json": SP_RUN, "artifacts/C4/card.md": "# Bottleneck card", "artifacts/C4/verdict.md": "# Verdict",
-            SP_TRACE: b"t"}
-
 # case: (layer, block, files, (the named artifact the deletion test removes, the keys naming it))
 CASES = {
     "l1": ("l1", L1, {L1["timeline"]: {"traceEvents": EVENTS}},
@@ -105,7 +87,6 @@ CASES = {
                    (STATS, "pipeline.att.stats_csv, viewers[0].path")),
     "l3_standalone": ("l3", L3_STANDALONE, {KTRACE: b"trace"},
                       (KTRACE, "pipeline.ktrace[0], viewers[0].path")),
-    "sysprof": ("sysprof", SYSPROF, SP_FILES, ("artifacts/C4/card.md", "points[0].card")),
 }
 
 
@@ -152,7 +133,7 @@ def test_deleting_the_named_artifact_fails_with_one_line_naming_it(tmp_path, cas
     assert accept(layer, run) == (1, [f"{gone}: missing (named by {keys})"])
 
 
-@pytest.mark.parametrize("case", ["l1", "l2", "l3_in_situ", "sysprof"])
+@pytest.mark.parametrize("case", ["l1", "l2", "l3_in_situ"])
 def test_each_required_key_is_checked(tmp_path, case):
     layer, run, block = make(tmp_path, case)
     for key in REQUIRED[layer]:
@@ -209,20 +190,6 @@ BROKEN = [
     ("l3_standalone", lambda run, b: (run / KTRACE).write_bytes(b"plain"), "does not gunzip"),
     ("l3_standalone", lambda run, b: b["pipeline"].update(ktrace=["artifacts/k.json"]),
      "is not a .pftrace.gz"),
-    ("sysprof", rewrite("run.json", dict(SP_RUN, mode="launch")), "run.json: mode 'launch', the block says 'attach'"),
-    ("sysprof", lambda run, b: (run / "run.json").unlink(), "run.json: not read: "),
-    ("sysprof", lambda run, b: b["points"][1].update(analysis="not run"),
-     "points[1].analysis: 'not run' names no cause"),
-    ("sysprof", lambda run, b: (run / SP_TRACE).unlink(),
-     f"{SP_TRACE}: missing (named by points[0].analysis, viewers[0].path)"),
-    ("sysprof", lambda run, b: b["clock_offsets"][0].update(offset_us=None),
-     "clock_offsets[0]: offset null, method 'local' is not 'not measured: ...'"),
-    ("sysprof", lambda run, b: b["intrusions"].pop(), "intrusions: no load entry: the attach run has points"),
-    ("sysprof", lambda run, b: (b.update(mode="observe"), write(run / "run.json", dict(SP_RUN, mode="observe"))),
-     "intrusions: load in an observe run"),
-    ("sysprof", lambda run, b: (b.update(mode="launch"), write(run / "run.json", dict(SP_RUN, mode="launch"))),
-     "intrusions: no launch entry"),
-    ("sysprof", lambda run, b: b["intrusions"][0].update(kind="peek"), "intrusions[0].kind: 'peek' is not one of"),
 ]
 
 
@@ -353,7 +320,7 @@ def test_broken_overview_fails_with_one_line(overview_runs, tmp_path, edit, expe
 
 def test_overview_naming_a_sysprof_run_fails_with_one_line(overview_runs, tmp_path):
     out = generate(tmp_path, all_runs(overview_runs))
-    (overview_runs["l2"][1] / "findings.md").write_text(f"```json\n{json.dumps(SYSPROF)}\n```\n")
+    (overview_runs["l2"][1] / "findings.md").write_text('```json\n{"layer": "sysprof"}\n```\n')
     code, lines = accept_overview(out)
     assert code == 1 and len(lines) == 1, lines
     assert lines[0].startswith("inputs.json: run ../atomprof_runs/l2-b: ")

@@ -73,6 +73,7 @@ STRINGS = {
     "per_instance": {"zh": "各实例均值", "en": "Per-instance means"},
     "anomalies": {"zh": "异常窗口", "en": "Anomaly windows"},
     "clock_offsets": {"zh": "时钟偏移", "en": "Clock offsets"},
+    "host": {"zh": "主机视图", "en": "Host view"},
     "time_series": {"zh": "关键指标时间序列（阴影为异常窗口）",
                     "en": "Key metrics over time (anomaly windows shaded)"},
     "rank_steps": {"zh": "各 rank 的步耗时（每步均值）", "en": "Steps per rank (mean over steps)"},
@@ -350,6 +351,36 @@ def time_series(report, anomalies):
     return "".join(charts) or T("none")
 
 
+def host_summary(run_rel, host):
+    """(key, text, href or None) of each value the host part shows of an L1 block's `host`, in page order: spans on
+    or off, the verdict's GPU-bound and binding role, its ranked failing ids, one item per missing input, the L2
+    target's reason, and links to the trace, the card and the verdict. `accept.py overview` reads them back."""
+    def text(v):
+        return v if isinstance(v, str) else json.dumps(v)
+
+    spans = get(host, "spans")
+    items = [("spans", "on" if spans is True else "off" if spans is False else text(spans), None)]
+    items += [(k, text(get(host, k)), None) for k in ("verdict.gpu_bound", "verdict.binding_role", "verdict.failing")]
+    missing = get(host, "missing")
+    items += [("missing", f"{get(m, 'input')}: {get(m, 'status')}", None)
+              for m in (missing if isinstance(missing, list) else [])]
+    items.append(("l2_target.reason", text(get(host, "l2_target.reason")), None))
+    for k in ("trace", "card", "verdict.path"):
+        v = get(host, k)
+        rel = isinstance(v, str) and not posixpath.isabs(v)
+        items.append((k, text(v), quote(posixpath.normpath(posixpath.join(run_rel, v))) if rel else None))
+    return items
+
+
+def host_part(r):
+    """The host view's part: each value of `host_summary` in an element of its own, keyed by `data-host`."""
+    rows = "".join(
+        f"<tr><th>{esc(k)}</th><td>"
+        + (f'<a data-host="{k}" href="{esc(href)}">{esc(t)}</a>' if href else f'<span data-host="{k}">{esc(t)}</span>')
+        + "</td></tr>" for k, t, href in host_summary(r.rel, r.block["host"]))
+    return part("host", "host", f"<table>{rows}</table>")
+
+
 def l1_parts(r):
     b = r.block
     split = get(b, "e2e.ttft_split_ms")
@@ -367,7 +398,8 @@ def l1_parts(r):
               for key in ("throughput", "failures", "per_instance")),
             *(part(key, key, show(b.get(key))) for key in ("anomalies", "clock_offsets")),
             part("time_series", "inputs/report-data.json",
-                 time_series(r.report, b.get("anomalies") or []))]
+                 time_series(r.report, b.get("anomalies") or [])),
+            *([host_part(r)] if "host" in b else [])]
 
 
 def l2_parts(r):

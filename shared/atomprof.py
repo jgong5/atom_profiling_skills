@@ -219,14 +219,12 @@ NUM = (int, float)
 OPT_NUM = (int, float, type(None))
 OPT_INT = (int, type(None))
 OPT_LIST = (list, type(None))
+OPT_STR = (str, type(None))
 ANY = object
 RANK = (int, str)
 INTRUSIONS = [{"kind": {"window", "collection", "download", "install"},
                "start_us": NUM, "end_us": NUM, "what": str}]
 VIEWERS = [{"path": str, "open_with": str}]
-# sysprof also starts servers (launch mode), AIPerf points and, without a memory cap, its analysis.
-SYSPROF_INTRUSIONS = [{"kind": {*INTRUSIONS[0]["kind"], "launch", "load", "uncapped analysis"},
-                       "start_us": NUM, "end_us": NUM, "what": str}]
 
 REQUIRED = {
     "l1": {
@@ -278,15 +276,24 @@ REQUIRED = {
         "intrusions": INTRUSIONS,
         "viewers": VIEWERS,
     },
-    "sysprof": {
-        "run": str,
-        "mode": {"observe", "attach", "launch"},
-        "points": [{"point": str, "status": str, "analysis": str, "card": str, "verdict": str}],
-        # a host whose clock was not taken: null offsets, method 'not measured: <why>'
-        "clock_offsets": [{"host": str, "offset_us": OPT_NUM, "uncertainty_us": OPT_NUM, "method": str}],
-        "intrusions": SYSPROF_INTRUSIONS,
-        "viewers": VIEWERS,
-        "notes": list,
+}
+# Keys a layer's block may hold, checked as REQUIRED's when present. L1's `host` is the host view's block,
+# `artifacts/host/host.json` as `hostview analyze` writes it; a host whose clock was not taken has null offsets.
+OPTIONAL = {
+    "l1": {
+        "host": {
+            "spans": bool,
+            "clocks": [{"host": str, "start_us": OPT_NUM, "end_us": OPT_NUM, "uncertainty_us": OPT_NUM,
+                        "method": str}],
+            "trace": str,
+            "card": str,
+            "verdict": {"path": str, "gpu_bound": str, "binding_role": str, "failing": [str]},
+            "roles": [str],
+            "tp_state": OPT_STR,
+            "records_lost": OPT_INT,
+            "missing": [{"input": str, "status": str}],
+            "l2_target": (dict, type(None)),
+        },
     },
 }
 
@@ -345,13 +352,16 @@ def findings_block(path, layers=None) -> dict:
 
 
 def read_findings(path) -> dict:
-    """`findings_block`, with its layer's REQUIRED keys and types checked.
+    """`findings_block`, with its layer's REQUIRED keys and types checked, and its OPTIONAL ones when present.
 
     Raises ValueError with one line per problem.
     """
     block = findings_block(path)
     problems = []
     _check(block, REQUIRED[block["layer"]], "", problems)
+    for key, spec in OPTIONAL.get(block["layer"], {}).items():
+        if key in block:
+            _check(block[key], spec, key, problems)
     if problems:
         raise ValueError("\n".join(problems))
     return block

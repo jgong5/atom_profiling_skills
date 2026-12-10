@@ -2,6 +2,9 @@ import copy
 import gzip
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,21 +28,21 @@ def export_report():
     return module
 
 
-def make_report(deployment, means, spikes=None):
-    """ATOM's panel set for `deployment` with flat series; p90 is 1.2x mean.
+def make_report(deployment, means, spikes=None, t0=T0, n=N, inst=INST):
+    """ATOM's panel set for `deployment` with flat series of `n` points from `t0`; p90 is 1.2x mean.
 
-    `spikes` maps a panel id to {step index: p90 factor}.
+    `spikes` maps a panel id to {step index: p90 factor}; `inst` a role to its instance.
     """
     er = export_report()
     panels = er.panels_for(deployment)
     for p in panels:
         v = means.get(p["id"], 1.0)
         spike = (spikes or {}).get(p["id"], {})
-        p["series"] = {"mean": [[T0 + i * STEP, v] for i in range(N)],
-                       "p90": [[T0 + i * STEP, v * 1.2 * spike.get(i, 1)] for i in range(N)]}
+        p["series"] = {"mean": [[t0 + i * STEP, v] for i in range(n)],
+                       "p90": [[t0 + i * STEP, v * 1.2 * spike.get(i, 1)] for i in range(n)]}
         p["instances"] = ({} if p["role"] == "overall"
-                          else {INST[p["role"]]: {"series": copy.deepcopy(p["series"])}})
-    report = {"meta": {"start": T0, "end": T0 + STEP * (N - 1), "step": STEP, "window": 60},
+                          else {inst[p["role"]]: {"series": copy.deepcopy(p["series"])}})
+    report = {"meta": {"start": t0, "end": t0 + STEP * (n - 1), "step": STEP, "window": 60},
               "panels": panels}
     er.validate_data(report)
     return report
@@ -309,3 +312,202 @@ def test_failures_count_the_producer_s_lines_and_only_those_in_the_window():
     got = l1_timeline.failures([], True, [prefill, decode], window=(2.0, 20.0))
     assert got["kv_transfer"] == 3  # p1, p2, d1: d1 on both sides once; sub-request lines and p4, p5, d0 outside
     assert l1_timeline.failures([], True, [prefill, decode])["kv_transfer"] == 6  # no window: every request line
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PD_INST = {"prefill": "10.0.0.1:8000", "decode": "10.0.0.2:8000"}  # the host fixture's /metrics instances
+
+
+@pytest.fixture(scope="module")
+def host_view(tmp_path_factory):
+    """The host fixture's run analysed by `hostview analyze`, with a PD report-data over its phase and a collection
+    intrusion in its run.json, then L1 on it: (run dir, l1_timeline argv, l1_breakdown, host.json)."""
+    if not os.access(os.environ.get("ATOM_SYSPROF_TP_BIN") or "", os.X_OK):
+        pytest.skip("trace_processor_shell not found (ATOM_SYSPROF_TP_BIN)")
+    pytest.importorskip("perfetto", reason="the perfetto package (v59.1) is not importable")
+    import host_fixture as sf
+    from hostview import cli
+
+    rec = sf.build(tmp_path_factory.mktemp("host-view") / "runs")
+    run = rec.parent
+    (run / "inputs").mkdir()
+    report = make_report("pd", PD, t0=round(sf.W0) - 30, n=50, inst=PD_INST)
+    (run / "inputs" / "report-data.json").write_text(json.dumps(report))
+    assert cli.main(["analyze", str(run)]) == 0
+    manifest = json.loads((rec / "run.json").read_text())
+    manifest["intrusions"] = [{"kind": "collection", "start_us": sf.TA * 1e6, "end_us": sf.TB * 1e6,
+                               "what": "observers"}]
+    (rec / "run.json").write_text(json.dumps(manifest))
+    off = str(sf.OFF_A * 1e6)
+    argv = ["--aiperf", str(rec / "aiperf" / "profile_export.jsonl"), "--report", str(run / "inputs" / "report-data.json"),
+            "--out", str(run / "artifacts"), "--aiperf-offset-us", off, "--report-offset-us", off,
+            "--aiperf-log", str(rec / "aiperf" / "logs" / "aiperf.log"), "--anomalies"]
+    assert l1_timeline.main(argv) == 0
+    out = json.loads((run / "artifacts" / "l1_breakdown.json").read_text())
+    block = {"layer": "l1", "inputs": ["inputs/report-data.json"],
+             "clock_offsets": [{"host": sf.HOST_A, "offset_us": sf.OFF_A * 1e6, "uncertainty_us": 30.0,
+                                "method": "exec"}],
+             "intrusions": manifest["intrusions"], **out}
+    (run / "findings.md").write_text(f"# L1\n\n```json\n{json.dumps(block)}\n```\n")
+    return run, argv, out, json.loads((run / "artifacts" / "host" / "host.json").read_text())
+
+
+def test_with_a_host_view_l1_carries_its_block_and_reads_its_trace_and_logs(host_view):
+    """The block whole as `host`, its trace as the timeline and no Chrome file; KV-transfer failures over every
+    server log of the recording in the phase, as the host view counts them (r1's line before it is out)."""
+    import host_fixture as sf
+    from hostview.runsrc import SkillRun
+
+    run, _, out, host = host_view
+    assert out["host"] == host
+    assert out["timeline"] == host["trace"] == "artifacts/l1_timeline.pftrace.gz"
+    assert out["viewers"][0]["path"] == host["trace"]
+    assert not (run / "artifacts" / "l1_timeline.json.gz").exists()
+    assert out["e2e"]["failures"]["kv_transfer"] == SkillRun(run / "host").point(sf.POINT)["events"]["kv_transfer"] == 3
+    assert host["l2_target"] is None and out["l2_handoff"]["instance"] == PD_INST["decode"]  # as before
+
+
+def test_with_a_host_view_l1_refuses_a_decode_log(host_view, capsys):
+    _, argv, _, _ = host_view
+    with pytest.raises(SystemExit) as e:
+        l1_timeline.main(argv + ["--decode-log", argv[1]])
+    assert e.value.code == 2 and "host/logs/" in capsys.readouterr().err
+
+
+def test_with_a_host_view_l1_hands_l2_the_host_view_s_target(host_view, tmp_path):
+    run, argv, _, host = host_view
+    copy_ = tmp_path / run.name
+    shutil.copytree(run, copy_)
+    target = {"role": "prefill", "instance": PD_INST["prefill"], "host": "host-a", "stage": 1,
+              "reason": "the producer binds; PP stage 1 paces it"}
+    (copy_ / "artifacts" / "host" / "host.json").write_text(json.dumps(dict(host, l2_target=target)))
+    assert l1_timeline.main([str(copy_ / a[len(str(run)) + 1:]) if a.startswith(str(run)) else a
+                             for a in argv]) == 0
+    handoff = json.loads((copy_ / "artifacts" / "l1_breakdown.json").read_text())["l2_handoff"]
+    assert handoff == {"role": "prefill", "instance": PD_INST["prefill"], "suggested_window_s": 4,
+                       "step_regime": {"kind": "prefill", "prefill_batch_tokens": 1.0,
+                                       "prefill_context_tokens": 1.0},
+                       "baseline_forward_ms": 1.0, "reason": target["reason"], "stage": 1}
+
+
+def test_an_l2_target_without_a_forward_step_fails():
+    target = {"role": "decode", "instance": "10.9.9.9:8000", "reason": "slow", "stage": None}
+    with pytest.raises(ValueError, match="decode instance 10.9.9.9:8000 has no decode_gpu_forward points"):
+        l1_timeline.l2_handoff(make_report("pd", PD), target=target)
+
+
+def accept_cli(*args):
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "accept.py"), *map(str, args)],
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout.splitlines()
+
+
+def test_accept_l1_passes_the_host_view_run(host_view):
+    run, _, _, _ = host_view
+    assert accept_cli("l1", run) == (0, [])
+
+
+def _empty_trace(run, block):
+    from hostview.trace.writer import TraceWriter
+
+    w = TraceWriter(str(run / block["timeline"]))
+    w.clock_identity(0)
+    w.slice(w.track(w.process(1, "run", ["role=run"], 0), "run phases"), 5, 10, "x", {})
+    w.close()
+
+
+def _host(edit):
+    return lambda run, b: edit(b["host"])
+
+
+def _run_json(edit):
+    def apply(run, b):
+        m = json.loads((run / "host" / "run.json").read_text())
+        edit(m)
+        (run / "host" / "run.json").write_text(json.dumps(m))
+    return apply
+
+
+HOST_BROKEN = [
+    (_host(lambda h: h["clocks"][0].pop("method")), ["host.clocks[0].method: missing"]),
+    (_host(lambda h: h["clocks"][0].update(method="")), ["host.clocks[0].method: empty"]),
+    (_host(lambda h: h["clocks"][1].update(start_us=None)),
+     ["host.clocks[1]: offset null, method 'exec' is not 'not measured: ...'"]),
+    (_host(lambda h: h.update(tp_state=None)), ["host.tp_state: null with spans on"]),
+    (_host(lambda h: h.update(tp_state="armed (/atom/utils/tracepoints.py)")),
+     ["host.records_lost: null with spans on, and tp_state 'armed (/atom/utils/tracepoints.py)' is not "
+      "'not measured: ...'"]),
+    (_host(lambda h: h["missing"][0].update(status="absent")),
+     ["host.missing[0].status: 'absent' does not start with one of"]),
+    (lambda run, b: b.update(intrusions=[]), ["intrusions: no collection entry covers the recording's"]),
+    (_run_json(lambda m: m.update(intrusions=[])), ["host/run.json: records no collection intrusion"]),
+    (lambda run, b: (run / "host" / "run.json").unlink(), ["host/run.json: not read: "]),
+    (lambda run, b: (run / b["host"]["card"]).unlink(), ["artifacts/host/card.md: missing (named by host.card)"]),
+    (lambda run, b: (run / b["host"]["verdict"]["path"]).unlink(),
+     ["artifacts/host/verdict.md: missing (named by host.verdict.path)"]),
+    (lambda run, b: (run / "inputs" / "report-data.json").write_text("{"),
+     ["timeline: inputs/report-data.json does not read: "]),
+    (lambda run, b: (run / "inputs" / "report-data.json").write_text(json.dumps(
+        make_report("pd", PD, t0=T0, inst={"prefill": "10.9.9.9:1", "decode": "10.9.9.9:2"}))),
+     ["timeline: no counter track for "]),
+    (lambda run, b: (run / b["timeline"]).write_bytes(b"\x1f\x8bnot a trace"),
+     ["timeline: l1_timeline.pftrace.gz does not load: "]),
+    (_empty_trace, ["timeline: no request slice", "timeline: no counter track for ",
+                    "timeline: 1 ts outside Unix-epoch nanoseconds (1e18-1e20), first 5"]),
+]
+
+
+@pytest.mark.parametrize("edit, expected", HOST_BROKEN)
+def test_accept_l1_fails_a_broken_host_view_run(host_view, tmp_path, edit, expected):
+    """Each rule of a host view run, broken alone on a copy of the run: one line each."""
+    run = tmp_path / "run"
+    shutil.copytree(host_view[0], run)
+    block = atomprof.findings_block(run)
+    edit(run, block)
+    (run / "findings.md").write_text(f"```json\n{json.dumps(block)}\n```\n")
+    code, lines = accept_cli("l1", run)
+    assert code == 1 and len(lines) == len(expected), lines
+    assert all(line.startswith(want) for line, want in zip(lines, expected)), lines
+
+
+def test_accept_l1_without_trace_processor_fails_with_one_line(host_view):
+    env = {k: v for k, v in os.environ.items() if k != "ATOM_SYSPROF_TP_BIN"}
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "accept.py"), "l1", str(host_view[0])],
+                          capture_output=True, text=True, env=env)
+    assert (proc.returncode, proc.stdout.splitlines()) == (
+        1, ["timeline: not read: trace_processor_shell not found (set ATOM_SYSPROF_TP_BIN)"])
+
+
+def overview_of(run, ov):
+    sys.path.insert(0, str(ROOT / "skills" / "overview"))
+    import overview
+
+    assert overview.main(["--lang", "en", "--out", str(ov), str(run)]) == 0
+    return os.path.relpath(run, ov), (ov / "overview.html").read_text()
+
+
+def test_the_overview_shows_the_host_view_and_accept_checks_it(host_view, tmp_path):
+    """The overview of the host view run holds its host summary, and accept.py overview passes it."""
+    run, _, _, host = host_view
+    rel, page = overview_of(run, tmp_path / "ov")
+    assert accept_cli("overview", tmp_path / "ov") == (0, [])
+    assert ('<span data-host="spans">on</span>' in page and '<span data-host="verdict.failing">[&quot;S7&quot;]</span>' in page
+            and f'<span data-host="missing">{host["missing"][0]["input"]}: ' in page
+            and f'<a data-host="card" href="{rel}/artifacts/host/card.md">artifacts/host/card.md</a>' in page)
+
+
+SPANS = 'data-host="spans">on<'
+
+
+@pytest.mark.parametrize("old, new, lacks", [
+    (SPANS, 'data-host="spans">off<', "spans 'on'"),
+    (SPANS, 'data-host="spans">on<code>x</code><', "spans 'on'"),  # a child element makes its text wrong
+    (SPANS, 'data-host="spans">on</b><', "spans 'on'"),
+    ("</html>", '</html><span data-host="spans">on', None),  # open at the end of the file: still shown
+])
+def test_an_overview_whose_host_values_differ_from_the_block_fails(host_view, tmp_path, old, new, lacks):
+    rel, page = overview_of(host_view[0], tmp_path / "ov")
+    (tmp_path / "ov" / "overview.html").write_text(page.replace(old, new, 1))
+    code, lines = accept_cli("overview", tmp_path / "ov")
+    assert code == 1 and len(lines) == 1 and lines[0].startswith(f"host: run {rel}: "), lines
+    assert f"the page lacks {[lacks] if lacks else 'nothing'}, and shows" in lines[0]

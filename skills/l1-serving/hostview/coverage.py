@@ -51,6 +51,7 @@ def _engine() -> dict[str, tuple[tuple[str, ...], str, tuple[str, ...]]]:
 
 
 ENGINE = _engine()
+STATUSES = ("not measured: ", "not recorded: ", "not applicable: ")  # how each absent input's status starts
 CAUSE_SKILL = "this ATOM build does not export it"
 CAUSE_SCRAPE = "absent from the scrape"
 FAMILY_KEY = {

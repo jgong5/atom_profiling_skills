@@ -65,17 +65,15 @@ GOOD = {
         "intrusions": [],
         "viewers": VIEWER,
     },
-    "sysprof": {
-        "layer": "sysprof", "run": "sysprof-20261209T000000Z", "mode": "launch",
-        "points": [{"point": "C8", "status": "ok", "analysis": "ok", "card": "artifacts/C8/card.md",
-                    "verdict": "artifacts/C8/verdict.md"}],
-        "clock_offsets": [{"host": "b", "offset_us": None, "uncertainty_us": None,
-                           "method": "not measured: b not reachable"}],
-        "intrusions": [{"kind": k, "start_us": 1.0, "end_us": 2.0, "what": k}
-                       for k in ("launch", "load", "uncapped analysis")],
-        "viewers": VIEWER, "notes": [],
-    },
 }
+GOOD["l1_host"] = {**copy.deepcopy(GOOD["l1"]), "host": {
+    "spans": True, "clocks": [{"host": "b", "start_us": None, "end_us": None, "uncertainty_us": None,
+                               "method": "not measured: b not reachable"}],
+    "trace": "artifacts/l1_timeline.pftrace.gz", "card": "artifacts/host/card.md",
+    "verdict": {"path": "artifacts/host/verdict.md", "gpu_bound": "no", "binding_role": "decode", "failing": ["D6"]},
+    "roles": ["engine"], "tp_state": "armed (/atom/utils/tracepoints.py)", "records_lost": 0,
+    "missing": [{"input": "stacks D0", "status": "not measured: no stack samples (austin not configured)"}],
+    "l2_target": None}}
 
 
 def test_atom_root_is_the_checkout_import_atom_loads():
@@ -217,12 +215,11 @@ def _broken(layer, edit):
      ["capture.polluted_interval: str, expected list or null"]),
     (_broken("l3", lambda b: b["directions"].append({"text": "x"})),
      ["directions[1].confidence: missing"]),
-    (_broken("sysprof", lambda b: (b.update(mode="replay"), b["points"][0].pop("analysis"))),
-     ["mode: 'replay' is not one of ['attach', 'launch', 'observe']", "points[0].analysis: missing"]),
-    (_broken("sysprof", lambda b: b["intrusions"][0].update(kind="peek")),
-     ["intrusions[0].kind: 'peek' is not one of ['collection', 'download', 'install', 'launch', 'load', "
-      "'uncapped analysis', 'window']"]),
-    (_broken("l2", lambda b: b["intrusions"][0].update(kind="launch")),  # sysprof's kinds only
+    (_broken("l1_host", lambda b: (b["host"].pop("spans"), b["host"].update(records_lost="0"))),
+     ["host.spans: missing", "host.records_lost: str, expected int or null"]),
+    (_broken("l1_host", lambda b: b["host"]["clocks"][0].update(start_us="0")),
+     ["host.clocks[0].start_us: str, expected int or float or null"]),
+    (_broken("l2", lambda b: b["intrusions"][0].update(kind="launch")),
      ["intrusions[0].kind: 'launch' is not one of ['collection', 'download', 'install', 'window']"]),
 ])
 def test_read_findings_reports_each_bad_key(tmp_path, block, lines):
@@ -234,8 +231,8 @@ def test_read_findings_reports_each_bad_key(tmp_path, block, lines):
 @pytest.mark.parametrize("blocks, message", [
     ((), "no fenced json block"),
     ((GOOD["l1"], "{not json"), "last json block does not parse"),
-    (({"layer": "l4"},), "layer: expected one of ['l1', 'l2', 'l3', 'sysprof']"),
-    (({"layer": ["l1"]},), "layer: expected one of ['l1', 'l2', 'l3', 'sysprof']"),
+    (({"layer": "l4"},), "layer: expected one of ['l1', 'l2', 'l3']"),
+    (({"layer": ["l1"]},), "layer: expected one of ['l1', 'l2', 'l3']"),
 ])
 def test_read_findings_rejects_a_missing_or_unreadable_block(tmp_path, blocks, message):
     with pytest.raises(ValueError, match=re.escape(message)):
@@ -253,7 +250,7 @@ def test_findings_block_returns_a_block_read_findings_rejects(tmp_path):
 
 @pytest.mark.parametrize("blocks, message", [
     ((), "no fenced json block"),
-    (({"layer": "l1"}, "[1, 2]"), "layer: expected one of ['l1', 'l2', 'l3', 'sysprof']"),
+    (({"layer": "l1"}, "[1, 2]"), "layer: expected one of ['l1', 'l2', 'l3']"),
 ])
 def test_findings_block_rejects_a_block_without_a_layer(tmp_path, blocks, message):
     with pytest.raises(ValueError, match=re.escape(message)):
@@ -261,7 +258,7 @@ def test_findings_block_rejects_a_block_without_a_layer(tmp_path, blocks, messag
 
 
 def test_findings_block_takes_only_the_layers_asked_for(tmp_path):
-    _write(tmp_path, GOOD["sysprof"])
-    assert findings_block(tmp_path) == GOOD["sysprof"]
-    with pytest.raises(ValueError, match=re.escape("layer: expected one of ['l1', 'l2', 'l3']")):
-        findings_block(tmp_path, ("l1", "l2", "l3"))
+    _write(tmp_path, GOOD["l3"])
+    assert findings_block(tmp_path) == GOOD["l3"]
+    with pytest.raises(ValueError, match=re.escape("layer: expected one of ['l1', 'l2']")):
+        findings_block(tmp_path, ("l1", "l2"))

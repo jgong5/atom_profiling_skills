@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Check a profiling run directory: `accept.py <layer> <run_dir>` (`l1`,
-`l2`, `l3` or `sysprof`), or an overview directory: `accept.py overview <dir>`.
+`l2` or `l3`), or an overview directory: `accept.py overview <dir>`.
 
 Reads `<run_dir>/findings.md` with `read_findings`, which checks the
 layer's required keys and types, then checks the artifacts the block names
 and the rules each layer must keep. Prints one line per failed check and
 exits 1; exits 0 when every check passes. A file the block names that does
-not exist is one line, however many keys name it.
+not exist is one line, however many keys name it. An L1 run with the host
+view (its `host` key) has a Perfetto timeline, read through trace_processor
+from ATOM_SYSPROF_TP_BIN, and its recording under `<run_dir>/host`.
 
 An overview directory passes when its `inputs.json` names runs that have a
 findings.md, its `overview.html` holds only the elements and attributes the
 generator writes (so it loads nothing), a section per run, the same-analysis
-result recomputed from the runs, and the fixed text of its language.
+result recomputed from the runs, each L1 run's host view values as its
+block gives them, and the fixed text of its language.
 """
 
 import gzip
@@ -26,14 +29,18 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview")]
+sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview"), str(ROOT / "skills" / "l1-serving")]
 from atomprof import findings_block, read_findings, redact_env  # noqa: E402
-from overview import LAYERS, STRINGS, same_analysis  # noqa: E402
+from hostview.analyze import REPORT  # noqa: E402
+from hostview.coverage import STATUSES  # noqa: E402
+from l1_timeline import bundles, points  # noqa: E402
+from overview import LAYERS, STRINGS, host_summary, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
 RANK_DIR = re.compile(r"(pp\d+_)?(rank_\d+|dp\d+_tp\d+)")
 TRACE = "*_ts_*.pt.trace.json.gz"
 EPOCH_US = (1e15, 1e17)
+EPOCH_NS = (1e18, 1e20)
 
 
 class Run:
@@ -67,6 +74,17 @@ def no_window(run, block, why):
 
 
 def check_l1(run, b):
+    if "host" in b:
+        check_host(run, b)
+    else:
+        chrome_timeline(run, b)
+    no_window(run, b, "L1 opens no profiler window")
+    for i, row in enumerate(b["clock_offsets"]):
+        if not row["method"]:
+            run.fail(f"clock_offsets[{i}].method: empty")
+
+
+def chrome_timeline(run, b):
     path = run.file(b["timeline"], "timeline")
     if path:
         try:
@@ -87,10 +105,78 @@ def check_l1(run, b):
             if bad:
                 run.fail(f"timeline: {len(bad)} ts outside Unix-epoch microseconds "
                          f"(1e15-1e17), first {bad[0]!r}")
-    no_window(run, b, "L1 opens no profiler window")
-    for i, row in enumerate(b["clock_offsets"]):
-        if not row["method"]:
-            run.fail(f"clock_offsets[{i}].method: empty")
+
+
+def check_host(run, b):
+    """L1 with the host view: its Perfetto timeline, card and verdict, the recording's collection, its clocks,
+    the span mode's state and the statuses of the missing inputs."""
+    h = b["host"]
+    path = run.file(b["timeline"], "timeline")
+    if path:
+        for line in perfetto_timeline(path, run.dir / REPORT):
+            run.fail(f"timeline: {line}")
+    run.file(h["card"], "host.card")
+    run.file(h["verdict"]["path"], "host.verdict.path")
+    try:
+        recorded = [i for i in json.loads((run.dir / "host" / "run.json").read_text()).get("intrusions") or []
+                    if i.get("kind") == "collection"]
+    except (OSError, ValueError, AttributeError) as e:
+        run.fail(f"host/run.json: not read: {e}")
+    else:
+        if not recorded:
+            run.fail("host/run.json: records no collection intrusion")
+        else:
+            lo, hi = min(i["start_us"] for i in recorded), max(i["end_us"] for i in recorded)
+            if not any(i["kind"] == "collection" and i["start_us"] <= lo and i["end_us"] >= hi
+                       for i in b["intrusions"]):
+                run.fail(f"intrusions: no collection entry covers the recording's, {lo}-{hi} us (host/run.json)")
+    for i, c in enumerate(h["clocks"]):
+        if not c["method"]:
+            run.fail(f"host.clocks[{i}].method: empty")
+        elif None in (c["start_us"], c["end_us"]) and not c["method"].startswith("not measured"):
+            run.fail(f"host.clocks[{i}]: offset null, method {c['method']!r} is not 'not measured: ...'")
+    if h["spans"]:
+        tp = h["tp_state"]
+        if not isinstance(tp, str):
+            run.fail("host.tp_state: null with spans on")
+        elif not isinstance(h["records_lost"], int) and not tp.startswith("not measured"):
+            run.fail(f"host.records_lost: null with spans on, and tp_state {tp!r} is not 'not measured: ...'")
+    for i, m in enumerate(h["missing"]):
+        if not m["status"].startswith(STATUSES):
+            run.fail(f"host.missing[{i}].status: {m['status']!r} does not start with one of {list(STATUSES)}")
+
+
+def perfetto_timeline(path, report_path) -> list:
+    """What a host view timeline lacks: request slices, a counter track per report-data series (when
+    report-data exists), Unix-epoch nanoseconds on every slice and counter."""
+    tp_bin = os.environ.get("ATOM_SYSPROF_TP_BIN") or ""
+    if not os.access(tp_bin, os.X_OK):
+        return ["not read: trace_processor_shell not found (set ATOM_SYSPROF_TP_BIN)"]
+    want = []
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text())
+            want = [f"{p['id']} {stat} [{instance}]" for p in report["panels"]
+                    for instance, series in bundles(p) for stat in series if points(series, stat)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            return [f"{REPORT} does not read: {e!r}"]
+    from hostview.query import _rows, _tp
+
+    try:
+        tp = _tp(str(path))
+    except Exception as e:  # noqa: BLE001 - perfetto's import and load errors share no type
+        return [f"{path.name} does not load: {e}"]
+    try:
+        requests = _rows(tp, "SELECT count(*) AS n FROM slice WHERE name = 'request'")[0]["n"]
+        tracks = {r["name"] for r in _rows(tp, "SELECT name FROM counter_track")}
+        bad = _rows(tp, f"SELECT count(*) AS n, min(ts) AS ts FROM (SELECT ts FROM slice UNION ALL SELECT ts "
+                        f"FROM counter) WHERE ts < {EPOCH_NS[0]:.0f} OR ts > {EPOCH_NS[1]:.0f}")[0]
+    finally:
+        tp.close()
+    lost = [n for n in want if n not in tracks]
+    return ((["no request slice"] if not requests else [])
+            + ([f"no counter track for {len(lost)} report-data series, first {lost[0]!r}"] if lost else [])
+            + ([f"{bad['n']} ts outside Unix-epoch nanoseconds (1e18-1e20), first {bad['ts']}"] if bad["n"] else []))
 
 
 def check_l2(run, b):
@@ -198,43 +284,7 @@ def check_l3(run, b):
         run.fail(f"run.consistency: null; the {venue} venue needs the consistency result")
 
 
-def check_sysprof(run, b):
-    """A host view recording (<run_dir>/host): run.json, each point's artifacts,
-    statuses naming their cause, clocks, and the intrusions its mode must record."""
-    try:
-        manifest = json.loads((run.dir / "run.json").read_text())
-    except (OSError, ValueError) as e:
-        run.fail(f"run.json: not read: {e}")
-        manifest = None
-    if isinstance(manifest, dict):
-        for key in ("run", "mode"):
-            if manifest.get(key) != b[key]:
-                run.fail(f"run.json: {key} {manifest.get(key)!r}, the block says {b[key]!r}")
-    for i, p in enumerate(b["points"]):
-        if p["analysis"] == "ok":
-            for key in ("card", "verdict"):
-                run.file(p[key], f"points[{i}].{key}")
-            run.file(f"artifacts/{p['point']}/run.pftrace.gz", f"points[{i}].analysis")
-        elif not p["analysis"].startswith(("not run: ", "failed: ")):
-            run.fail(f"points[{i}].analysis: {p['analysis']!r} names no cause "
-                     "('not run: ...' or 'failed: ...')")
-    for i, c in enumerate(b["clock_offsets"]):
-        if not c["method"]:
-            run.fail(f"clock_offsets[{i}].method: empty")
-        elif c["offset_us"] is None and not c["method"].startswith("not measured"):
-            run.fail(f"clock_offsets[{i}]: offset null, method {c['method']!r} is not "
-                     "'not measured: ...'")
-    kinds = {x["kind"] for x in b["intrusions"]}
-    if b["mode"] == "observe" and kinds & {"launch", "load"}:
-        run.fail(f"intrusions: {', '.join(sorted(kinds & {'launch', 'load'}))} in an observe "
-                 "run, which starts observers only")
-    if b["mode"] != "observe" and b["points"] and "load" not in kinds:
-        run.fail(f"intrusions: no load entry: the {b['mode']} run has points, so AIPerf ran")
-    if b["mode"] == "launch" and b["points"] and "launch" not in kinds:
-        run.fail("intrusions: no launch entry: the launch run has points, so it started servers")
-
-
-CHECKS = {"l1": check_l1, "l2": check_l2, "l3": check_l3, "sysprof": check_sysprof}
+CHECKS = {"l1": check_l1, "l2": check_l2, "l3": check_l3}
 
 
 def check(layer, run_dir) -> list:
@@ -260,7 +310,7 @@ ELEMENTS = {"html", "head", "meta", "title", "style", "body", "h1", "h2", "h3", 
             "p", "span", "code", "pre", "a", "ul", "li", "table", "tr", "th", "td", "details",
             "summary", "svg", "rect", "line", "polyline", "circle", "text"}
 ATTRIBUTES = {"lang", "charset", "name", "content", "id", "class", "open", "href", "data-t",
-              "data-result", "data-run", "data-layer", "viewbox", "width", "height", "x", "y",
+              "data-result", "data-run", "data-layer", "data-host", "viewbox", "width", "height", "x", "y",
               "x1", "y1", "x2", "y2", "cx", "cy", "r", "points"}
 # No quote, backslash, `@` or `(`: so no url(), image-set(), @import or an escape spelling them.
 STYLE_CHARS = set(string.ascii_letters + string.digits + string.whitespace + "#.,:;{}%-_>*[]=")
@@ -273,8 +323,8 @@ class Page(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        self.refused, self.sections, self.results, self.texts = [], set(), [], []
-        self.lang = self._t = None
+        self.refused, self.sections, self.results, self.texts, self.host = [], set(), [], [], []
+        self.lang = self._t = self._h = self._run = None
         self.style, self._in_style = "", False
 
     def handle_starttag(self, tag, attrs):
@@ -288,12 +338,17 @@ class Page(HTMLParser):
             self.lang = a.get("lang")
         if tag == "section" and "data-run" in a:
             self.sections.add((a["data-run"], a.get("data-layer")))
+            self._run = a["data-run"]
         if a.get("id") == "same-analysis":
             self.results.append(a.get("data-result"))
         if self._t:  # a data-t element holds text only; a child element makes its text wrong
             self._t[1] += f"<{tag}>"
             self.texts.append(tuple(self._t[:2]))
         self._t = [a["data-t"], "", tag] if "data-t" in a else None
+        if self._h:  # so does a data-host one
+            self._h[2] += f"<{tag}>"
+            self.host.append(tuple(self._h[:4]))
+        self._h = [self._run, a["data-host"], "", a.get("href"), tag] if "data-host" in a else None
         self._in_style = tag == "style"
 
     # A browser and html.parser can end these at different places; the generator writes none.
@@ -318,7 +373,12 @@ class Page(HTMLParser):
             if tag != self._t[2]:
                 self._t[1] += f"</{tag}>"
             self.texts.append(tuple(self._t[:2]))
-        self._t, self._in_style = None, False
+        if self._h:
+            if tag != self._h[4]:
+                self._h[2] += f"</{tag}>"
+            self.host.append(tuple(self._h[:4]))
+        self._t = self._h = None
+        self._in_style = False
 
     def close(self):
         if self.cdata_elem in ("style", "script"):  # unclosed: a browser still applies it
@@ -329,10 +389,14 @@ class Page(HTMLParser):
             self.refused.append(f"unparsed at end of file {self.rawdata[:40]!r}")
         if self._t:  # an element open at end of file still shows its text
             self.texts.append(tuple(self._t[:2]))
+        if self._h:
+            self.host.append(tuple(self._h[:4]))
 
     def handle_data(self, data):
         if self._t:
             self._t[1] += data
+        if self._h:
+            self._h[2] += data
         if self._in_style:
             self.style += data
 
@@ -351,10 +415,12 @@ def check_overview(out) -> list:
             lang, rels = inputs["lang"], inputs["runs"]
         else:
             fails.append('inputs.json: expected {"lang": <string>, "runs": [<path>, ...]}')
-    layers = {}
+    layers, hosts = {}, {}
     for rel in rels or []:
         try:
-            layers[rel] = findings_block(out / rel, LAYERS)["layer"]
+            block = findings_block(out / rel, LAYERS)
+            layers[rel] = block["layer"]
+            hosts[rel] = host_summary(rel, block["host"]) if block["layer"] == "l1" and "host" in block else []
         except OSError as e:
             fails.append(f"inputs.json: run {rel}: {e.strerror}")
         except ValueError as e:
@@ -384,6 +450,13 @@ def check_overview(out) -> list:
                    if (r, layers[r]) not in page.sections]
         if missing:
             fails.append(f"sections: missing {', '.join(missing)}")
+        for r in rels:
+            got = [h[1:] for h in page.host if h[0] == r]
+            if got != hosts[r]:
+                wrong = [f"{k} {t!r}" + (f" -> {u}" if u else "") for k, t, u in hosts[r] if (k, t, u) not in got]
+                extra = [f"{k} {t!r}" for k, t, u in got if (k, t, u) not in hosts[r]]
+                fails.append(f"host: run {r}: the page lacks {wrong or 'nothing'}, and shows {extra or 'nothing'} "
+                             "the block does not give")
         try:
             result = same_analysis([out / r for r in rels])[0]
         except (OSError, ValueError) as e:
