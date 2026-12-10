@@ -7,6 +7,7 @@
 -- series ('<node> · node memory (kernel)'), from the run importer.
 
 INCLUDE PERFETTO MODULE atom.base;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Per node: kfd (GPU process evictions) imported, the window seconds its sampler read any GPU
 -- process ('kfd sampler' spans), and memory (kernel series) imported. A server key <node>/<server> is its node's.
@@ -81,7 +82,8 @@ SELECT track_id, minute, sum(value * d) / sum(d) AS mean, max(value) AS max
 FROM x WHERE d > 0 GROUP BY track_id, minute;
 
 -- Per GPU process: seconds evicted in the window, their share of the window and of the time
--- sampled ('kfd sampled' spans), the peak minute, the first window minute above 1%, and the
+-- sampled ('kfd sampled' spans), the peak minute, the first window minute above the
+-- kfd_evicted_share row, and the
 -- onset of its eviction run (before the window too). An eviction is credited when it ends.
 CREATE PERFETTO TABLE atom_health_eviction(
   node STRING, process STRING, pid LONG, evicted_s DOUBLE, window_s DOUBLE, share DOUBLE, sampled_s DOUBLE,
@@ -92,7 +94,7 @@ WITH e AS (
   SELECT track_id, sum(value * dur) / 1e9 AS evicted_s FROM _atom_health_iv WHERE kind = 'kfd' GROUP BY track_id
 ),
 mm AS (
-  SELECT track_id, max(mean) AS peak, min(iif(mean > 0.01, minute, NULL)) AS first_minute
+  SELECT track_id, max(mean) AS peak, min(iif(mean > atom_th('kfd_evicted_share'), minute, NULL)) AS first_minute
   FROM _atom_health_minute_iv GROUP BY track_id
 ),
 ps AS (

@@ -22,6 +22,7 @@ INCLUDE PERFETTO MODULE atom.pdsend;
 INCLUDE PERFETTO MODULE atom.cpuprof;
 INCLUDE PERFETTO MODULE atom.requests;
 INCLUDE PERFETTO MODULE atom.health;
+INCLUDE PERFETTO MODULE atom.thresholds;
 INCLUDE PERFETTO MODULE intervals.intersect;
 
 -- The send spans this module reads (the window's, clipped as atom_span).
@@ -327,7 +328,7 @@ ORDER BY grp = -1 DESC, stage, grp, x;
 --     build_wait_src 'fit', or 'bound' (from build_cpu_max: a lower bound of the wait).
 -- The off-CPU part of pd.build (pure Python / numpy: no I/O) is a wait for the
 -- GIL or for a CPU (run queue), and a page fault now and then.
--- verdict: build_cpu_max < 0.6 -> 'pd.build waits more than it runs'; else
+-- verdict: build_cpu_max under the pd_build_cpu row -> 'pd.build waits more than it runs'; else
 -- 'pd.build may be CPU-bound'.
 CREATE PERFETTO TABLE atom_pd_build_cpu(
   grp LONG, process STRING, stage LONG, sends LONG, xfer_ms DOUBLE, xfer_cpu_ms DOUBLE, clocked_ms DOUBLE,
@@ -368,7 +369,7 @@ SELECT g.grp, g.process, g.stage, g.sends, g.mx AS xfer_ms, g.mc AS xfer_cpu_ms,
   iif(r.r2 >= 0.3, g.c2, NULL) AS other_cpu_fit, r.r2 AS fit_r2,
   g.mb * (1 - max(0.0, min(1.0, iif(r.r2 >= 0.3, g.c1, g.my / g.mb)))) AS build_wait_ms,
   iif(r.r2 >= 0.3, 'fit', 'bound') AS build_wait_src,
-  iif(g.my / nullif(g.mb, 0) < 0.6, 'pd.build waits more than it runs (GIL or run queue)', 'pd.build may be CPU-bound') AS verdict
+  iif(g.my / nullif(g.mb, 0) < atom_th('pd_build_cpu'), 'pd.build waits more than it runs (GIL or run queue)', 'pd.build may be CPU-bound') AS verdict
 FROM g JOIN r USING (grp)
 ORDER BY g.grp = -1 DESC, g.stage, g.grp;
 

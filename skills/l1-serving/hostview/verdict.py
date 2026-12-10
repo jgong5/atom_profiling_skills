@@ -1288,7 +1288,7 @@ def _health_notes(v: Verdict) -> None:
     for n in sorted({r["node"] for r in h["evicted"] if r["share"] > EVICTED_OK}):
         rs = [r for r in h["evicted"] if r["node"] == n and r["share"] > EVICTED_OK]
         first = min(rs, key=lambda r: r["onset_epoch"] or float("inf"))
-        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above 1% of the window, "
+        v.notes.append(f"KFD evictions on {n}: {len(rs)} of {h['gpu_processes'].get(n, 0)} GPU processes above {EVICTED_OK:.0%} of the window, "
                        f"{_onset(first)}; worst {rs[0]['process']} {rs[0]['share']:.1%}")
     for n, m in sorted(h["memory"].items()):
         rates = [f"{label} {m[k]['mean']:.2f}/s (max {m[k]['max']:.0f})" for k, label in MEM_RATES if k in m]

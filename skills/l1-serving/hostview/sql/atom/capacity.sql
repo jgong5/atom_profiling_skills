@@ -22,6 +22,7 @@ INCLUDE PERFETTO MODULE atom.stages;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.agentx;
 INCLUDE PERFETTO MODULE atom.tp_summary;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Every head scrape per producer node (also the import's pad before and after the window): passes, new
 -- and context tokens in [ts, ts_next).
@@ -159,7 +160,7 @@ FROM atom_cap_a
 UNION ALL
 SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', f.stage),
   printf('%.1f ms + %.3f us/new tok + %.1f ns/ctx tok; R2 %.3f', f.a_ms, f.b_us, f.c_ns, f.r2),
-  iif(f.r2 < 0.8, 'POOR FIT (R2 < 0.8): the stage''s time does not follow its tokens; ', '')
+  iif(f.r2 < atom_th('fit_r2'), printf('POOR FIT (R2 < %g): the stage''s time does not follow its tokens; ', atom_th('fit_r2')), '')
     || printf('%d intervals; a +- %.1f ms, b +- %.3f us; tok/step %,d..%,d, ctx/step %,d..%,d (valid there); '
     || 'corr(tok, ctx) %.2f', f.n, f.se_a_ms, f.se_b_us, CAST(f.tok_min AS INT), CAST(f.tok_max AS INT),
     CAST(f.ctx_min AS INT), CAST(f.ctx_max AS INT), f.corr_tok_ctx)
