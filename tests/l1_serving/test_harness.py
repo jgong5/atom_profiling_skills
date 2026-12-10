@@ -181,7 +181,7 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
         assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
         assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
-        assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out
+        assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out and "[ok] GPUs: 2 in all" in out
         assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
         aiperf.join(60)
         assert aiperf_rc == [0]
@@ -265,6 +265,7 @@ def test_observe_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path
     finally:
         hf.stop(srv)
     assert rc == 0, out
+    assert f"[note] disk N0: {far}: " in out and "spans growth not measured" in out  # no spans dir: free space alone
     run = run_dir(runs)
     m = rj(run / "run.json")
     assert m["status"] == "done" and any(i["kind"] == "install" for i in m["intrusions"])
@@ -302,6 +303,16 @@ def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
         out = w.pack(["points"], tmp_path / case, timeout=20.0)
         assert (out["ok"], out["files"]) == (True, 1), case
         assert (tmp_path / case / "points/C4/f.bin").read_bytes() == (far / "points/C4/f.bin").read_bytes()
+
+
+def test_install_gives_up_on_a_place_that_never_answers(tmp_path):
+    from hostview.harness import transport
+
+    w = transport.Where("A", [sys.executable, "-c", "import time; time.sleep(30)"], sys.executable, str(tmp_path))
+    t0 = time.monotonic()
+    with pytest.raises(transport.AgentError, match="timed out after 1"):
+        w.install([transport.RUNTIME / transport.AGENT], timeout=1)
+    assert time.monotonic() - t0 < 10
 
 
 def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsys, tmp_path):
