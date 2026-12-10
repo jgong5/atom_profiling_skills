@@ -2220,8 +2220,10 @@ next `ts`.
   reading them (`agentx`, `capacity`, `card`, `cpu`, `decode`, `gc`,
   `gpu`, `health`, `metrics`, `pdsend_detail`, `pp`, `router`,
   `scheduler`, `verdict`), and `hold.sql: _atom_hd_metric`'s
-  `requests finished/s`. `cpu.sql`, `procs.sql` and `ledger_base.sql:
-  _atom_agg_iv_of` read start-stamped tracks already and do not move.
+  `requests finished/s`. `cpu.sql: atom_thread_cpu`, `procs.sql:
+  atom_thread_cpu_proc`, `ledger_base.sql: _atom_agg_iv_of` and
+  `pdsend_detail.sql`'s thread and aggregate intervals take LEAD over
+  the exporter's start-stamped tracks and do not move.
 
 D72's report-data panel tracks are outside the convention: each point
 is a statistic over `meta.window` seconds ending at its time, not one
@@ -2231,8 +2233,8 @@ number before and after.
 
 Basis: reference: Perfetto's own reading of a counter, the UI's step
 from each value to the next and the standard library's
-`counters.intervals: counter_leading_intervals` ("from its ts to the
-next"), so the timeline the user opens (D72) draws each value over the
+`counters.intervals: counter_leading_intervals` (a value "should
+continue to have that value until the next value change"), so the timeline the user opens (D72) draws each value over the
 time it describes; code: `base.sql: atom_proc_counter_iv` already holds
 each sample until the next; the change-only writers (`_held_counter`,
 `write_aggregates`, `_emit_rounded`, `_emit_changes`) are correct only
@@ -2582,9 +2584,9 @@ ruling:
   a test under `tests/l1_serving/`, so the gate runs it; it asserts
   A6's and A7's checks on the fake run, and leaves no process or unit
   behind (A13).
-- HV18 runs A6-A8 on a real `<run>` and `<run-spans>` and writes the
-  austin figures, the `OBSERVERS` austin row and the gpuclk and
-  schedstat results (D86) into `skills/l1-serving/SKILL.md`. Its
+- HV18 runs A6-A8 on a real `<run>` and `<run-spans>`, sets the
+  `OBSERVERS` austin row and applies the gpuclk and schedstat results
+  (D86), and states the figures in `skills/l1-serving/SKILL.md`. Its
   issue is opened only once the owner rules where A6-A8 run. If the
   owner moves them to #87, there is no HV18: #87's brief gains A6-A8
   and those measurements, and #83's A6-A8 are met there. If the owner
@@ -2626,7 +2628,7 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | `skills/overview/overview.py`, `tools/accept.py` overview | D85 | HV15 |
 | `skills/l1-serving/SKILL.md`, `recipes.md`, `shared/conventions.md`, `README.md`, `.claude-plugin/marketplace.json`; `skills/sysprof/` and `tests/sysprof/test_skill_doc.py` deleted | D66, D67, D86, D88, D89 | HV16 |
 | `tests/l1_serving/` live-chain test on fake servers and a fake AIPerf | Dependencies | HV17 |
-| `skills/l1-serving/SKILL.md` austin figures, `OBSERVERS` austin row, gpuclk and schedstat results, only if A6-A8 stay on this host | D86, Dependencies | HV18 |
+| `runtime/atom_sysprof_agent.py: OBSERVERS` austin row, the gpuclk and schedstat changes D86 allows, `skills/l1-serving/SKILL.md` figures; only if A6-A8 stay on this host | D86, Dependencies | HV18 |
 
 **Tasks.** Each is one PR; estimates are weighted lines (rules.md);
 `Depends on` chains tasks that edit one file.
