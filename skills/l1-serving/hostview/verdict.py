@@ -754,7 +754,7 @@ def _decode(tp, v: Verdict) -> None:
         r["fwd_ms"] = 1000 * r["fwd_share"] / r["fwds_per_s"] if r["fwd_share"] is not None and r["fwds_per_s"] else None
         r["N"] = r["rows_per_s"] / r["batches_per_s"] if r["rows_per_s"] is not None and r["batches_per_s"] else None
     tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
-    beta = _rows(tp, "SELECT beta_ms_per_row FROM atom_decode_slope(0)")[0]["beta_ms_per_row"]
+    beta = _rows(tp, "SELECT beta_ms_per_row FROM atom_decode_slope(0, 64)")[0]["beta_ms_per_row"]
     busy: dict[str, list[float]] = {}
     for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'D*' OR node GLOB 'S*'"):
         busy.setdefault(r["node"], []).append(r["busy_pct"])

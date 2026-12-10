@@ -53,19 +53,19 @@ SELECT i.*,
 FROM i ORDER BY node, ts;
 
 -- The run's decode slope, ms per row: least squares of TP rank 0's forward (beta) and of the wall per step
--- (wall_beta) on N over every decode's intervals with N >= 64 and N >= start_share x the node's mean N
--- (step-weighted); intervals = the points of each fit. The verdict reads the forward's from 0; the capacity
--- ledger's upper-batch fit reads it from its start share, the range its decode bound extrapolates from, and the
--- wall's on a build without the device timer (no forward).
-CREATE PERFETTO FUNCTION atom_decode_slope(start_share DOUBLE)
+-- (wall_beta) on N over every decode's intervals with N >= min_n and N >= start_share x the node's mean N
+-- (step-weighted); intervals = the points of each fit. The verdict reads the forward's from 0 with N >= 64; the
+-- capacity ledger's upper-batch fit reads it from its start share at any N, the range its decode bound
+-- extrapolates from, and the wall's on a build without the device timer (no forward).
+CREATE PERFETTO FUNCTION atom_decode_slope(start_share DOUBLE, min_n DOUBLE)
 RETURNS TABLE(beta_ms_per_row DOUBLE, intervals LONG, wall_beta_ms_per_row DOUBLE, wall_intervals LONG) AS
 WITH m AS (SELECT node, sum(n * steps) / sum(steps) AS n0 FROM atom_decode_iv_n WHERE n IS NOT NULL GROUP BY node),
 q AS (
   SELECT 'fwd' AS y, i.n, i.fwd_ms AS ms FROM atom_decode_iv_n i JOIN m USING (node)
-  WHERE i.n >= 64 AND i.n >= $start_share * m.n0 AND i.fwd_ms IS NOT NULL
+  WHERE i.n >= $min_n AND i.n >= $start_share * m.n0 AND i.fwd_ms IS NOT NULL
   UNION ALL
   SELECT 'wall', i.n, i.wall_ms FROM atom_decode_iv_n i JOIN m USING (node)
-  WHERE i.n >= 64 AND i.n >= $start_share * m.n0
+  WHERE i.n >= $min_n AND i.n >= $start_share * m.n0
 ),
 p AS (SELECT y, n, ms, avg(n) OVER (PARTITION BY y) AS mx, avg(ms) OVER (PARTITION BY y) AS my FROM q),
 f AS (

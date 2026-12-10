@@ -721,9 +721,10 @@ def test_one_definition_the_closed_loop_reads_the_ttft_split(tmp_path, tp_bin):
         assert (r["producer_queue_s"], r["producer_running_s"], r["store_park_s"]) == (pytest.approx(0.5), None, 0.0)
 
 
-def _decode_trace(path: Path, forward: bool) -> str:
-    """A decode whose wall grows 0.07 ms a row and, with forward, its forward 0.05 (the gap grows too)."""
-    n = {k: 64 + 4 * (k % 16) for k in range(-1, 62)}
+def _decode_trace(path: Path, forward: bool, lo: int = 64, step: int = 4) -> str:
+    """A decode at N = lo + step x (0..15) whose wall grows 0.07 ms a row and, with forward, its forward 0.05 (the
+    gap grows too)."""
+    n = {k: lo + step * (k % 16) for k in range(-1, 62)}
     sps = {k: 1000 / (12 + 0.07 * n[k]) for k in n}
     tr = {"decode steps/s": sps, "decode batches/s (dp_rank 0)": sps,
           "decode batch rows/s (dp_rank 0)": {k: n[k] * sps[k] for k in n}}
@@ -768,6 +769,13 @@ def test_one_definition_capacity_falls_back_to_the_wall_slope(tmp_path, tp_bin):
           "requests": 100}
     loop = capacity._loop(lp, dm, {"A": 5000.0}, 1000.0)
     assert "queue 0, decode slows" in loop["bounds"] and loop["knee"]["A"]["decode slows"] is not None
+
+
+def test_one_definition_capacity_fits_a_decode_batch_under_64(tmp_path, tp_bin):
+    """A decode whose batch stays under 64 (N 16..46) keeps capacity's wall slope: the 64-row floor is the
+    verdict's alone."""
+    dm = _decode_model(_decode_trace(tmp_path / "dec.pftrace", forward=False, lo=16, step=2))
+    assert dm["slope_ms_per_row"] == pytest.approx(0.07) and dm["slope_source"].startswith("the wall per step")
 
 
 def test_one_definition_the_small_pass_cut_follows_the_token_budget():

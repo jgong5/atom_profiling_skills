@@ -381,7 +381,7 @@ def _decode_model(tp) -> dict | None:
     rows = [r for r in _rows(tp, "SELECT node, dt, steps_per_s, rows_per_s, batches_per_s FROM atom_v_decode_iv")
             if r["steps_per_s"] and r["rows_per_s"] and r["batches_per_s"]]
     tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
-    sl = _rows(tp, f"SELECT * FROM atom_decode_slope({DECODE_FIT_FROM})")[0]
+    sl = _rows(tp, f"SELECT * FROM atom_decode_slope({DECODE_FIT_FROM}, 0)")[0]
     fwd = sl["beta_ms_per_row"] is not None
     slope = sl["beta_ms_per_row"] if fwd else sl["wall_beta_ms_per_row"]
     if not rows or slope is None:
