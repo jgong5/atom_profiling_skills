@@ -79,6 +79,12 @@ def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
         H.spec.parse({**tomllib.loads(H.spec.dump(d)), "gate": {"confirm": "given"}})
     s = H.spec.resolve(good, "runs/r1", "/base")
     assert s["hosts"][0]["run_dir"] == s["nodes"][0]["run_dir"] == "/base/runs/r1"
+    own = dict(d, hosts=[{"name": "local", "exec": [], "run_dir": "/base/D"}])  # D holds the place's recordings
+    own = H.spec.parse(tomllib.loads(H.spec.dump(own)))
+    for run_dir, base, want in (("r1", "/base", "/base/D/r1"), ("r2", "/base", "/base/D/r2"),
+                                (".", "/base/r1", "/base/D/r1")):
+        s = H.spec.resolve(own, run_dir, base)
+        assert s["hosts"][0]["run_dir"] == s["nodes"][0]["run_dir"] == want, run_dir
 
 
 def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
@@ -252,7 +258,9 @@ def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path)
     port = hf.free_port()
     slog = tmp_path / "srv.log"
     srv = hf.start_server(tree, port, slog)
-    far = tmp_path / "far" / "run"
+    far = tmp_path / "far"  # holds the place's recordings: this one goes to far/r
+    (far / "host/nodes/N0").mkdir(parents=True)
+    (far / "host/nodes/N0/old.txt").write_text("an earlier recording's\n")
     try:
         d = hf.fast(t, run={"shared_fs": False},
                     hosts=[{"name": "A", "exec": hf.ssh(t), "run_dir": str(far),
@@ -260,18 +268,21 @@ def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path)
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
-        aiperf, _ = users_aiperf(t, port, far / "host/aiperf", runs)  # record's default AIPerf dir on the load node
+        aiperf, _ = users_aiperf(t, port, far / "r/host/aiperf", runs)  # record's default AIPerf dir on the load node
         rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--wait-s", "120"])
         out = capsys.readouterr().out
         aiperf.join(60)
     finally:
         hf.stop(srv)
     assert rc == 0, out
-    assert f"[note] disk N0: {far}/host: " in out and "spans growth not measured" in out  # no spans dir: free space alone
     run = runs / "r" / "host"
+    assert (run / "nodes/N0").is_dir() and not (run / "nodes/N0/old.txt").exists()  # nothing of the earlier one
+    assert f"[note] disk N0: {far}/r/host: " in out  # its own place dir
+    assert "spans growth not measured" in out  # no spans dir: free space alone
     m = rj(run / "run.json")
     assert m["status"] == "done" and any(i["kind"] == "install" for i in m["intrusions"])
-    assert (far / "host/runtime/atom_sysprof_agent.py").exists() and (far / "host/runtime/sitecustomize.py").exists()
+    place = far / "r" / "host"
+    assert (place / "runtime/atom_sysprof_agent.py").exists() and (place / "runtime/sitecustomize.py").exists()
     pj = SkillRun(run).point(PHASE)
     assert (pj["status"], pj["conc"], pj["conc_source"].startswith("profile_export_aiperf.json")) == ("ok", 4, True)
     assert (run / "aiperf/profile_export.jsonl").exists()  # packed back from the far side
@@ -357,3 +368,15 @@ def test_stop_tears_a_recording_down(H, env, tmp_path):
     m = rj(run / "run.json")
     assert m["status"] == "terminated" and m["teardown"]["ended"] and rj(run / "state.json")["phase"] == "done"
     assert all(v["stopped"] for o in m["teardown"]["observers"].values() for k, v in o.items() if k != "sampler")
+
+
+def test_the_recording_s_spec_copy_keeps_its_place_dirs(H, env, tmp_path):
+    d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], "run_dir": str(tmp_path / "far")}])
+    path = hf.write(tmp_path / "e.toml", d)
+    root = env["runs"] / "r" / "host"
+    H.record.Driver(H.spec.resolve(H.spec.load(path), env["runs"] / "r"), root, spec_path=str(path)).create("given", "")
+    want = [str(tmp_path / "far" / "r" / "host")]  # host A and its node: one place
+    assert [w.run_dir for w in H.cli._driver_for(root, None).places()] == want
+    assert [w.run_dir for w in H.cli._driver_for(root, str(root / "spec.toml")).places()] == want
+    path.unlink()  # stop and status --agents now rebuild the recorder from host/spec.toml
+    assert [w.run_dir for w in H.cli._driver_for(root, None).places()] == want

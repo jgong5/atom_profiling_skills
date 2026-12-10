@@ -192,7 +192,9 @@ def _driver_for(root: Path, spec_path: str | None):
     spec = _load(sp)
     if spec is None:
         raise SystemExit(2)
-    return Driver(specmod.resolve(spec, root.parent, m.get("cwd")), root, spec_path=sp)
+    if Path(sp).resolve() != (root / "spec.toml").resolve():  # the recording's copy is already resolved
+        spec = specmod.resolve(spec, root.parent, m.get("cwd"))
+    return Driver(spec, root, spec_path=sp)
 
 
 def cmd_status(a) -> int:
