@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""One node's sysprof dir (contract section 2) -> process records.
+"""One node's sysprof dir -> process records.
 
 Layout read here (the collector's, ``runtime/atom_sysprof_collector.py``)::
 
@@ -48,6 +48,7 @@ class ProcRec:
     first_seen: float = 0.0
     start_boot_s: float | None = None
     stage: int | None = None
+    stage_source: str = ""  # record, title, role, or parent (<its source>)
     rank: int | None = None
     austin_interval_us: int | None = None
     spans: str | None = None
