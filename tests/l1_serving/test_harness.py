@@ -81,6 +81,20 @@ def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
         assert s["hosts"][0]["run_dir"] == s["nodes"][0]["run_dir"] == want, run_dir
 
 
+def test_a_derived_node_takes_its_host_s_procfs_and_sysfs(H, env, tmp_path):
+    host = {"name": "A", "exec": [], "procfs": "/fake/proc", "sysfs": "/fake/sys"}
+
+    def discover(**kw) -> dict[str, list[str]]:
+        spec = H.spec.resolve(H.spec.parse(tomllib.loads(H.spec.dump(hf.fast(env["t"], hosts=[host], **kw)))), "r",
+                              tmp_path)
+        return {n: w.argv("discover") for n, w in H.record.Driver(spec, tmp_path / "r" / "host").nodes.items()}
+
+    argv = discover()["A"]
+    assert argv[argv.index("--proc") + 1] == "/fake/proc" and argv[argv.index("--sys") + 1] == "/fake/sys"
+    listed = discover(nodes=[{"name": "c", "host": "A"}])["c"]  # a listed node keeps only the keys it sets
+    assert "--proc" not in listed and "--sys" not in listed
+
+
 def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
     reached = env["tmp"] / "reached"  # the host's prefix leaves it on any command run there
     d = hf.fast(env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"},

@@ -150,8 +150,9 @@ def _fill(s: dict, problems: list[str]) -> None:
         h.setdefault("exec", [])
         h.setdefault("python", s["run"]["python"])
     hosts = {h.get("name"): h for h in s["hosts"]}
-    if not s["nodes"]:
-        s["nodes"] = [{"name": h["name"], "host": h["name"]} for h in s["hosts"]]
+    if not s["nodes"]:  # a derived node is its host: it reads the host's roots; a listed node keeps its own
+        s["nodes"] = [{"name": h["name"], "host": h["name"], **{k: h[k] for k in ("procfs", "sysfs") if k in h}}
+                      for h in s["hosts"]]
     for n in s["nodes"]:
         if "host" not in n and len(s["hosts"]) == 1:
             n["host"] = s["hosts"][0]["name"]
