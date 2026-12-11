@@ -321,6 +321,54 @@ def test_procinfo_again_when_comm_changes(tmp_path, fake):
     assert got == [("python3", "python3"), ("ATOM::TP0", "ATOM::TP0")]
 
 
+def test_an_idle_process_is_read_every_tenth_tick_and_busy_and_watched_every_tick(tmp_path, fake, monkeypatch):
+    idle = range(1000, 2000)
+    for pid in idle:
+        fake.process(pid, "idle", "/usr/bin/idle")
+    fake.process(20, "mooncake_master", "/usr/bin/mooncake_master")  # watched and idle
+    reads = []
+    read_bytes = node.read_bytes
+    monkeypatch.setattr(node, "read_bytes", lambda path: reads.append(str(path)) or read_bytes(path))
+    s = sampler(tmp_path, fake)
+    per_tick = []
+    for i in range(22):
+        for pid in (10, 11):  # a core each
+            fake.process(pid, "busy", "/usr/bin/busy", ticks=i * CLK)
+        reads.clear()
+        s.tick(1000.0 + i)
+        per_tick.append({int(p.split("/")[-2]) for p in reads if p.endswith("/stat")})
+    s.close()
+    steady = per_tick[2:]  # from the third tick: the first two read everything, and find who is idle
+    assert all({10, 11, 20} <= got for got in steady)
+    assert max(len(got & set(idle)) for got in steady) <= 100
+    assert all(sum(pid in got for got in steady) == 2 for pid in idle)  # once per 10 ticks
+
+
+def test_an_idle_process_that_wakes_gets_one_row_averaged_since_its_last_read(tmp_path, fake):
+    fake.process(1001, "batch", "/usr/bin/batch")  # read on the ninth tick, 7 s after the second
+    s = sampler(tmp_path, fake)
+    for i in range(12):
+        if i == 2:  # it is idle by now: one second of CPU, then idle again
+            fake.process(1001, "batch", "/usr/bin/batch", ticks=CLK)
+        s.tick(1000.0 + i)
+    s.close()
+    got = [(r["epoch"], float(r["cpu_pct"])) for r in rows(tmp_path / "out", "sched")]
+    assert len(got) == 1 and 10 <= got[0][1] <= 100, got
+
+
+def test_a_new_process_on_the_pid_of_an_idle_one_that_exited_is_read_every_tick(tmp_path, fake):
+    fake.process(1001, "idle", "/usr/bin/idle")
+    s = sampler(tmp_path, fake)
+    for i in range(6):
+        if i == 2:
+            fake.gone(1001)
+        if i >= 3:  # a new process on a core takes its pid
+            fake.process(1001, "busy", "/usr/bin/busy", ticks=(i - 3) * CLK, start=6000)
+        s.tick(1000.0 + i)
+    s.close()
+    assert [r["epoch"] for r in rows(tmp_path / "out", "sched")] == ["1004.000", "1005.000"]
+
+
 def test_title_prefix_and_watch_override(tmp_path, fake):
     fake.process(100, "MYENG::Engine", "MYENG::EngineCore")
     fake.process(200, "ATOM::TP0", "ATOM::TP0")
