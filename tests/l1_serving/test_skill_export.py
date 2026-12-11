@@ -201,6 +201,41 @@ def test_a_hosts_only_node_with_kfd_vram_under_other_pids_reads_no_gpu(tmp_path,
     assert src["gpu clocks D0-a"] == "not recorded: this node's GPUs not identified"
 
 
+@pytest.mark.parametrize("alone", ["D1", "P"])
+def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone):
+    # ``alone`` by itself on host-b, which runs no node sampler: its GPUs are the host's, their busy % not recorded.
+    # The other two share host-a with no KFD GPU memory and no spec gpus: their GPUs are not identified. Each node's
+    # GPU-active, device-time and producer side-work notes name its own status, never another node's.
+    import json
+
+    from hostview import analyze
+    from test_parity import _need_tp
+
+    _need_tp()
+    run = sf.build(tmp_path / "runs", pr=True)  # pr: the stages' F is measured, so P6 reads their side work
+    m = json.loads((run / "run.json").read_text())
+    for n in m["nodes"]:
+        n["host"] = sf.HOST_B if n["name"] == alone else sf.HOST_A
+        if n["name"] == "D0":
+            n["gpus"], n["gpu_source"] = [], "host-all"
+    (run / "run.json").write_text(json.dumps(m))
+    kv = run / "telemetry" / f"kfdvram-{sf.HOST_A}.csv"
+    kv.write_text(kv.read_text().splitlines(keepends=True)[0])
+    _notes, tracks = _export(run, tmp_path)
+    cov = _coverage(tracks)
+    own = {n: cov[("node telemetry", sf.HOST_B) if n == alone else ("gpus", n)]["status"] for n in ("P", "D0", "D1")}
+    assert own[alone] == "not recorded: no node sampler on host-b"
+    assert all(own[n].startswith(f"not measured: GPUs of {n} not identified (2 nodes") for n in own if n != alone)
+    assert analyze.analyze(run)["status"] == "ok"
+    vj = json.loads((run.parent / "artifacts" / "host" / "verdict.json").read_text())
+    crit = {(c["id"], c["scope"]): c["note"] for c in vj["criteria"]}
+    for n in ("D0", "D1"):
+        tag = f"{n}-{'b' if n == alone else 'a'}"
+        assert crit[("D1", tag)] == own[n]
+        assert f"{tag} GPU busy % not measured ({own[n]})" in crit[("V2", "device time")]
+    assert crit[("P6", "all stages")] == own["P"]
+
+
 def test_kfd_deltas_across_tick_covered_gaps(exported):
     _run, _notes, tracks = exported
     share = {k: [e for e in v if e[0] == "C"] for k, v in tracks.items() if k.endswith("kfd evicted share")

@@ -183,6 +183,7 @@ class Verdict:
     schema: str = "skill"  # the trace's run_schema (atom.contract)
     coverage: dict = field(default_factory=dict)  # (family, scope) -> 'present' | status text (atom.coverage)
     nodes: list[str] = field(default_factory=list)  # the trace's node tags (P-*, D<i>-*, S<i>-*)
+    node_scopes: dict = field(default_factory=dict)  # node tag -> (its run node name, its host): its coverage scopes
     launch: dict = field(default_factory=dict)  # server key (node tag, '<tag>/<server>' on a shared node) -> launch facts
     why: dict = field(default_factory=dict)  # area (producer, decode, gates, ttft, ...) -> why it is not measured
     avoidable: dict = field(default_factory=dict)  # P8's inputs (atom.sessions)
@@ -215,6 +216,10 @@ def _read_coverage(tp, v: Verdict) -> None:
     v.schema = (c[0].get("run_schema") if c else None) or "skill"
     v.coverage = {(a.get("family") or "", a.get("scope") or ""): a.get("status") or "" for a in _instants(tp, "atom.coverage")}
     v.nodes = sorted(r["node"] for r in _rows(tp, NODES_SQL))
+    names = {a["tag"]: a.get("node") for a in _instants(tp, "atom.launch") if a.get("tag")}
+    hosts = dict(r["name"][:-1].split(" · node (", 1)  # '<tag> · node (<host>)'
+                 for r in _rows(tp, "SELECT name FROM process WHERE name GLOB '* · node (*)'"))
+    v.node_scopes = {t: (names.get(t), hosts.get(t)) for t in hosts}
     gc = _rows(tp, "SELECT 1 AS x FROM process_counter_track WHERE name = 'gc pause share' LIMIT 1")
     v.why["engine gc"] = ("in the trace (atom.gc, the card); P9 reads the spans' gc slices" if gc
                           else _engine_why(v, "gc-pause"))
@@ -265,6 +270,14 @@ def _absent(v: Verdict, family: str) -> str:
     """The coverage statuses of ``family`` that are not present, joined; '' when none is."""
     return "; ".join(dict.fromkeys(st for (f, _), st in sorted(v.coverage.items()) if f == family
                                    and not st.startswith("present")))
+
+
+def _node_absent(v: Verdict, key: str | None) -> str:
+    """Why the GPU busy % of server key ``key``'s node may be absent: its GPUs' coverage status, else its host's node
+    telemetry status; '' when both are present."""
+    name, host = v.node_scopes.get(_node_of(key or ""), (None, None))
+    return next((st for st in (v.coverage.get(("gpus", name)), v.coverage.get(("node telemetry", host)))
+                 if st and not st.startswith("present")), "")
 
 
 def _read_launch(tp, v: Verdict) -> None:
@@ -1156,7 +1169,7 @@ def _validity(v: Verdict) -> None:
     unread = ([f"producer stage F {v.why['producer']}"] if v.why.get("producer") and v.prefill_node else [])
     unread += [f"producer stage F not read ({p['F_source']})"] if p.get("F_upper") else []
     unread += [f"{d['node']} forward share {d['fwd_why']}" for d in v.decode if d["fwd_share"] is None]
-    unread += [d.get("busy_why") or f"{d['node']} GPU busy % not measured ({_absent(v, 'gpus') or _absent(v, 'node telemetry') or 'no gpu busy track'})"
+    unread += [d.get("busy_why") or f"{d['node']} GPU busy % not measured ({_node_absent(v, d['node']) or 'no gpu busy track'})"
                for d in v.decode if d["busy_pct"] is None]
     if rows:
         flagged = _v2_flagged(v)
@@ -1966,8 +1979,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         elif not side:
             C(Criterion("P6", "all stages", None, T_P6, None,
                         f"busy % per stage GPU: {p['busy_source']}", "n/a",
-                        _absent(v, "gpus") or _absent(v, "node telemetry")
-                        or "not measured: no gpu busy % track of a producer stage GPU"))
+                        _node_absent(v, v.prefill_node) or "not measured: no gpu busy % track of a producer stage GPU"))
         else:
             ws, wv, upr = max(side, key=lambda x: x[1])
             C(Criterion("P6", f"stage {ws}", round(wv, 4), T_P6,
@@ -2031,7 +2043,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
                     "atom.sessions (request slices or records in the window)", "n/a", v.why.get("avoidable", "")))
     for d in v.decode:
         n = d["node"]
-        nobusy = (d.get("busy_why") or _absent(v, "gpus") or _absent(v, "node telemetry")
+        nobusy = (d.get("busy_why") or _node_absent(v, d["node"])
                   or "not measured: no gpu busy % track of the node")
         C(Criterion("D1", n, None if d["busy_pct"] is None else round(d["busy_pct"], 2), f"GPU active >= {TH['decode_gpu_active']:g}%",
                     None if d["busy_pct"] is None else d["busy_pct"] >= TH["decode_gpu_active"], "atom_v_gpu_busy (rocm-smi busy %)", "M",
