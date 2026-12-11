@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """What every long-running runtime script does the same way: lower its priority, stop on a signal or a stop
-file, keep a tick that never piles up, write JSON whole or not at all, and read a process's start ticks.
+file, keep a tick that never piles up, write JSON whole or not at all, read a process's start ticks, and tell
+whether a process carries the ATOM process title.
 
 Stdlib only. A script imports it as a sibling, after putting its own directory on sys.path (it runs under
 ``python3 -I``, which leaves that directory off the path).
@@ -75,3 +76,10 @@ def start_ticks(pid: int, proc="/proc"):
         return None
     fields = raw[raw.rfind(b")") + 2 :].split(None, 20)  # fields[k] is field k + 3
     return int(fields[19]) if len(fields) > 19 else None
+
+
+def titled(prefix: str, comm: str, cmdline: str) -> bool:
+    """Does the process carry the title <prefix>:: (ATOM's set_process_title)? Its comm, which the kernel cuts to 15
+    characters, or its command line starts with it."""
+    title = f"{prefix}::"
+    return comm.startswith(title[:15]) or cmdline.startswith(title)

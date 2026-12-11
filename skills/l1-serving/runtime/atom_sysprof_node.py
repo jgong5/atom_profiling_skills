@@ -127,7 +127,7 @@ class Sampler:
     def __init__(self, out: Path, host: str, proc: Path, sysfs: Path, title_prefix: str = "ATOM",
                  watch: str | None = DEFAULT_WATCH):
         self.out, self.host, self.proc, self.sys = out, host, proc, sysfs
-        self.title = f"{title_prefix}::"
+        self.title_prefix = title_prefix
         self.watch = re.compile(watch) if watch else None
         self.files: dict = {}
         self.rows = dict.fromkeys(HEADERS, 0)
@@ -328,7 +328,7 @@ class Sampler:
         if hit is None or hit[0] != comm:
             raw = read_bytes(f"{self.proc}/{key[0]}/cmdline")[:CMDLINE_MAX]
             cmd = raw.rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
-            w = comm.startswith(self.title[:15]) or cmd.startswith(self.title)
+            w = daemon.titled(self.title_prefix, comm, cmd)
             w = w or bool(self.watch and (self.watch.search(comm) or self.watch.search(cmd)))
             hit = self.wcache[key] = (comm, w, cmd)
         return hit[1]

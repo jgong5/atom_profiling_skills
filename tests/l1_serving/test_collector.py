@@ -63,10 +63,15 @@ def test_collector_samples_the_titled_processes_of_its_procfs(tmp_path):
     nd, prefix = tmp_path / "node", f"Collect{os.getpid()}"
     kids = [subprocess.Popen([f"{prefix}::TP{r}", "-c", "import time; time.sleep(120)"], executable=sys.executable)
             for r in (0, 1)]
+    named = tmp_path / "named"  # a third titled by its comm alone, its command line plain python
+    kids.append(subprocess.Popen([sys.executable, "-c", f"import pathlib, time; pathlib.Path('/proc/self/comm')"
+                                  f".write_text('{prefix}::TP2'); pathlib.Path('{named}').touch(); time.sleep(120)"]))
     p = None
-    try:  # its procfs holds TP0 alone: TP1, titled too, is another node's
+    try:  # its procfs holds TP0 and the comm-titled one: TP1, titled too, is another node's
+        hf.wait_for(named.exists, "the comm title", kids[2], 30)
         p = subprocess.Popen([sys.executable, "-I", str(rt / "atom_sysprof_collector.py"), "--out", str(nd),
-                              "--title-prefix", prefix, "--proc", str(hf.proc_view(tmp_path / "proc", kids[0])),
+                              "--title-prefix", prefix, "--proc",
+                              str(hf.proc_view(tmp_path / "proc", kids[0], kids[2])),
                               "--austin", str(hf.fake_austin(tmp_path / "austin")), "--tap", str(rt / "austin_tap.py"),
                               "--stop-file", str(nd / "STOP"), "--stop-timeout", "5"], stderr=subprocess.PIPE, text=True)
         mojo = nd / "samples" / f"{kids[0].pid}.mojo"
@@ -78,5 +83,5 @@ def test_collector_samples_the_titled_processes_of_its_procfs(tmp_path):
             if x is not None and x.poll() is None:
                 x.kill()
     recs = [json.loads(x) for x in (nd / "procs.jsonl").read_text().splitlines()]
-    assert [(r["pid"], r["role"], r["rank"], r["mojo"], "drain" in r) for r in recs] == [
-        (kids[0].pid, "model_worker", 0, f"samples/{kids[0].pid}.mojo", False)]
+    assert [(r["pid"], r["role"], r.get("rank"), r["mojo"], "drain" in r) for r in recs] == [
+        (k.pid, "model_worker", r, f"samples/{k.pid}.mojo", False) for k, r in ((kids[0], 0), (kids[2], 2))]

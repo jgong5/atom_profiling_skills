@@ -25,7 +25,7 @@ What it does
     rank come from the drain header's JSON, else from /proc/<pid>/cmdline through
     the catalog's title patterns (atom_sysprof_catalog.ROLES).
     With --title-prefix (a recording whose servers run without the hook) the processes
-    are instead those of --proc whose command line starts with <prefix>:: when the
+    are instead those of --proc titled <prefix>:: (comm or command line) when the
     collector starts, each sampled as an armed one, its role from its title.
   * Per armed process: austin through the tap at its role's rate (Hz, 0 = none; the
     catalog's rates, --rates over them), at most --max-austin at once, a freed slot
@@ -564,12 +564,17 @@ class Collector:
         return None
 
     def discover_titled(self, now: float) -> None:
-        """Each process of --proc whose command line starts with <--title-prefix>::, parents (lower pids) first."""
-        want = self.a.title_prefix + "::"
+        """Each process of --proc titled <--title-prefix>:: (comm or command line, as the node sampler watches),
+        parents (lower pids) first."""
         for pid in sorted(int(n) for n in os.listdir(self.a.proc) if n.isdigit()):
+            try:
+                with open(f"{self.a.proc}/{pid}/stat", "rb") as f:
+                    comm, fl = stat_fields(f.read(1024), 22)
+            except OSError:  # exited since the listing
+                continue
             title = read_cmdline(pid, self.a.proc)
-            if title.startswith(want) and (fl := read_stat(pid, self.a.proc)) is not None:
-                with contextlib.suppress(OSError):  # exited since the listing
+            if len(fl) > 19 and daemon.titled(self.a.title_prefix, comm.decode(errors="replace"), title):
+                with contextlib.suppress(OSError):
                     self._track(pid, fl, {"title": title}, now, {})
 
     def _track(self, pid: int, fl: list[bytes], meta: dict, now: float, found: dict) -> str:
