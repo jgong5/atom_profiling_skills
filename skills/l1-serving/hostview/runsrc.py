@@ -403,8 +403,9 @@ class SkillRun:
 
     # -- coverage ------------------------------------------------------------------------------------------
     def coverage(self, point: str | None = None) -> dict[str, str]:
-        """'<family> <scope>' -> 'present' or its status text (section 4's vocabulary), for the inputs the run dir
-        alone decides; the importer adds what needs its reads (GPU sets, target rounds, engine families)."""
+        """'<family> <scope>' -> 'present' or its status text (one of the texts hostview/coverage.py lists), for the
+        inputs the run dir alone decides; the importer adds what needs its reads (GPU sets, target rounds, engine
+        families)."""
         out: dict[str, str] = {}
         if point:  # the point record's status: warm-up records alone are none
             st, d = self.point(point).get("records_status"), self.aiperf_dir(point)
@@ -445,14 +446,15 @@ class SkillRun:
                     "opened a drain file (no catalog target ran: a server Python below 3.12, or a build the catalog "
                     "does not match)" if silent else "present" if hooked else
                     f"not measured: {s['name']} not launched with the sysprof hook env")
-        austin = (self.manifest.get("record") or {}).get("austin")
+        austin, told = (self.manifest.get("record") or {}).get("austin"), self.manifest.get("austin") or {}
         for n, d in self.collector_dirs():
             try:
                 off = json.loads((d / "collector.json").read_text()).get("sched", {}).get("austin_disabled")
             except (OSError, ValueError, AttributeError):
                 off = None
             why = "austin not configured" if not austin else f"austin failed: {off}" if off else None
-            out[f"stacks {n.name}"] = "present" if why is None else f"not measured: no stack samples ({why})"
+            out[f"stacks {n.name}"] = "present" if why is None else (  # the agent's word when it started none
+                told.get(n.name) or f"not measured: no stack samples ({why})")
         ia = (self.manifest.get("atom") or {}).get("interactivity") or {}
         have = (self.root / "inputs" / "atom" / "interactivity.py").is_file()
         why = ia.get("why") or "non-checkout install"

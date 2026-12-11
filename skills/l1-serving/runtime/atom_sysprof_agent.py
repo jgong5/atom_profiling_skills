@@ -463,7 +463,7 @@ def cmd_caps(a) -> dict:
         why = ("CAP_SYS_PTRACE" if has else "same uid" if same_uid
                else f"target uid {target_uid}: needs CAP_SYS_PTRACE")
     out = {"cap_eff": caps, "cap_sys_ptrace": has, "ptrace_scope": scope, "euid": os.geteuid(),
-           "target_uid": target_uid, "ptrace_ok": ok, "why": why}
+           "target_uid": target_uid, "ptrace_ok": ok, "why": why, "austin_spans_only": OBSERVER["austin"].spans_only}
     if a.austin:
         try:
             r = subprocess.run([a.austin, "-V"], capture_output=True, text=True, timeout=10, check=False)
@@ -875,7 +875,11 @@ def scrape_argv(a) -> list[str]:
 
 
 def collector_argv(a) -> list[str]:
-    return ["--out", str(node_dir(a)), "--spans-dir", str(a.spans_dir or node_dir(a) / "spans"),
+    """A default recording's collector (--title-prefix) samples the processes with that title, a span mode one the
+    writers of the spans dir's drain files."""
+    found = (["--title-prefix", a.title_prefix] if a.title_prefix else
+             ["--spans-dir", str(a.spans_dir or node_dir(a) / "spans")])
+    return ["--out", str(node_dir(a)), *found, "--proc", str(a.proc),
             "--cpu-period", str(a.cpu_period), "--max-austin", str(a.max_austin), "--stop-timeout", str(a.stop_timeout),
             *(["--rates", a.rates] if a.rates else []), *(["--duration", str(a.duration)] if a.duration else []),
             *(["--host", a.host] if a.host else [])]
@@ -1011,13 +1015,15 @@ def cmd_collect_start(a) -> dict:
             raise Fail(f"a collector already runs on {nd}: pid {old['pid']}")
     elif snapshot_live(load(nd / "collector.json"), {}, "x", 0.0, STALE_S, 0.0):
         raise Fail(f"{nd}/collector.json says running with a fresh snapshot: another collector writes there")
-    if not a.spans_dir:
+    if not a.spans_dir and not a.title_prefix:
         (nd / "spans").mkdir(exist_ok=True)
     stop_file = col.stop_file(a)
     clear_stop_file(stop_file)
     argv = [sys.executable, "-I", str(RUNTIME / col.script), *col.argv(a), "--stop-file", str(stop_file)]
     austin = {"status": "not configured"}
-    if getattr(a, aus.option):
+    if getattr(a, aus.option) and aus.spans_only and a.title_prefix:
+        austin = {"status": "off: it runs in span mode only"}
+    elif getattr(a, aus.option):
         try:
             r = subprocess.run([a.austin, "-V"], capture_output=True, text=True, timeout=10, check=False)
             text = (r.stdout + r.stderr).strip().splitlines()
@@ -1032,8 +1038,8 @@ def cmd_collect_start(a) -> dict:
     log = col.log(a)
     rec = spawn(argv, log, P)
     rc = exited_at_once(rec.pop("_popen"), a.settle)
-    rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file), spans_dir=str(a.spans_dir or nd / "spans"),
-               austin=austin)
+    rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file),
+               spans_dir=None if a.title_prefix else str(a.spans_dir or nd / "spans"), austin=austin)
     out = save_record(rec_path, rec)
     if rc is not None:
         out = {**out, "ok": False, "exited": rc,
@@ -1234,6 +1240,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("collect-start", "collect-stop"):
         p[name].add_argument("--node")
     p["collect-start"].add_argument("--spans-dir")
+    p["collect-start"].add_argument("--title-prefix", help="a default recording: the processes titled <prefix>::")
     p["collect-start"].add_argument("--duration", type=float, default=0.0)
     p["collect-start"].add_argument("--austin")
     p["collect-start"].add_argument("--rates")

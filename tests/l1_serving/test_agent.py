@@ -391,6 +391,15 @@ def test_caps_reads_capeff_and_yama_and_never_attaches(tmp_path):
     assert caps(ptrace, 0)["austin"] == {"bin": None, "ok": False, "error": "not configured"}
 
 
+@pytest.mark.parametrize("spans_only", [False, True])
+def test_caps_tells_whether_austin_runs_in_span_mode_only(tmp_path, monkeypatch, capsys, spans_only):
+    monkeypatch.setitem(agent.OBSERVER, "austin", agent.OBSERVER["austin"]._replace(spans_only=spans_only))
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self/status").write_text("Name:\tx\nCapEff:\t0\n")
+    assert agent.main(["--proc", str(tmp_path), "caps"]) == 0
+    assert json.loads(capsys.readouterr().out)["austin_spans_only"] is spans_only
+
+
 ARG_UTILS = '''\
 from dataclasses import dataclass
 
@@ -491,6 +500,34 @@ def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path,
     finally:
         if alive(out["pid"]):
             os.kill(out["pid"], signal.SIGKILL)
+
+
+@pytest.mark.parametrize("spans_only", [False, True])
+def test_a_default_collect_start_samples_the_titled_server_with_austin_unless_spans_only(tmp_path, monkeypatch, capsys,
+                                                                                         spans_only):
+    import harness_fixture as hf
+
+    run, prefix = tmp_path / "run", f"Agent{os.getpid()}"
+    nd = run / "nodes" / "N0"
+    monkeypatch.setitem(agent.OBSERVER, "austin", agent.OBSERVER["austin"]._replace(spans_only=spans_only))
+    srv = subprocess.Popen([f"{prefix}::EngineCore", "-c", "import time; time.sleep(120)"], executable=sys.executable)
+    fake = ("--proc", hf.proc_view(tmp_path / "proc", srv), *roots(tmp_path)[2:])  # its procfs: the server alone
+    try:
+        assert agent.main(["--run", str(run), *map(str, fake), "collect-start", "--node", "N0", "--title-prefix",
+                           prefix, "--austin", str(hf.fake_austin(tmp_path / "austin")), "--stop-timeout", "5"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        csvs = [nd / d / f"{srv.pid}.csv" for d in ("threads", "proc")]
+        mojo = nd / "samples" / f"{srv.pid}.mojo"
+        wait_for(lambda: all(f.exists() and len(f.read_text().splitlines()) > 2 for f in csvs)
+                 and (spans_only or (mojo.exists() and mojo.stat().st_size > 64)), what="CPU rows and samples")
+    finally:
+        call(*fake, "collect-stop", "--node", "N0", "--timeout", "30", run=run)
+        srv.kill()
+    rec = json.loads((nd / "procs.jsonl").read_text())
+    assert (out["austin"]["status"], out["spans_dir"], rec["title"].split()[0], rec["role"], rec["mojo"],
+            mojo.exists()) == (
+        ("off: it runs in span mode only", None, f"{prefix}::EngineCore", "engine", None, False) if spans_only else
+        ("on", None, f"{prefix}::EngineCore", "engine", f"samples/{srv.pid}.mojo", True))
 
 
 def test_collector_liveness_reads_snapshot_epoch_never_mtime(tmp_path):

@@ -301,12 +301,17 @@ class Driver:
         rec = self.spec["record"]
         what = [x for x, on in (("node sampler", rec["node_telemetry"] != "off"), ("/metrics scraper", rec["scrape"]))
                 if on]
+        aus = sorted(n for n, note in (self.m.get("austin") or {}).items() if note is None)  # the agent started it
         what.append(f"collectors on {', '.join(sorted({s['node'] for s in self.m['servers']}))} over the profiling "
-                    "phase" + (" with austin" if rec["austin"] else ""))
-        armed = [s["name"] for s in self.m["servers"] if s.get("snapshot") and (
-            (read_json(self.root / s["snapshot"]) or {}).get("hook") or {}).get("armed")]
+                    "phase" + (f" with austin on {', '.join(aus)}" if aus else ""))
+        armed = [s["name"] for s in self.m["servers"] if self._armed(s)]
         return (f"hosts {', '.join(self.hosts)}: {'; '.join(what)}; spans "
                 + (f"on ({', '.join(armed)})" if armed else "off"))
+
+    def _armed(self, server: dict) -> bool:
+        """The server's launch snapshot shows the hook armed (span mode)."""
+        return bool(server.get("snapshot") and ((read_json(self.root / server["snapshot"]) or {}).get("hook") or {})
+                    .get("armed"))
 
     def _observer(self, w: Where, opts: dict) -> dict:
         st = w.call("status", check=False)
@@ -538,17 +543,19 @@ class Driver:
 
     def collectors(self, duration: float) -> None:
         rec = self.spec["record"]
+        spans = {s["node"] for s in self.m["servers"] if self._armed(s)}  # else the collector finds them by title
         for n in self.m["nodes"]:
             if not any(s["node"] == n["name"] for s in self.m["servers"]):
                 continue
             opts = {"node": n["name"], "duration": duration, "rates": rec["rates"] or None,
-                    "austin": rec["austin"] or None, "spans_dir": n.get("spans_dir")}
+                    "austin": rec["austin"] or None, "spans_dir": n.get("spans_dir"),
+                    "title_prefix": None if n["name"] in spans else rec["title_prefix"]}
             r = self.where(n["name"]).call("collect-start", opts, check=False)
             self.started_collect[n["name"]] = bool(r.get("pid"))
             if not r.get("ok", True):
                 self.note(f"collector on {n['name']} did not start: {r.get('error')}")
-            elif (r.get("austin") or {}).get("text"):
-                self.m.setdefault("austin", {})[n["name"]] = r["austin"]["text"]
+            elif r.get("austin"):  # its stacks note; None where it started austin
+                self.m.setdefault("austin", {})[n["name"]] = r["austin"].get("text")
 
     def collectors_stop(self, when: str) -> list[str]:
         """Each collector this driver started, stopped by its node's agent; '<node>: <why>' of each node that did not
@@ -1055,12 +1062,18 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
                          + f"; hours to full {d.get('hours_to_full') if d.get('hours_to_full') is not None else 'n/a'}"))
     if rec["austin"]:
         for n in sorted({x["node"] for x in s["servers"]}):
-            pid = next((found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found), None)
+            on = [found[x["name"]] for x in s["servers"] if x["node"] == n and x["name"] in found]
+            armed = [f["pid"] for f in on if (f.get("hook") or {}).get("armed")]
+            pid = (armed or [f["pid"] for f in on] or [None])[0]
             try:
                 c = nodes[n].call("caps", {"austin": rec["austin"], "pid": pid})
                 a = c.get("austin") or {}
-                rows.append(_row(f"austin on {n}", True if c.get("ptrace_ok") and a.get("ok") else None,
-                                 f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
+                if c.get("austin_spans_only") and not armed:  # its collector finds the servers by title, no austin
+                    rows.append(_row(f"austin on {n}", None, "off: no armed server on the node, austin runs in span "
+                                     "mode only"))
+                else:
+                    rows.append(_row(f"austin on {n}", True if c.get("ptrace_ok") and a.get("ok") else None,
+                                     f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
             except (AgentError, ValueError) as e:
                 rows.append(_row(f"austin on {n}", None, str(e)))
     for h, w in hosts.items():

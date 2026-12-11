@@ -5,8 +5,8 @@
 """Fakes for the harness tests (generic, synthetic): an ATOM tree whose ``atom.entrypoints.openai_server`` is a tiny
 HTTP server (/health, /v1/models, /v1/completions, /v1/chat/completions, /metrics; ``[atom HH:MM:SS]`` log lines;
 children titled ATOM::), an AIPerf that writes a valid artifact dir over a few seconds, an ssh stand-in that shifts
-the stamp loop by a known skew, a sysfs tree with two GPUs, and a procfs holding only the test's own processes, so
-no test reads this host's."""
+the stamp loop by a known skew, a sysfs tree with two GPUs, a procfs holding only the test's own processes, so
+no test reads this host's, and an austin that writes MOJO samples without attaching."""
 
 import os
 import socket
@@ -197,6 +197,64 @@ for line in loop.stdout:
     sys.stdout.write(f"{int(line) + skew}\n")
     sys.stdout.flush()
 '''
+
+# austin -V's line, or a MOJO stream: the -p process's MainThread in busy_loop every -i until SIGINT or the process ends
+AUSTIN = r'''#!%s
+import os, signal, sys, time
+
+STACK, FRAME, FRAME_REF, METRIC_TIME, STRING, METADATA = %r
+if "-V" in sys.argv:
+    print("austin 4.1.0 (fake)")
+    sys.exit(0)
+pid, iv = int(sys.argv[sys.argv.index("-p") + 1]), int(sys.argv[sys.argv.index("-i") + 1].removesuffix("us"))
+stop = []
+signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+
+
+def vi(n):
+    out = [n & 0x3F | (0x80 if n >> 6 else 0)]
+    n >>= 6
+    while n:
+        out.append(n & 0x7F | (0x80 if n >> 7 else 0))
+        n >>= 7
+    return bytes(out)
+
+
+defs = bytes([STRING]) + vi(2) + b"engine_core.py\0" + bytes([STRING]) + vi(3) + b"busy_loop\0"
+defs += bytes([FRAME]) + vi(1) + vi(2) + vi(3) + vi(1) + vi(0) * 3
+out, k = sys.stdout.buffer, 0
+out.write(b"MOJ" + vi(3))
+while not stop:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        break
+    out.write(bytes([STACK]) + vi(pid) + vi(0) + b"MainThread\0" + (defs if k == 0 else b"") + bytes([FRAME_REF])
+              + vi(1) + bytes([METRIC_TIME]) + vi(iv))
+    out.flush()
+    k += 1
+    time.sleep(iv / 1e6)
+out.write(bytes([METADATA]) + b"duration\0" + str(k * iv).encode() + b"\0")
+'''
+
+
+def fake_austin(path: Path) -> Path:
+    """An executable austin stand-in (AUSTIN) at path."""
+    from hostview.sampling import mojo as mj
+
+    path.write_text(AUSTIN % (PY, (mj.STACK, mj.FRAME, mj.FRAME_REF, mj.METRIC_TIME, mj.STRING, mj.METADATA)))
+    path.chmod(0o755)
+    return path
+
+
+def wait_for(cond, what: str, proc=None, deadline_s: float = 120.0) -> None:
+    """Until cond() holds, while proc (when given) runs; an assertion after deadline_s."""
+    end = time.monotonic() + deadline_s
+    while not cond():
+        assert proc is None or proc.poll() is None, f"{what}: the process waited on exited ({proc.returncode})"
+        assert time.monotonic() < end, f"{what}: not within {deadline_s:g} s"
+        time.sleep(0.1)
+
 
 def free_port() -> int:
     with socket.socket() as s:

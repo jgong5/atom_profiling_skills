@@ -8,8 +8,8 @@ Standalone, stdlib only: copied into the run's runtime dir as `atom_sysprof_coll
 and run inside the server container, so it sees the engine's pid namespace:
 
     docker exec -d <ctr> python3 -I atom_sysprof_collector.py --out <node dir> \\
-        --austin <austin bin> --tap <austin_tap.py> [--spans-dir <node dir>/spans] \\
-        [--rates model_worker=50,...] \\
+        --austin <austin bin> --tap <austin_tap.py> [--spans-dir <node dir>/spans | --title-prefix ATOM] \\
+        [--rates model_worker=50,...] [--proc /proc] \\
         [--cpu-period 1] [--stop-file <path>] [--duration <s>] [--max-austin 32]
 
 What it does
@@ -24,6 +24,9 @@ What it does
     role / title / ppid / stage /
     rank come from the drain header's JSON, else from /proc/<pid>/cmdline through
     the catalog's title patterns (atom_sysprof_catalog.ROLES).
+    With --title-prefix (a recording whose servers run without the hook) the processes
+    are instead those of --proc titled <prefix>:: (comm or command line) when the
+    collector starts, each sampled as an armed one, its role from its title.
   * Per armed process: austin through the tap at its role's rate (Hz, 0 = none; the
     catalog's rates, --rates over them), at most --max-austin at once, a freed slot
     going to the waiting process of the lowest role order (the catalog's); /proc/<pid>/task/*/schedstat (stat where missing) and
@@ -65,6 +68,7 @@ second or so, possibly a torn last line or record):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
@@ -140,18 +144,18 @@ def stat_fields(raw: bytes, n: int) -> tuple[bytes, list[bytes]]:
     return raw[raw.find(b"(") + 1 : i], raw[i + 2 :].split(None, n)
 
 
-def read_stat(pid: int) -> list[bytes] | None:
+def read_stat(pid: int, proc: str = "/proc") -> list[bytes] | None:
     try:
-        with open(f"/proc/{pid}/stat", "rb") as f:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
             raw = f.read(1024)
     except OSError:
         return None
     return stat_fields(raw, 22)[1] if raw else None
 
 
-def read_cmdline(pid: int) -> str:
+def read_cmdline(pid: int, proc: str) -> str:
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
             raw = f.read(4096)
     except OSError:
         return ""
@@ -172,18 +176,18 @@ def read_drain_header(path: str):
     return None if meta is None else (fixed, meta)
 
 
-def holds_file(pid: int, path: str) -> bool | None:
+def holds_file(pid: int, path: str, proc: str) -> bool | None:
     """Does pid hold path open (the drainer keeps its fd)? None: /proc/<pid>/fd unreadable."""
     try:
         want = os.stat(path)
-        fds = os.listdir(f"/proc/{pid}/fd")
+        fds = os.listdir(f"{proc}/{pid}/fd")
     except FileNotFoundError:
         return False
     except OSError:
         return None
     base = os.path.basename(path)
     for fd in fds:
-        link = f"/proc/{pid}/fd/{fd}"
+        link = f"{proc}/{pid}/fd/{fd}"
         try:
             if base in os.readlink(link):
                 st = os.stat(link)
@@ -225,9 +229,9 @@ def file_size(path: str) -> int:
 
 # --------------------------------------------------------------------- one process
 class Proc:
-    """An armed process: its identity, its CPU files and its austin tap."""
+    """A sampled process: its identity, its CPU files and its austin tap."""
 
-    def __init__(self, key, pid, start_ticks, rec, out, rate_hz, budget):
+    def __init__(self, key, pid, start_ticks, rec, out, rate_hz, budget, proc):
         self.key, self.pid, self.start_ticks, self.rec = key, pid, start_ticks, rec
         self.role, self.stage, self.first_seen = rec["role"], rec.get("stage"), rec["first_seen"]
         self.rate_hz = rate_hz
@@ -237,11 +241,11 @@ class Proc:
         self.tap = None
         self.austin = {"status": "off" if rate_hz <= 0 else "waiting", "attempts": 0}
         self.austin_pid, self.tap_started, self.not_before = None, None, 0.0
-        self.task_dir = f"/proc/{pid}/task"
+        self.task_dir = f"{proc}/{pid}/task"
         # schedstat: a third of stat's read cost (VM: 2.1-3.7 vs 6.0-7.6 us) and run-queue wait
-        self.src = "schedstat" if os.path.exists(f"/proc/{pid}/schedstat") else "stat"
+        self.src = "schedstat" if os.path.exists(f"{proc}/{pid}/schedstat") else "stat"
         self.budget = budget  # [fds left], shared by every Proc
-        self.stat_fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+        self.stat_fd = os.open(f"{proc}/{pid}/stat", os.O_RDONLY)
         # open for the process's life, closed by close()
         self.tcsv = open(os.path.join(out, "threads", f"{key}.csv"), "w")  # noqa: SIM115
         self.pcsv = open(os.path.join(out, "proc", f"{key}.csv"), "w")  # noqa: SIM115
@@ -519,7 +523,7 @@ class Collector:
                 if p.alive or mono < p.recheck_at or life is not None:
                     continue  # a new name's pid, once reused, writes another file
                 p.recheck_at = mono + 5
-                life_now = daemon.start_ticks(pid)  # its writer exited: has the pid come back (reuse)?
+                life_now = daemon.start_ticks(pid, self.a.proc)  # its writer exited: has the pid come back (reuse)?
                 if life_now is None or life_now == p.start_ticks:
                     continue
             if name in self.skipped:
@@ -539,7 +543,7 @@ class Collector:
         fixed, meta = hdr
         if fixed[2] != pid:
             return self.skip(name, path, f"header pid {fixed[2]} != file pid", mono)
-        fl = read_stat(pid)
+        fl = read_stat(pid, self.a.proc)
         if fl is None:
             return self.skip(name, path, "no such process", mono)
         start_ticks = int(fl[19])
@@ -547,13 +551,37 @@ class Collector:
             return self.skip(name, path, f"pid reused: started at tick {start_ticks}, the writer at {life}", mono)
         if start_ticks * 1e9 / CLK > fixed[7] + 2e9 / CLK:  # boot0 of the last anchor
             return self.skip(name, path, "pid started after the file's last anchor (reused)", mono)
-        held = holds_file(pid, path)
+        held = holds_file(pid, path, self.a.proc)
         if held is not True:  # None: /proc/<pid>/fd unreadable (another pid namespace or user)
             why = "pid does not hold the file open" if held is False else "cannot prove the pid holds the file"
             return self.skip(name, path, why, mono)
         self.awaiting.pop(name, None)
         self.skipped.pop(name, None)
-        title = meta.get("title") or read_cmdline(pid)
+        try:
+            self.by_file[name] = self._track(pid, fl, meta, now, {"drain": os.path.relpath(path, self.out)})
+        except OSError as e:
+            return self.skip(name, path, f"process vanished while opening /proc: {e}", mono)
+        return None
+
+    def discover_titled(self, now: float) -> None:
+        """Each process of --proc titled <--title-prefix>:: (comm or command line, as the node sampler watches),
+        parents (lower pids) first."""
+        for pid in sorted(int(n) for n in os.listdir(self.a.proc) if n.isdigit()):
+            try:
+                with open(f"{self.a.proc}/{pid}/stat", "rb") as f:
+                    comm, fl = stat_fields(f.read(1024), 22)
+            except OSError:  # exited since the listing
+                continue
+            title = read_cmdline(pid, self.a.proc)
+            if len(fl) > 19 and daemon.titled(self.a.title_prefix, comm.decode(errors="replace"), title):
+                with contextlib.suppress(OSError):
+                    self._track(pid, fl, {"title": title}, now, {})
+
+    def _track(self, pid: int, fl: list[bytes], meta: dict, now: float, found: dict) -> str:
+        """Sample pid from now on: its procs.jsonl line (with `found`, how it was found), CPU files and austin slot;
+        its key. OSError: it exited before its /proc files opened."""
+        start_ticks = int(fl[19])
+        title = meta.get("title") or read_cmdline(pid, self.a.proc)
         guess = catalog.match_title(title)
         role = meta.get("role") or guess.get("role") or "unknown"
         ppid = meta.get("ppid") or int(fl[1])
@@ -567,8 +595,7 @@ class Collector:
         rec = {"pid": pid, "ppid": ppid, "role": role, "title": title,
                "host": meta.get("host") or self.host, "first_seen": round(now, 3), "key": key,
                "role_from": "header" if meta.get("role") else ("title" if guess else "none"),
-               "start_ticks": start_ticks, "start_boot_s": round(start_ticks / CLK, 2),
-               "drain": os.path.relpath(path, self.out),
+               "start_ticks": start_ticks, "start_boot_s": round(start_ticks / CLK, 2), **found,
                "threads_csv": f"threads/{key}.csv", "proc_csv": f"proc/{key}.csv",
                "mojo": f"samples/{key}.mojo" if rate > 0 else None,
                "austin_hz": rate, "austin_interval_us": interval_us(rate) if rate > 0 else None}
@@ -576,18 +603,14 @@ class Collector:
             rec["stage"] = stage
         if rank is not None:
             rec["rank"] = rank
-        try:
-            p = Proc(key, pid, start_ticks, rec, self.out, rate, self.budget)
-        except OSError as e:
-            return self.skip(name, path, f"process vanished while opening /proc: {e}", mono)
+        p = Proc(key, pid, start_ticks, rec, self.out, rate, self.budget, self.a.proc)
         self.procs[key] = self.active[key] = p
-        self.by_file[name] = key
         self.procs_f.write(json.dumps(rec) + "\n")
         self.procs_f.flush()
         self.event("discover", key=key, pid=pid, role=role, title=title)
         if rate > 0:
             self.pending.append(key)
-        return None
+        return key
 
     def _new_key(self, pid: int) -> str:
         """<pid>, else <pid>-r<n>: never a key whose files exist (a reused pid, or a
@@ -618,7 +641,7 @@ class Collector:
             self._start_tap(self.procs[key], now, mono)
 
     def _start_tap(self, p: Proc, now: float, mono: float) -> None:
-        if not p.alive or daemon.start_ticks(p.pid) != p.start_ticks:
+        if not p.alive or daemon.start_ticks(p.pid, self.a.proc) != p.start_ticks:
             p.austin["status"] = "target exited before a slot"
             return
         cmd = [sys.executable, "-I", self.a.tap, p.mojo, "--", self.a.austin, *AUSTIN_ARGS,
@@ -758,6 +781,9 @@ class Collector:
         period = self.a.cpu_period
         mono = time.monotonic()
         next_disc = next_cpu = mono
+        if self.a.title_prefix:  # ponytail: titles read once, at the start (a full /proc scan); a process started
+            self.discover_titled(time.time())  # later is not sampled: rescan when servers restart mid-phase
+            next_disc = float("inf")
         next_snap = mono + SNAPSHOT_S
         while True:
             mono, now = time.monotonic(), time.time()
@@ -835,7 +861,10 @@ def _first(*vals):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[2])
     ap.add_argument("--out", required=True, help="node dir")
-    ap.add_argument("--spans-dir", help="drain files (default <out>/spans)")
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("--spans-dir", help="drain files (default <out>/spans)")
+    where.add_argument("--title-prefix", help="sample the processes titled <prefix>:: instead of drain files' writers")
+    ap.add_argument("--proc", default="/proc", help="procfs of the processes sampled")
     ap.add_argument("--austin", help="austin binary")
     ap.add_argument("--tap", help="austin_tap.py")
     ap.add_argument("--rates", default="", help="role=Hz,... (over the catalog's; 0 = none)")

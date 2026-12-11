@@ -193,6 +193,13 @@ SELECT 303, 'producer CPU', 'TP workers',
   printf('%d x %.2f cores (mean)', count(*), avg(cores_mean)),
   printf('run queue %s ms/s each', iif(avg(runq_ms_per_s) IS NULL, 'n/a', printf('%.0f', avg(runq_ms_per_s))))
 FROM atom_proc_cpu WHERE node GLOB 'P-*' AND (role GLOB '*TP[0-9]' OR role GLOB 'TP[0-9]*') HAVING count(*) > 0
+-- every sampled ATOM process: the collector's, by drain file or title, and the node sampler's
+UNION ALL
+SELECT 310 + row_number() OVER (ORDER BY cores_mean DESC, process), 'processes (CPU)', process,
+  printf('%.2f cores, >= 0.95 core %.1f%% of the time', cores_mean, 100 * sat_share),
+  printf('run queue %s ms/s, %d threads', iif(runq_ms_per_s IS NULL, 'n/a', printf('%.1f', runq_ms_per_s)), threads_max)
+FROM (SELECT * FROM atom_proc_cpu WHERE process IN (SELECT process FROM atom_process WHERE role != '')
+      ORDER BY cores_mean DESC, process LIMIT 20)
 -- P->D send
 UNION ALL
 SELECT 400 + stage, 'P->D send', printf('stage %d', stage),
@@ -515,6 +522,12 @@ UNION ALL
 SELECT 950 + row_number() OVER (ORDER BY cores_mean DESC, real_tid), 'head threads (CPU)', thread,
   printf('%.2f cores', cores_mean), printf('tid %d', real_tid)
 FROM (SELECT * FROM atom_thread_cpu_proc WHERE role = 'pp_head_engine' AND cores_mean >= 0.01 ORDER BY cores_mean DESC, real_tid LIMIT 10)
+-- every other sampled process's main thread, with or without spans
+UNION ALL
+SELECT 970 + row_number() OVER (ORDER BY running_share DESC, process), 'main threads (samples)', process,
+  printf('running %.0f%% · GC %.1f%% · off-CPU %.0f%% · unreadable %.0f%%', 100 * running_share, 100 * gc_share, 100 * offcpu_share, 100 * unreadable_share),
+  printf('%.0f s sampled; busiest on CPU: %s', sampled_s, coalesce((SELECT function FROM atom_hot_functions h WHERE h.utid = x.utid AND function NOT IN ('<off-CPU>', '<GC>', '<stack not readable>') GROUP BY function ORDER BY sum(self_s) DESC LIMIT 1), 'none'))
+FROM (SELECT * FROM atom_thread_states WHERE thread = 'MainThread' AND role != 'pp_head_engine' ORDER BY running_share DESC, process LIMIT 20) x
 -- head findings
 UNION ALL
 SELECT 20, 'finding', 'where the head main thread goes',

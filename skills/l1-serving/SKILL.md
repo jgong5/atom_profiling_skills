@@ -77,12 +77,16 @@ on Python 3.12 (`tomllib`). `<cache>` is `/workspace/.cache/atom-profiling`.
 | `trace_processor_shell` v59.1 | the analysis | `$HV init` prints `analysis: trace_processor` (`ATOM_SYSPROF_TP_BIN` names an executable) | `PYTHONPATH=<cache>/perfetto/0.59.1 python3 -c "from perfetto.prebuilts.manifests.trace_processor_shell import TRACE_PROCESSOR_SHELL_MANIFEST as M; from perfetto.prebuilts.perfetto_prebuilts import get_perfetto_prebuilt as g; print(g(M))"` downloads the SHA-pinned binary and prints its path (a `download` intrusion); set `ATOM_SYSPROF_TP_BIN` to it |
 | Python >= 3.10 | the runtime on each host | the recording's pre-check: `host <h> Python` | `[[host]] python = "<path>"`, or `[record] node_telemetry = "container"` |
 | Python 3.12 | span mode: a server below it records no spans | the pre-check: `<server> Python` | relaunch the server on 3.12, or record it without spans |
-| austin 4.x (optional, GPL, the user's; never vendored) | stack samples; without it the card reads `not measured: no stack samples` | the pre-check: `austin on <node>` (`austin -V` in the server's namespace, ptrace permission from CapEff and yama, no attach) | the user's, e.g. `pip install --target <cache>/austin/4.1.0 austin-dist==4.1.0` inside the server's image (the 4.1.0 binary needs glibc >= 2.38); `[record] austin = "<cache>/austin/4.1.0/bin/austin"`; a container needs `--cap-add SYS_PTRACE` |
+| austin 4.x (optional, GPL, the user's; never vendored) | stack samples; without it the card reads `not measured: no stack samples` | the pre-check: `austin on <node>` (`austin -V` in the server's namespace, ptrace permission from CapEff and yama, no attach), on a node with an armed server only | the user's, e.g. `pip install --target <cache>/austin/4.1.0 austin-dist==4.1.0` inside the server's image (the 4.1.0 binary needs glibc >= 2.38); `[record] austin = "<cache>/austin/4.1.0/bin/austin"`; a container needs `--cap-add SYS_PTRACE` |
 
-austin's cost qualifies it for the default host view: request rate +0.39%
-(95% interval -1.81% to +2.59%) on and off over 10 pairs, Qwen3-0.6B TP1 on
-one MI308X in span mode (#117). The collector samples only the processes the
-hook armed, so austin runs in span mode only until #185.
+In span mode austin's request-rate change was +0.39% (95% interval -1.81%
+to +2.59%) on and off over 10 pairs, Qwen3-0.6B TP1 on one MI308X (#117).
+In the default mode, on the same server, it was -1.17% (95% interval
+-3.59% to +1.25%, 9 pairs below 40% host busy; #185): a change above 1%,
+which keeps austin out of the default host view. austin therefore runs in
+span mode only, on the processes the hook armed. A default recording's
+collector still samples each process titled `<title_prefix>::` when the
+profiling phase starts, its process and thread CPU, without stack samples.
 
 The node sampler keeps `gpuclk_sampler.py` as its own child process and
 keeps its per-thread schedstat read: neither change was shown harmless

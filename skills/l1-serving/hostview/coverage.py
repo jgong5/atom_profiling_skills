@@ -17,7 +17,7 @@ card and the verdict read them instead of a silent 0 or pass.
           container; give gpus in the spec)
   M-HOOK  not measured: <server> not launched with the sysprof hook env (or: launched with it, but no process of its
           node opened a drain file)
-  M-AUS   not measured: no stack samples (austin <not configured | failed: <reason>>)
+  M-AUS   not measured: no stack samples (austin <not configured | failed: <reason> | off: it runs in span mode only>)
   M-REC   not measured: no AIPerf records for point <P>
   M-LOG   not measured: no log for <server> (<path not given | not readable | stdout is a pipe | ATOM_LOG_MORE format>)
   M-DT    not measured: device timer off on <server> (set ATOM_ENABLE_METRICS_DEVICE_TIMER=1)
