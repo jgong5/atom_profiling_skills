@@ -193,6 +193,13 @@ SELECT 303, 'producer CPU', 'TP workers',
   printf('%d x %.2f cores (mean)', count(*), avg(cores_mean)),
   printf('run queue %s ms/s each', iif(avg(runq_ms_per_s) IS NULL, 'n/a', printf('%.0f', avg(runq_ms_per_s))))
 FROM atom_proc_cpu WHERE node GLOB 'P-*' AND (role GLOB '*TP[0-9]' OR role GLOB 'TP[0-9]*') HAVING count(*) > 0
+-- every sampled ATOM process: the collector's, by drain file or title, and the node sampler's
+UNION ALL
+SELECT 310 + row_number() OVER (ORDER BY cores_mean DESC, process), 'processes (CPU)', process,
+  printf('%.2f cores, >= 0.95 core %.1f%% of the time', cores_mean, 100 * sat_share),
+  printf('run queue %s ms/s, %d threads', iif(runq_ms_per_s IS NULL, 'n/a', printf('%.1f', runq_ms_per_s)), threads_max)
+FROM (SELECT * FROM atom_proc_cpu WHERE process IN (SELECT process FROM atom_process WHERE role != '')
+      ORDER BY cores_mean DESC, process LIMIT 20)
 -- P->D send
 UNION ALL
 SELECT 400 + stage, 'P->D send', printf('stage %d', stage),

@@ -897,7 +897,7 @@ OBSERVERS = (
              stop_file=lambda a: a.run / "telemetry" / "STOP-scrape", log=lambda a: a.run / "telemetry" / "scrape.log"),
     Observer("collector", "atom_sysprof_collector.py", "node", False, "node", collector_argv,
              stop_file=lambda a: node_dir(a) / "STOP", log=collector_log),
-    Observer("austin", "austin_tap.py", "collector", False, "austin",
+    Observer("austin", "austin_tap.py", "collector", True, "austin",
              lambda a: ["--austin", a.austin, "--tap", str(RUNTIME / "austin_tap.py")],
              stop_file=lambda a: node_dir(a) / "STOP", log=lambda a: node_dir(a) / "samples"),
 )

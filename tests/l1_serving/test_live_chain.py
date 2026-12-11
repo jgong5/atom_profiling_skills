@@ -289,14 +289,17 @@ def test_span_mode_on_a_live_chain(tp_bin, tmp_path):
     assert leftovers(tmp_path) == []
 
 
-def test_austin_samples_the_server_processes_of_a_default_live_chain(tp_bin, tmp_path):
+def test_a_default_live_chain_samples_the_server_processes_cpu_by_title_without_austin(tp_bin, tmp_path):
     rd, _, _ = chain(tmp_path, spans=False, austin=hf.fake_austin(tmp_path / "austin"))
     nd = rd / "host" / "nodes" / "N0"
     procs = [json.loads(x) for x in (nd / "procs.jsonl").read_text().splitlines()]
-    assert [(p["role"], p["title"].split()[0], "drain" in p, p["mojo"]) for p in procs] == [
-        ("engine", f"{PREFIX}::EngineCore", False, f"samples/{procs[0]['pid']}.mojo")]
-    assert (nd / procs[0]["mojo"]).stat().st_size > 64
-    row = next(x for x in (rd / "artifacts" / "host" / "card.md").read_text().splitlines()
-               if x.startswith("| S0-A · EngineCore | running 100%"))
-    assert row.endswith(" s sampled; busiest on CPU: busy_loop |")
+    assert [(p["role"], p["role_from"], p["title"].split()[0], "drain" in p, p["mojo"]) for p in procs] == [
+        ("engine", "title", f"{PREFIX}::EngineCore", False, None)]
+    assert [len((nd / procs[0][k]).read_text().splitlines()) > 2 for k in ("threads_csv", "proc_csv")] == [True, True]
+    assert list(nd.glob("samples/*.mojo")) == []
+    card = (rd / "artifacts" / "host" / "card.md").read_text().splitlines()
+    cpu = card[card.index("## processes (CPU)") + 4:]  # its table rows, after the header and rule
+    assert sorted(x.split(" | ")[0] for x in cpu[:cpu.index("")]) == ["| S0-A · API server", "| S0-A · EngineCore"]
+    assert [x for x in card if x.startswith("| stacks (N0) |")] == [
+        "| stacks (N0) | M-AUS | not measured: no stack samples (austin off: it runs in span mode only) |"]
     assert leftovers(tmp_path) == []

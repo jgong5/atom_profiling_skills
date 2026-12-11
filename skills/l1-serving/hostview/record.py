@@ -949,7 +949,7 @@ def plan(s: dict) -> dict:
     procs += [f"collector on node {n} once the pre-check finds a server there ({austin})" for n in bare]
     intr = ["observers: node sampler (/proc, /sys reads), /metrics scraper (HTTP GET), collectors (SCHED_IDLE)"]
     if rec["austin"]:
-        intr.append(f"austin ptrace sampling of the ATOM processes at {rec['rates']}")
+        intr.append(f"austin ptrace sampling of armed processes at {rec['rates']}")
     places = len(s["hosts"]) + len(s["nodes"])
     installs = (["runtime/*.py copied into <run_dir>/host/runtime (one hook version for the recording)"]
                 if s["run"]["shared_fs"] else

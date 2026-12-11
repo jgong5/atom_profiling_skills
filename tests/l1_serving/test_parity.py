@@ -392,3 +392,14 @@ def test_parity_fed_card_sections(fed):
     card = fed[1]
     measured = {r["section"] for r in card if not r["value"].startswith("not ")}
     assert [s for s, family in CARD_SECTIONS.items() if family and s not in measured] == []
+
+
+def test_the_card_reads_the_samples_of_a_process_without_a_drain_file(tmp_path):
+    _need_tp()
+    run = hf.build(tmp_path / "runs")
+    _mojo(run / "nodes" / "D1" / "samples" / "9.mojo", 9)  # D1's EngineCore: a collector found it by title
+    trace = tmp_path / "run.pftrace"
+    _cli("export-run", run, "--point", hf.POINT, "-o", trace, "--cut", "0:180", "--agg-jobs", "1", cwd=tmp_path)
+    rows = {r["item"]: r["value"] for r in json.loads(_cli("card", trace, "--json", cwd=tmp_path))
+            if r["section"] == "main threads (samples)"}
+    assert rows == {"D1-b · EngineCore": "running 50% · GC 0.0% · off-CPU 50% · unreadable 0%"}
