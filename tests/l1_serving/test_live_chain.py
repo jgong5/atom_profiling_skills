@@ -296,7 +296,10 @@ def test_a_default_live_chain_samples_the_server_processes_cpu_by_title_without_
     assert [(p["role"], p["role_from"], p["title"].split()[0], "drain" in p, p["mojo"]) for p in procs] == [
         ("engine", "title", f"{PREFIX}::EngineCore", False, None)]
     assert [len((nd / procs[0][k]).read_text().splitlines()) > 2 for k in ("threads_csv", "proc_csv")] == [True, True]
-    assert list(nd.glob("samples/*.mojo")) == []
+    assert list(nd.glob("samples/*.mojo")) == [] and not (nd / "spans").exists()
+    (c,) = [i for i in json.loads((rd / "host" / "run.json").read_text())["intrusions"] if i["kind"] == "collection"]
+    assert "austin" not in c["what"]
+    assert "pre-check [note] austin on N0: off: no armed server on the node" in (rd / "host" / "record.log").read_text()
     card = (rd / "artifacts" / "host" / "card.md").read_text().splitlines()
     cpu = card[card.index("## processes (CPU)") + 4:]  # its table rows, after the header and rule
     assert sorted(x.split(" | ")[0] for x in cpu[:cpu.index("")]) == ["| S0-A · API server", "| S0-A · EngineCore"]

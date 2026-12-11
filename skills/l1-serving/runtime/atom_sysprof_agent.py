@@ -1015,7 +1015,7 @@ def cmd_collect_start(a) -> dict:
             raise Fail(f"a collector already runs on {nd}: pid {old['pid']}")
     elif snapshot_live(load(nd / "collector.json"), {}, "x", 0.0, STALE_S, 0.0):
         raise Fail(f"{nd}/collector.json says running with a fresh snapshot: another collector writes there")
-    if not a.spans_dir:
+    if not a.spans_dir and not a.title_prefix:
         (nd / "spans").mkdir(exist_ok=True)
     stop_file = col.stop_file(a)
     clear_stop_file(stop_file)

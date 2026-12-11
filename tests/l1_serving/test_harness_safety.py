@@ -162,6 +162,35 @@ def test_the_pre_check_notes_a_py311_server_austin_a_log_and_a_gone_server_and_g
     assert "REFUSED" not in out
 
 
+@pytest.mark.parametrize("armed", [True, False])
+def test_the_pre_check_checks_austin_only_on_a_node_with_an_armed_server(H, env, capsys, armed):
+    calls = []
+    answers = {"disk": {"writable": True, "free_gib": 100.0}, "host-facts": {"python": "3.12.3", "gpus": []},
+               "discover": {"servers": [{"pid": 10, "port": 1, "hook": {"armed": armed}}], "pid_ns": "container"},
+               "caps": {"ptrace_ok": True, "why": "same uid", "austin": {"ok": True, "version": "austin 4.1.0"}}}
+    dr = driver(H, env, record={"austin": "/opt/austin"}, load={"url": "http://127.0.0.1:1"},
+                servers=[{"name": "srv", "role": "standalone", "url": "http://127.0.0.1:1"}])
+    dr.hosts = {h: Place(h, calls, answers=answers) for h in dr.hosts}
+    dr.nodes = {n: Place(n, calls, answers=answers) for n in dr.nodes}
+    dr.growth_s = 0.0
+    dr.precheck()
+    row = [x.split("pre-check ", 1)[1] for x in capsys.readouterr().out.splitlines() if "] austin on " in x]
+    assert ([o for _, c, o in calls if c == "caps"], row) == (
+        ([{"austin": "/opt/austin", "pid": 10}], ["[ok] austin on local: austin 4.1.0; ptrace same uid"]) if armed else
+        ([], ["[note] austin on local: off: no armed server on the node, austin runs in span mode only"]))
+
+
+@pytest.mark.parametrize("status", ["on", "off: it runs in span mode only"])
+def test_the_collection_intrusion_names_austin_only_where_the_agent_started_it(H, env, status):
+    austin = {"status": status, **({} if status == "on" else {"text": f"not measured: no stack samples ({status})"})}
+    dr = driver(H, env, record={"austin": "/opt/austin"}, load={"url": "http://127.0.0.1:1"},
+                servers=[{"name": "srv", "role": "standalone", "url": "http://127.0.0.1:1"}])
+    dr.nodes = {n: Place(n, [], answers={"collect-start": {"pid": 1, "austin": austin}}) for n in dr.nodes}
+    dr.collectors(1.0)
+    assert [x for x in dr.collection().split("; ") if "austin" in x] == (
+        ["collectors on local over the profiling phase with austin on local"] if status == "on" else [])
+
+
 # -- remote discovery: the pre-check finds what init could not --------------------------------------------------------
 def _server(pid, port, kv):
     return {"pid": pid, "port": port, "kv": {"role": kv}, "hook": {"armed": True},

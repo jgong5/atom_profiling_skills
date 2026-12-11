@@ -301,8 +301,9 @@ class Driver:
         rec = self.spec["record"]
         what = [x for x, on in (("node sampler", rec["node_telemetry"] != "off"), ("/metrics scraper", rec["scrape"]))
                 if on]
+        aus = sorted(n for n, note in (self.m.get("austin") or {}).items() if note is None)  # the agent started it
         what.append(f"collectors on {', '.join(sorted({s['node'] for s in self.m['servers']}))} over the profiling "
-                    "phase" + (" with austin" if rec["austin"] else ""))
+                    "phase" + (f" with austin on {', '.join(aus)}" if aus else ""))
         armed = [s["name"] for s in self.m["servers"] if self._armed(s)]
         return (f"hosts {', '.join(self.hosts)}: {'; '.join(what)}; spans "
                 + (f"on ({', '.join(armed)})" if armed else "off"))
@@ -553,8 +554,8 @@ class Driver:
             self.started_collect[n["name"]] = bool(r.get("pid"))
             if not r.get("ok", True):
                 self.note(f"collector on {n['name']} did not start: {r.get('error')}")
-            elif (r.get("austin") or {}).get("text"):
-                self.m.setdefault("austin", {})[n["name"]] = r["austin"]["text"]
+            elif r.get("austin"):  # its stacks note; None where it started austin
+                self.m.setdefault("austin", {})[n["name"]] = r["austin"].get("text")
 
     def collectors_stop(self, when: str) -> list[str]:
         """Each collector this driver started, stopped by its node's agent; '<node>: <why>' of each node that did not
@@ -1061,7 +1062,13 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
                          + f"; hours to full {d.get('hours_to_full') if d.get('hours_to_full') is not None else 'n/a'}"))
     if rec["austin"]:
         for n in sorted({x["node"] for x in s["servers"]}):
-            pid = next((found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found), None)
+            armed = [found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found
+                     and (found[x["name"]].get("hook") or {}).get("armed")]
+            if not armed:  # its collector finds the servers by title and starts no austin
+                rows.append(_row(f"austin on {n}", None, "off: no armed server on the node, austin runs in span mode "
+                                 "only"))
+                continue
+            pid = armed[0]
             try:
                 c = nodes[n].call("caps", {"austin": rec["austin"], "pid": pid})
                 a = c.get("austin") or {}
