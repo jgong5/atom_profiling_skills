@@ -201,11 +201,12 @@ def test_a_hosts_only_node_with_kfd_vram_under_other_pids_reads_no_gpu(tmp_path,
     assert src["gpu clocks D0-a"] == "not recorded: this node's GPUs not identified"
 
 
-@pytest.mark.parametrize("alone", ["D1", "P"])
-def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone):
-    # ``alone`` by itself on host-b, which runs no node sampler: its GPUs are the host's, their busy % not recorded.
+@pytest.mark.parametrize(("alone", "host"), [("D1", "host-b"), ("P", "host-b"), ("D1", "other-a")])
+def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone, host):
+    # ``alone`` by itself on ``host``, which runs no node sampler: its GPUs are the host's, their busy % not recorded.
     # The other two share host-a with no KFD GPU memory and no spec gpus: their GPUs are not identified. Each node's
-    # GPU-active, device-time and producer side-work notes name its own status, never another node's.
+    # GPU-active, device-time, producer side-work and GPU-clock notes name its own status, never another node's,
+    # also when ``host`` shares host-a's suffix (other-a: every tag ends in -a).
     import json
 
     from hostview import analyze
@@ -219,21 +220,24 @@ def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone):
         if n["name"] == "D0":
             n["gpus"], n["gpu_source"] = [], "host-all"
     (run / "run.json").write_text(json.dumps(m))
+    for f in (run / "run.json", run / "telemetry" / "targets.json"):  # host-b renamed to ``host``
+        f.write_text(f.read_text().replace(f'"{sf.HOST_B}"', f'"{host}"'))
     kv = run / "telemetry" / f"kfdvram-{sf.HOST_A}.csv"
     kv.write_text(kv.read_text().splitlines(keepends=True)[0])
     _notes, tracks = _export(run, tmp_path)
     cov = _coverage(tracks)
-    own = {n: cov[("node telemetry", sf.HOST_B) if n == alone else ("gpus", n)]["status"] for n in ("P", "D0", "D1")}
-    assert own[alone] == "not recorded: no node sampler on host-b"
+    own = {n: cov[("node telemetry", host) if n == alone else ("gpus", n)]["status"] for n in ("P", "D0", "D1")}
+    assert own[alone] == f"not recorded: no node sampler on {host}"
     assert all(own[n].startswith(f"not measured: GPUs of {n} not identified (2 nodes") for n in own if n != alone)
     assert analyze.analyze(run)["status"] == "ok"
     vj = json.loads((run.parent / "artifacts" / "host" / "verdict.json").read_text())
     crit = {(c["id"], c["scope"]): c["note"] for c in vj["criteria"]}
+    tags = {n: f"{n}-{host[-1] if n == alone else 'a'}" for n in own}
     for n in ("D0", "D1"):
-        tag = f"{n}-{'b' if n == alone else 'a'}"
-        assert crit[("D1", tag)] == own[n]
-        assert f"{tag} GPU busy % not measured ({own[n]})" in crit[("V2", "device time")]
+        assert crit[("D1", tags[n])] == own[n]
+        assert f"{tags[n]} GPU busy % not measured ({own[n]})" in crit[("V2", "device time")]
     assert crit[("P6", "all stages")] == own["P"]
+    assert all(f"{tags[n]}: {own[n]}" in crit[("S8", "nodes")] for n in own)
 
 
 def test_kfd_deltas_across_tick_covered_gaps(exported):
