@@ -1,10 +1,9 @@
 # Shared conventions
 
-Every layer skill (L1 serving, L2 forward step, L3 kernel pipeline) follows
-these rules. `<repo>` is `<skill-dir>/../..`; the helpers named below live in
-`<repo>/shared/atomprof.py`, which scripts import by path. The system-level
-skill (sysprof, `skills/sysprof`) follows them too, with the exceptions
-marked sysprof below.
+Every layer skill (L1 serving with its host view, L2 forward step, L3
+kernel pipeline) follows these rules. `<repo>` is `<skill-dir>/../..`; the
+helpers named below live in `<repo>/shared/atomprof.py`, which scripts
+import by path.
 
 ## Run directory
 
@@ -19,15 +18,14 @@ The user names `<run_dir>`; otherwise it is
 
 Paths inside the findings block are relative to `<run_dir>`.
 
-sysprof: its run directory (`sysprof-<UTC stamp>`) adds its own contract
-beside these (`run.json`, `points/<P>/`, `telemetry/`, `sysprof/<node>/`),
-described in its `recipes.md`.
+L1's host view keeps its recording under `<run_dir>/host/`, described in
+L1's `recipes.md` (The recording).
 
 ## Findings and the handoff block
 
 `findings.md` is Markdown in the user's language. It ends with a fenced
 `json` block, the last one in the file, holding `"layer"` (`l1`, `l2`,
-`l3`, or `sysprof`) and that layer's keys. The next layer reads this block, not the prose.
+or `l3`) and that layer's keys. The next layer reads this block, not the prose.
 
 The required keys and their types are `REQUIRED` in `shared/atomprof.py`;
 `read_findings(<run_dir>)` returns the block and raises with one line per
@@ -36,9 +34,9 @@ missing or mistyped key. Two lists appear in every layer:
 - `intrusions`: every profiler window, fallback collection, download and
   install the run made, as `{kind, start_us, end_us, what}` with `kind` one
   of `window`, `collection`, `download`, `install`. Ask the user before
-  making any of them, unless the task already authorises it. sysprof adds
-  three kinds: `launch` (servers it started), `load` (its AIPerf points)
-  and `uncapped analysis` (an analysis run without its memory cap).
+  making any of them, unless the task already authorises it. L1's host
+  view records its runtime install and its collection in
+  `host/run.json`; L1 copies them into its block.
 - `viewers`: `{path, open_with}` for each file a human should open.
 
 Before reporting a run, check it with `python3 <repo>/tools/accept.py
@@ -60,7 +58,7 @@ by the symbol named, or use the summary.
 | `.github/scripts/aiperf_to_chrome_trace.py` | `build_trace` | Builds a Chrome trace from AIPerf `profile_export.jsonl` records; `ts` is relative to `metadata.origin_ns`, the earliest `request_start_ns`. |
 | `.github/scripts/generate_aiperf_traces.py` | `load_converter` | Loads the converter above by path with `importlib.util.spec_from_file_location`. |
 | `.github/scripts/atomesh/observability/collect_metrics.py` | `--standalone`, `--prefill`, `--decode`, `--output`, `-- <command>` | Runs a temporary Prometheus that scrapes the servers' `/metrics` while a command runs, then writes `report-data.json` into `--output`; `ATOMESH_PROMETHEUS_BIN` names the Prometheus binary. |
-| `.github/scripts/atomesh/observability/export_report.py` | `--prometheus-url`, `--save-data`, `panels_for`, `latency_panels_for` | Exports a report and `report-data.json` from a running Prometheus; panels are per role (`standalone` when aggregated, else prefill and decode). |
+| `.github/scripts/atomesh/observability/export_report.py` | `--prometheus-url`, `--save-data`, `panels_for`, `latency_panels_for`, `statistics_for`, `validate_data` | Exports a report and `report-data.json` from a running Prometheus; panels are per role (`standalone` when aggregated, else prefill and decode). |
 | `.github/scripts/atomesh/observability/report-data.example.json` | panel layout | Series are `[unix_s, value]` pairs at the step in `meta.step`. |
 | `docs/observability/README.md` | span names | OpenTelemetry spans `prefill_waiting`, `prefill_forward`, `decode_forward`, sent over OTLP/HTTP to a collector the user runs. |
 | `atom/metrics/gpu.py` | `GPUForwardMetrics` | GPU forward time is kept as histograms only. |
@@ -80,9 +78,8 @@ by the symbol named, or use the summary.
 | `tools/parse_trace.py` | `decode_gpu_window`, `replay_kernels_in_window`, `union_duration` | Finds a label's GPU window by `External id`, the kernels inside it, and the union length of intervals. |
 | `.claude/skills/capture-trace/SKILL.md` | profiler setup | The torch-profiler directory keeps earlier traces; profiler flags belong on the server. |
 
-AIPerf is not part of ATOM; L1 and sysprof read its log through
-`shared/aiperf_log.py` (sysprof through its byte-identical copy
-`atom/sysprof/aiperf_log.py`, which a test keeps equal). The phase-complete line, written by
+AIPerf is not part of ATOM; L1 and its host view read its log through
+`shared/aiperf_log.py`, the only copy. The phase-complete line, written by
 `aiperf/timing/phase/runner.py: _format_phase_complete` in the installed
 `aiperf` package, reads `Phase <name> (<kind>) complete | completed=<n>,
 cancelled=<n>, errors=<n>` since AIPerf 0.12 and `Phase <phase> complete |
@@ -100,14 +97,15 @@ copied into `inputs/`. When ssh fails, `fetch` raises with one `scp`
 command per file: list them for the user and stop. Nothing is launched on a
 remote host.
 
-The system-level recording is the exception, after the user's consent: it
-runs its agent and observers on other hosts. Each remote step is an argv behind the user's exec prefixes, the
-host's `exec` and then the node's (for example `ssh -o BatchMode=yes <host>`,
-then `docker exec -i <container>`), never a shell string: an argument a
-remote shell would split goes on stdin (`exec_argv`; the harness's
-`transport.py` keeps the same rule). An empty prefix is the driver's own
-host; for a host named without one, `profile init` drafts
-`ssh -o BatchMode=yes <host>`, the batch-mode ssh `fetch` uses. Without a
+L1's host view is the exception, after the user's consent: its recorder
+runs its agent and observers on other hosts. Each remote step is an argv
+behind the user's exec prefixes, the host's `exec` and then the node's (for
+example `ssh -o BatchMode=yes <host>`, then `docker exec -i <container>`),
+never a shell string: an argument a remote shell would split goes on stdin
+(`exec_argv`; `hostview/harness/transport.py` keeps the same rule). An
+empty prefix is the recorder's own host; for a host named without one,
+`hostview init --discover` drafts `ssh -o BatchMode=yes <host>`, the
+batch-mode ssh `fetch` uses. Without a
 shared file system the runtime is written through the same prefix
 (`install_file`) and the results come back as a tar stream on stdout.
 
@@ -118,8 +116,10 @@ Timelines from different hosts are compared only after
 It asks one ssh session for ten stamps and keeps the smallest-RTT one; the local
 host is offset 0 with method `local`. When the returned row carries a
 `warning` (offset plus uncertainty above 1 ms), repeat it in the findings
-prose. sysprof runs the same stamp loop through the user's exec prefix
-(`clock_offset(exec=<prefix>, agent=<path>)`, method `exec`).
+prose. L1's host view runs the same stamp loop through the user's exec
+prefix (`clock_offset(exec=<prefix>, agent=<path>)`, method `exec`) at the
+recording's start and end, and applies one value per host, the mean of the
+two.
 
 ## Environment redaction
 
@@ -133,14 +133,16 @@ Each SKILL.md names the check, the offer and the install command for its own
 tools. Install nothing without the user's consent, and record each download
 and install in `intrusions`. Tools go under
 `/workspace/.cache/atom-profiling/<tool>/<version>/`; Python packages with
-`pip install --target` there. sysprof declares two analysis dependencies,
-the `perfetto` package 0.59.1 and `trace_processor_shell` v59.1, and one
-optional tool, austin 4.x for stack samples, which the user installs and
-the skill never vendors.
+`pip install --target` there. L1's host view declares two analysis
+dependencies, the `perfetto` package 0.59.1 and `trace_processor_shell`
+v59.1, and one optional tool, austin 4.x for stack samples, which the user
+installs and the skill never vendors.
 
 ## Timelines
 
 A converter writes gzipped Chrome trace JSON with `ts` in Unix-epoch
 microseconds, named `artifacts/<layer>_<what>[_<host or rank>].json.gz`,
 and lists it in `viewers` with `open_with` Perfetto UI
-(<https://ui.perfetto.dev>).
+(<https://ui.perfetto.dev>). With its host view, L1's one timeline is the
+host view's Perfetto trace, `artifacts/l1_timeline.pftrace.gz`, with `ts`
+in Unix-epoch nanoseconds.

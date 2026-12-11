@@ -10,7 +10,7 @@
       "name": "atom-profiling",
       "source": "./",
       "version": "0.1.0",
-      "description": "Profile an ATOM deployment on AMD GPUs layer by layer: where serving time goes (L1), where the host side spends its time (system level, sysprof), what one forward step does across ranks (L2), and why one kernel is slow (L3). Each layer reads native tool outputs and hands the next layer a JSON block in its findings; an overview skill puts chosen runs of the three layers on one HTML page.",
+      "description": "Profile an ATOM deployment on AMD GPUs layer by layer: where serving time goes and where the host side spends its time (L1), what one forward step does across ranks (L2), and why one kernel is slow (L3). Each layer reads native tool outputs and hands the next layer a JSON block in its findings; an overview skill puts chosen runs of the three layers on one HTML page.",
       "category": "engineering",
       "keywords": [
         "atom",
@@ -24,7 +24,6 @@
       ],
       "skills": [
         "./skills/l1-serving",
-        "./skills/sysprof",
         "./skills/l2-forward-step",
         "./skills/l3-kernel-pipeline",
         "./skills/overview"

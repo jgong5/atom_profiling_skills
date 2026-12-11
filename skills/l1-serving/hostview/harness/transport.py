@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """How the recorder reaches a host or a node: the user's exec prefixes (``host.exec``, then ``node.exec``) in front of
-``<python> -I <run_dir>/host/runtime/atom_sysprof_agent.py``; ``Where.run_dir`` is the place's ``<run_dir>/host``.
+``<python> -I <run_dir>/host/runtime/atom_sysprof_agent.py``; ``Where.run_dir`` is the recording's ``host`` as the
+place sees it: ``<place run_dir>/<run name>/host`` for a place with a run_dir of its own, else ``<run_dir>/host``.
 Stdlib only.
 
 The skill names no ssh or docker: a prefix is whatever the user's site uses (``[]`` = the driver host). An ssh prefix

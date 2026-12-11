@@ -2349,7 +2349,8 @@ protocol and the engine-side tracepoint copy `<sp>/tp.py` (D88).
 Capacity's B1 and B2 model stays (design input).
 Basis: code: `<sp>/runsrc.py: SkillRun` reads `sysprof-point.json` only
 for the window slice and computes it when absent;
-`<sp>/harness/analyze.py` passes the trace as its own `--spans`; the agent
+`<sp>/harness/analyze.py` passes the trace as its own `--spans`, so the
+verdict reads the hook's spans from the one trace it judges; the agent
 never passes the node sampler's `--every`, `--proc`, `--sys`, the
 collector's `--austin-attempts`, `--cold-every`, `--max-fds`,
 `--snapshot-period`, or the scraper's `--timeout`, `--no-gzip`; and the
@@ -2408,11 +2409,13 @@ trace reader where the host view already needs trace_processor.
 **D83. `compare` on run directories.** A directory argument is read as an
 L1 run: `findings_block` gives `host.trace`, the `verdict.json` beside
 `host.verdict.path` is the side file, and the servers' argv come from
-`host/launch/*.json` through `launchfacts`; a run without `host` prints
+the trace's `atom.launch` instants, which the importer writes from
+`host/launch/*.json`, through `launchfacts`; a run without `host` prints
 `not comparable: <run> has no host view` and is skipped. Trace paths keep
 working. Basis: design input; code: `<sp>/compare.py: load` takes trace
-paths, `_side_files` reads the verdict beside the trace and `_kit_argv`
-reads argv through `runsrc.KitRun`, which goes. Rejected: comparing
+paths and `_side_files` reads the verdict beside the trace;
+`hostview/compare.py: _config_diff` reads the `atom.launch` instants
+(the kit's argv reader went with the kit, #140). Rejected: comparing
 `l1_breakdown.json` numbers too, beyond the requirement.
 
 **D84. `l2_handoff` follows the host view** (amends D6's `l2_handoff`).

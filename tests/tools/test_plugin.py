@@ -1,4 +1,5 @@
-"""The plugin registers every skill by the name and description its SKILL.md front matter gives."""
+"""The plugin registers every skill directory, and only those, by the name and description its SKILL.md front matter
+gives."""
 
 import json
 import re
@@ -13,3 +14,4 @@ def test_the_plugin_registers_every_skill_by_its_name():
     for rel in plugin["skills"]:
         front = (ROOT / rel / "SKILL.md").read_text().split("---\n")[1]
         assert re.search(r"^name: [a-z-]+$", front, re.M) and re.search(r"^description: \".+\"$", front, re.M), rel
+    assert sorted(plugin["skills"]) == sorted(f"./{p.parent.relative_to(ROOT)}" for p in ROOT.glob("skills/*/SKILL.md"))

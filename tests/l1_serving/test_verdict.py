@@ -713,7 +713,6 @@ def test_the_fallback_summary_is_the_agents():
     spec.loader.exec_module(agent)
     assert agent.FALLBACK == launchfacts.FALLBACK and agent.FALLBACK_SOURCE == launchfacts.FALLBACK_SOURCE
     assert decode_index.DEFAULTS == {"seats": "512", "graph_sizes": "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"}
-    assert "512" in (ROOT / "skills/sysprof/SKILL.md").read_text().split("fallback summary")[1][:400]
 
 
 def test_decode_steps_pick_dp_rank_0_then_the_stand_in():

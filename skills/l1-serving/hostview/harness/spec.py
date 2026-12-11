@@ -29,7 +29,7 @@ NAME = re.compile(r"[A-Za-z0-9_.@%+-]+")
 RESERVED_HOSTS = ("scrape",)  # the scraper's record label in <run>/agent/
 
 DEFAULTS: dict[str, dict] = {
-    "run": {"analyze": "after", "spans_root": "", "shared_fs": True, "python": "python3"},
+    "run": {"analyze": "off", "spans_root": "", "shared_fs": True, "python": "python3"},
     "gate": {"confirm": "ask", "authority": ""},
     "record": {"roles": "", "austin": "", "rates": default_rates(),
                "scrape": True, "scrape_interval_s": 10.0, "mooncake": False, "node_telemetry": "host",
