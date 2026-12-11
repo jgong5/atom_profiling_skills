@@ -83,7 +83,10 @@ austin's cost qualifies it for the default host view: request rate +0.39%
 (95% interval -1.81% to +2.59%) on and off over 10 pairs, Qwen3-0.6B TP1 on
 one MI308X in span mode (#117). austin runs in both modes: in span mode the
 collector samples the processes the hook armed, in the default mode those
-titled `<title_prefix>::` when the profiling phase starts.
+titled `<title_prefix>::` when the profiling phase starts. On the same
+server in the default mode, austin changed request rate by -1.17% (95%
+interval -3.59% to +1.25%, 9 pairs below 40% host busy) and used 0.6 to
+2.6 s of CPU per 2-minute recording (#185).
 
 The node sampler keeps `gpuclk_sampler.py` as its own child process and
 keeps its per-thread schedstat read: neither change was shown harmless
