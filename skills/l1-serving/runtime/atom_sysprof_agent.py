@@ -463,7 +463,7 @@ def cmd_caps(a) -> dict:
         why = ("CAP_SYS_PTRACE" if has else "same uid" if same_uid
                else f"target uid {target_uid}: needs CAP_SYS_PTRACE")
     out = {"cap_eff": caps, "cap_sys_ptrace": has, "ptrace_scope": scope, "euid": os.geteuid(),
-           "target_uid": target_uid, "ptrace_ok": ok, "why": why}
+           "target_uid": target_uid, "ptrace_ok": ok, "why": why, "austin_spans_only": OBSERVER["austin"].spans_only}
     if a.austin:
         try:
             r = subprocess.run([a.austin, "-V"], capture_output=True, text=True, timeout=10, check=False)
@@ -1038,8 +1038,8 @@ def cmd_collect_start(a) -> dict:
     log = col.log(a)
     rec = spawn(argv, log, P)
     rc = exited_at_once(rec.pop("_popen"), a.settle)
-    rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file), spans_dir=str(a.spans_dir or nd / "spans"),
-               austin=austin)
+    rec.update(node=a.node, node_dir=str(nd), stop_file=str(stop_file),
+               spans_dir=None if a.title_prefix else str(a.spans_dir or nd / "spans"), austin=austin)
     out = save_record(rec_path, rec)
     if rc is not None:
         out = {**out, "ok": False, "exited": rc,

@@ -391,6 +391,15 @@ def test_caps_reads_capeff_and_yama_and_never_attaches(tmp_path):
     assert caps(ptrace, 0)["austin"] == {"bin": None, "ok": False, "error": "not configured"}
 
 
+@pytest.mark.parametrize("spans_only", [False, True])
+def test_caps_tells_whether_austin_runs_in_span_mode_only(tmp_path, monkeypatch, capsys, spans_only):
+    monkeypatch.setitem(agent.OBSERVER, "austin", agent.OBSERVER["austin"]._replace(spans_only=spans_only))
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self/status").write_text("Name:\tx\nCapEff:\t0\n")
+    assert agent.main(["--proc", str(tmp_path), "caps"]) == 0
+    assert json.loads(capsys.readouterr().out)["austin_spans_only"] is spans_only
+
+
 ARG_UTILS = '''\
 from dataclasses import dataclass
 
@@ -515,9 +524,10 @@ def test_a_default_collect_start_samples_the_titled_server_with_austin_unless_sp
         call(*fake, "collect-stop", "--node", "N0", "--timeout", "30", run=run)
         srv.kill()
     rec = json.loads((nd / "procs.jsonl").read_text())
-    assert (out["austin"]["status"], rec["title"].split()[0], rec["role"], rec["mojo"], mojo.exists()) == (
-        ("off: it runs in span mode only", f"{prefix}::EngineCore", "engine", None, False) if spans_only else
-        ("on", f"{prefix}::EngineCore", "engine", f"samples/{srv.pid}.mojo", True))
+    assert (out["austin"]["status"], out["spans_dir"], rec["title"].split()[0], rec["role"], rec["mojo"],
+            mojo.exists()) == (
+        ("off: it runs in span mode only", None, f"{prefix}::EngineCore", "engine", None, False) if spans_only else
+        ("on", None, f"{prefix}::EngineCore", "engine", f"samples/{srv.pid}.mojo", True))
 
 
 def test_collector_liveness_reads_snapshot_epoch_never_mtime(tmp_path):

@@ -162,12 +162,13 @@ def test_the_pre_check_notes_a_py311_server_austin_a_log_and_a_gone_server_and_g
     assert "REFUSED" not in out
 
 
-@pytest.mark.parametrize("armed", [True, False])
-def test_the_pre_check_checks_austin_only_on_a_node_with_an_armed_server(H, env, capsys, armed):
+@pytest.mark.parametrize(("armed", "spans_only"), [(True, True), (False, True), (False, False)])
+def test_the_pre_check_checks_austin_unless_the_agent_starts_none_on_the_node(H, env, capsys, armed, spans_only):
     calls = []
     answers = {"disk": {"writable": True, "free_gib": 100.0}, "host-facts": {"python": "3.12.3", "gpus": []},
                "discover": {"servers": [{"pid": 10, "port": 1, "hook": {"armed": armed}}], "pid_ns": "container"},
-               "caps": {"ptrace_ok": True, "why": "same uid", "austin": {"ok": True, "version": "austin 4.1.0"}}}
+               "caps": {"ptrace_ok": True, "why": "same uid", "austin": {"ok": True, "version": "austin 4.1.0"},
+                        "austin_spans_only": spans_only}}
     dr = driver(H, env, record={"austin": "/opt/austin"}, load={"url": "http://127.0.0.1:1"},
                 servers=[{"name": "srv", "role": "standalone", "url": "http://127.0.0.1:1"}])
     dr.hosts = {h: Place(h, calls, answers=answers) for h in dr.hosts}
@@ -175,9 +176,9 @@ def test_the_pre_check_checks_austin_only_on_a_node_with_an_armed_server(H, env,
     dr.growth_s = 0.0
     dr.precheck()
     row = [x.split("pre-check ", 1)[1] for x in capsys.readouterr().out.splitlines() if "] austin on " in x]
-    assert ([o for _, c, o in calls if c == "caps"], row) == (
-        ([{"austin": "/opt/austin", "pid": 10}], ["[ok] austin on local: austin 4.1.0; ptrace same uid"]) if armed else
-        ([], ["[note] austin on local: off: no armed server on the node, austin runs in span mode only"]))
+    assert ([o for _, c, o in calls if c == "caps"], row) == ([{"austin": "/opt/austin", "pid": 10}], (
+        ["[note] austin on local: off: no armed server on the node, austin runs in span mode only"]
+        if spans_only and not armed else ["[ok] austin on local: austin 4.1.0; ptrace same uid"]))
 
 
 @pytest.mark.parametrize("status", ["on", "off: it runs in span mode only"])

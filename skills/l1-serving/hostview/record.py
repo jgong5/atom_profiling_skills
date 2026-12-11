@@ -1062,18 +1062,18 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
                          + f"; hours to full {d.get('hours_to_full') if d.get('hours_to_full') is not None else 'n/a'}"))
     if rec["austin"]:
         for n in sorted({x["node"] for x in s["servers"]}):
-            armed = [found[x["name"]]["pid"] for x in s["servers"] if x["node"] == n and x["name"] in found
-                     and (found[x["name"]].get("hook") or {}).get("armed")]
-            if not armed:  # its collector finds the servers by title and starts no austin
-                rows.append(_row(f"austin on {n}", None, "off: no armed server on the node, austin runs in span mode "
-                                 "only"))
-                continue
-            pid = armed[0]
+            on = [found[x["name"]] for x in s["servers"] if x["node"] == n and x["name"] in found]
+            armed = [f["pid"] for f in on if (f.get("hook") or {}).get("armed")]
+            pid = (armed or [f["pid"] for f in on] or [None])[0]
             try:
                 c = nodes[n].call("caps", {"austin": rec["austin"], "pid": pid})
                 a = c.get("austin") or {}
-                rows.append(_row(f"austin on {n}", True if c.get("ptrace_ok") and a.get("ok") else None,
-                                 f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
+                if c.get("austin_spans_only") and not armed:  # its collector finds the servers by title, no austin
+                    rows.append(_row(f"austin on {n}", None, "off: no armed server on the node, austin runs in span "
+                                     "mode only"))
+                else:
+                    rows.append(_row(f"austin on {n}", True if c.get("ptrace_ok") and a.get("ok") else None,
+                                     f"{a.get('version') or a.get('error')}; ptrace {c.get('why')}"))
             except (AgentError, ValueError) as e:
                 rows.append(_row(f"austin on {n}", None, str(e)))
     for h, w in hosts.items():
