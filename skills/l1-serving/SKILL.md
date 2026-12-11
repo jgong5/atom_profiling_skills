@@ -85,6 +85,23 @@ one MI308X in span mode (#117). austin runs in both modes: in span mode the
 collector samples the processes the hook armed, in the default mode those
 titled `<title_prefix>::` when the profiling phase starts.
 
+The node sampler keeps `gpuclk_sampler.py` as its own child process and
+keeps its per-thread schedstat read: neither change was shown harmless
+against unchanged sampling, Qwen3-0.6B TP1 on one MI308X under #116's load,
+10 blocks in random order (#118).
+Sampling gpuclk inside the node sampler kept gpuclk coverage and the host
+findings, but its request-rate change, +3.37% (95% interval -4.85% to
++11.59%, 5 blocks below 40% host busy), does not rule out a cost. It would
+save only the child process, about 0.05 s of CPU and 15 MiB per recording:
+the per-tick GPU reads, 0.34 to 0.41 s, move into the node sampler.
+Dropping the schedstat read cut the node sampler's CPU per tick by about
+17% and changed request rate by +3.97% (-4.32% to +12.26%, 4 blocks). It
+also cut the server's sched rows from 1.85 to 1.72 per second, lower in
+each of the 4 blocks, because a process shown only for its run-queue wait
+loses its row. And it removed the run-queue input of "router / client
+waited for a CPU", the finding all 20 runs with the read raised, from all
+10 runs without it.
+
 ## Steps
 
 1. **Run directory.** Create `<run_dir>` with `inputs/` and `artifacts/`
