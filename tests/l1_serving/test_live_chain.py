@@ -129,8 +129,10 @@ class EngineCore:
     def pull_and_process_input_queue(self):
         return None
 
-    def _process_engine_step_inner(self):
-        return sum(range(1000))
+    def _process_engine_step_inner(self):  # 5 ms of CPU a step, about 9 clock ticks a second at 18 steps
+        end = time.process_time() + 0.005
+        while time.process_time() < end:
+            pass
 
     def _wait_for_input(self):
         time.sleep(0.05)
