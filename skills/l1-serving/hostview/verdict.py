@@ -859,6 +859,7 @@ def _decode_hold(tp, v: Verdict) -> dict:
     out["nodes_all"] = sorted(r["node"] for r in nodes)
     out["router_decode_match"] = rt[0]["r"] if rt else None
     out["clock_nodes"] = {r["node"] for r in clk}
+    out["node_names"] = {a["tag"]: a.get("node") for a in _instants(tp, "atom.launch") if a.get("tag")}
     for node, d in per.items():
         ret = d["d_retained"] / d["d_evicted"] if d.get("d_retained") is not None and d.get("d_evicted") else None
         hit = d["d_cached"] / d["d_prompt"] if d.get("d_cached") is not None and d.get("d_prompt") else None
@@ -2175,6 +2176,10 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float | None) -> None:
         # a node whose host ran no node sampler is not recorded (M-NODE), not a failed sampler
         off = {n: st for n in miss for (f, h), st in v.coverage.items() if f == "node telemetry"
                and not st.startswith("present") and n.split("-", 1)[-1] == h.rsplit("-", 1)[-1]}
+        # nor is a node whose GPUs are not identified (M-GPU): no GPU of it to read clocks from
+        names = hold.get("node_names") or {}
+        gpus = {n: _cov_status(v, "gpus", names[n]) or "present" for n in miss if n not in off and names.get(n)}
+        off.update({n: st for n, st in gpus.items() if st != "present"})
         bad = [n for n in miss if n not in off]
         C(Criterion("S8", "nodes", f"{len(hold['nodes_all']) - len(miss)}/{len(hold['nodes_all'])} with gpuclk",
                     t8, False if bad else (None if off else True), "gpuclk tracks", "M",

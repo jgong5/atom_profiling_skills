@@ -186,14 +186,17 @@ def test_a_hosts_only_node_with_kfd_vram_under_other_pids_reads_no_gpu(tmp_path,
     assert analyze.analyze(run)["status"] == "ok"
     vj = json.loads((run.parent / "artifacts" / "host" / "verdict.json").read_text())
     (active,) = [c for c in vj["criteria"] if c["id"] == "D1" and c["scope"] == "D0-a"]
+    (clocks,) = [c for c in vj["criteria"] if c["id"] == "S8"]  # P's and D1's host-b runs no node sampler
     if vram == "none":
         assert len(busy) == len(sf.GPUS_P + sf.GPUS_D0) and status == "present (every GPU of host host-a)"
-        assert active["value"] is not None
+        assert active["value"] is not None and clocks["value"] == "1/3 with gpuclk" and "D0-a" not in clocks["note"]
         return
     assert busy == set() and status == (
         "not measured: GPUs of D0 not identified (KFD lists GPU memory only under pids that are not D0's: a pid "
         "namespace mismatch, as when recorded inside a container; give gpus in the spec)")
     assert active["value"] is None and status in active["note"]
+    # no GPU of D0 to read clocks from: not judged with its gpus status, not a failed sampler
+    assert clocks["status"] == "not judged" and f"D0-a: {status}" in clocks["note"] and "missing" not in clocks["note"]
     (src,) = _instants(tracks, "atom.sources")
     assert src["gpu clocks D0-a"] == "not recorded: this node's GPUs not identified"
 
