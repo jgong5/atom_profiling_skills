@@ -20,9 +20,8 @@ input was not given is null. Its keys are named as in the L1 findings block.
 With a host view (`<out>/host/host.json`, which `hostview analyze` writes)
 no Chrome file is written: the breakdown carries that block whole as
 `host`, its `trace` is the timeline, its `l2_target` picks the L2 handoff,
-and KV-transfer failures are counted over every server log of the
-recording (`<run_dir>/host/logs/`) inside the AIPerf phase, so
-`--decode-log` is refused.
+and KV-transfer failures are the host view's count over every server log
+of the recording (`<run_dir>/host/logs/`), so `--decode-log` is refused.
 
 Each offset is the `offset_us` that `clock_offset` recorded for the host the
 input came from; it is subtracted from every time of that input as it loads,
@@ -253,19 +252,13 @@ def failures(records, pd, logs=(), aiperf_log=None, phase="profiling", window=No
             "empty_replies": empty}
 
 
-def host_logs(recording):
-    """(t, line) lists, one per server log of a host view recording (`<run_dir>/host`), each line dated on this
-    host's clock as the host view dates it, so both count KV-transfer failures over the same lines."""
+def host_kv_transfer(recording):
+    """KV-transfer failures as the host view of a recording (`<run_dir>/host`) counts them, its phase summary's
+    `events.kv_transfer`: over the server logs it reads, dated on its clocks, inside its window. None when it read
+    no log (it skips one in ATOM_LOG_MORE's format) or the run is aggregated."""
     from hostview.runsrc import PHASE, SkillRun  # hostview imports this module: only the host view path needs it
 
-    src = SkillRun(recording)
-    out = []
-    for s in src.servers():
-        log = src.log(s["name"], PHASE) if s["kind"] == "server" else None
-        if log is not None:
-            with log.path.open(errors="replace") as f:
-                out.append(list(log.timed(f)))
-    return out
+    return (SkillRun(recording).point(PHASE)["events"] or {}).get("kv_transfer")
 
 
 def roles(panels):
@@ -439,17 +432,18 @@ def main(argv=None):
         with gzip.open(timeline, "wt") as f:
             json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
         rel = f"{args.out.name}/{timeline.name}"
-        logs, window = [untimed(p) for p in args.decode_log], None
+        logs = [untimed(p) for p in args.decode_log]
     else:
-        rel = host["trace"]
-        logs, window = host_logs(recording), phase_span(phase_rows(records, phase))
+        rel, logs = host["trace"], ()
 
     span = means_window(report, records, phase)
     e2e, verdict = breakdown(report, span, args.chunked_transfer)
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     pd = roles({p["id"] for p in report["panels"]})[2]
-    e2e["failures"] = failures(records, pd, logs, args.aiperf_log, phase, window)
+    e2e["failures"] = failures(records, pd, logs, args.aiperf_log, phase)
+    if host is not None:
+        e2e["failures"]["kv_transfer"] = host_kv_transfer(recording)
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
            "l2_handoff": l2_handoff(report, span, host and host["l2_target"]),
            "viewers": [{"path": rel, "open_with": "Perfetto UI (https://ui.perfetto.dev)"}]}
