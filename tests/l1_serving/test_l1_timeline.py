@@ -367,6 +367,34 @@ def test_with_a_host_view_l1_carries_its_block_and_reads_its_trace_and_logs(host
     assert host["l2_target"] is None and out["l2_handoff"]["instance"] == PD_INST["decode"]  # as before
 
 
+def copy_run(host_view, tmp_path):
+    """A copy of the host view run and L1's argv on it."""
+    run, argv = host_view[:2]
+    copy_ = tmp_path / run.name
+    shutil.copytree(run, copy_)
+    return copy_, [str(copy_ / a[len(str(run)) + 1:]) if a.startswith(str(run)) else a for a in argv]
+
+
+def log_more(run):
+    for snap in (run / "host" / "launch").glob("*.json"):
+        d = json.loads(snap.read_text())
+        snap.write_text(json.dumps(dict(d, env={**d.get("env", {}), "ATOM_LOG_MORE": "1"})))
+
+
+@pytest.mark.parametrize("edit, extra, kv", [
+    (log_more, [], None),  # no log read: null, not 0
+    (lambda run: None, ["--aiperf-offset-us=-6e7"], 3),  # an AIPerf offset 60 s off the recording's clocks
+])
+def test_with_a_host_view_l1_s_kv_transfer_failures_are_the_host_view_s(host_view, tmp_path, edit, extra, kv):
+    from hostview.runsrc import PHASE, SkillRun
+
+    run, argv = copy_run(host_view, tmp_path)
+    edit(run)
+    assert l1_timeline.main(argv + extra) == 0
+    got = json.loads((run / "artifacts" / "l1_breakdown.json").read_text())["e2e"]["failures"]["kv_transfer"]
+    assert got == (SkillRun(run / "host").point(PHASE)["events"] or {}).get("kv_transfer") == kv
+
+
 def test_with_a_host_view_l1_refuses_a_decode_log(host_view, capsys):
     _, argv, _, _ = host_view
     with pytest.raises(SystemExit) as e:
@@ -375,14 +403,11 @@ def test_with_a_host_view_l1_refuses_a_decode_log(host_view, capsys):
 
 
 def test_with_a_host_view_l1_hands_l2_the_host_view_s_target(host_view, tmp_path):
-    run, argv, _, host = host_view
-    copy_ = tmp_path / run.name
-    shutil.copytree(run, copy_)
+    copy_, argv = copy_run(host_view, tmp_path)
     target = {"role": "prefill", "instance": PD_INST["prefill"], "host": "host-a", "stage": 1,
               "reason": "the producer binds; PP stage 1 paces it"}
-    (copy_ / "artifacts" / "host" / "host.json").write_text(json.dumps(dict(host, l2_target=target)))
-    assert l1_timeline.main([str(copy_ / a[len(str(run)) + 1:]) if a.startswith(str(run)) else a
-                             for a in argv]) == 0
+    (copy_ / "artifacts" / "host" / "host.json").write_text(json.dumps(dict(host_view[3], l2_target=target)))
+    assert l1_timeline.main(argv) == 0
     handoff = json.loads((copy_ / "artifacts" / "l1_breakdown.json").read_text())["l2_handoff"]
     assert handoff == {"role": "prefill", "instance": PD_INST["prefill"], "suggested_window_s": 4,
                        "step_regime": {"kind": "prefill", "prefill_batch_tokens": 1.0,
@@ -449,6 +474,7 @@ HOST_BROKEN = [
     (lambda run, b: b.update(intrusions=[]), ["intrusions: no collection entry covers the recording's"]),
     (_run_json(lambda m: m.update(intrusions=[])), ["host/run.json: records no collection intrusion"]),
     (lambda run, b: (run / "host" / "run.json").unlink(), ["host/run.json: not read: "]),
+    (_run_json(lambda m: m.update(schema="sysprof-run/1")), ["host/run.json: not read: "]),
     (lambda run, b: (run / b["host"]["card"]).unlink(), ["artifacts/host/card.md: missing (named by host.card)"]),
     (lambda run, b: (run / b["host"]["verdict"]["path"]).unlink(),
      ["artifacts/host/verdict.md: missing (named by host.verdict.path)"]),

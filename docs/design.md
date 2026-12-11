@@ -2165,11 +2165,12 @@ request-level failure lines of `l1_timeline.py: KV_FAILED` and
 `<sp>/pointsum.py: REQUEST_EVENTS` together, stamped inside the window on
 its host's clock; `l1_timeline.py: failures` is the one function, and
 L1's `e2e.failures.kv_transfer`, the verdict's criterion S7 and the card read it.
-The Store taint line stays a Store count. With a host view both callers
-pass `failures` the same logs, every `host/logs/<server>.log` of the
-recording (D66): `hostview analyze` reads them, and `l1_timeline.py`,
-seeing `host.json` (D72), reads them from the run directory and refuses
-a `--decode-log` beside them, naming `host/logs/`. Without a host view,
+The Store taint line stays a Store count. With a host view the count is
+one: `pointsum` passes `failures` every `host/logs/<server>.log` of the
+recording (D66) it reads, on its clocks, inside its window, and
+`l1_timeline.py`, seeing `host.json` (D72), takes that count from the
+phase summary (`events.kv_transfer`) and refuses a `--decode-log`
+beside it, naming `host/logs/`. Without a host view,
 under PD, L1 asks for the prefill server's log too and passes both with
 `--decode-log`. Basis: code: `l1_timeline.py: failures` counts
 distinct ids over whole decode logs given as `--decode-log`,
