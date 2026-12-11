@@ -28,7 +28,9 @@ the router and the client need the host's pid namespace. It reads /proc and /sys
   sched-<host>.csv    epoch,pid,comm,cpu_pct,runq_ms,runq_max_ms,threads,last_cpu,rss_gib: processes on
                       >= 1% of a core or >= 1 ms/s run-queue wait (runq: ms per second of the tick, summed over
                       the threads, and the worst thread's); thread schedstat for watched processes and those
-                      on >= 5% of a core
+                      on >= 5% of a core. A process not watched whose CPU did not move since its last read is
+                      read again only on every 10th tick (IDLE_EVERY), phased by pid: one that wakes in between
+                      shows up to 9 s late, its first row averaged since that read
   procinfo-<host>.csv epoch,pid,ppid,uid,start_ticks,comm,cgroup,cmdline: a process a stream names and every
                       watched process, again when its comm changes; the full command line for watched
                       processes, else the program name
@@ -90,6 +92,7 @@ VRAM_STEP_MIB, VRAM_EVERY_S = 64, 30.0
 STATUS_EVERY_S = 30.0
 EVERY_S = 1.0  # the tick
 BUSY_PCT, ROW_PCT, ROW_RUNQ_MS = 5.0, 1.0, 1.0
+IDLE_EVERY = 10  # ticks between reads of an idle process
 CMDLINE_MAX = 4096
 HOST_PID_NS = 0xEFFFFFFC  # PROC_PID_INIT_INO: the host's (initial) pid namespace
 STREAM_ERRORS = (OSError, ValueError, IndexError, KeyError)
@@ -133,6 +136,8 @@ class Sampler:
         self.runq: dict = {}  # ((pid, start), tid) -> run-queue wait ns
         self.busy: set = set()  # (pid, start) on >= BUSY_PCT last tick
         self.wcache: dict = {}  # (pid, start) -> (comm, watched, command line)
+        self.idle: set = set()  # pids not watched whose CPU did not move at their last read
+        self.sched_n = 0  # sched ticks so far: an idle pid is read when (sched_n + pid) % IDLE_EVERY == 0
         self.seen: set = set()  # (pid, start, comm) in procinfo
         self.kfd_last: dict = {}  # (pid, gpu_id) -> [epoch read, evicted_ms, written]
         self.vram: dict = {}  # (pid, gpu_id) -> (epoch, MiB) last written
@@ -329,15 +334,21 @@ class Sampler:
         return hit[1]
 
     def sched(self, t: float) -> None:
-        busy, runq = set(), {}
+        busy, runq, live = set(), {}, set()
+        self.sched_n += 1
         for name in os.listdir(self.proc):
             if name.isdigit():
+                pid = int(name)
+                live.add(pid)
+                if pid in self.idle and (self.sched_n + pid) % IDLE_EVERY:
+                    continue
                 try:
                     self.sched_one(t, name, busy, runq)
                 except STREAM_ERRORS:  # it exited mid-read
                     continue
         self.busy, self.runq = busy, runq
-        self.cpu = {k: v for k, v in self.cpu.items() if v[0] == t}  # the live ones
+        self.idle &= live
+        self.cpu = {k: v for k, v in self.cpu.items() if k[0] in live}  # a skipped one keeps its last read
         self.wcache = {k: v for k, v in self.wcache.items() if k in self.cpu}
 
     def sched_one(self, t: float, name: str, busy: set, runq: dict) -> None:
@@ -352,6 +363,10 @@ class Sampler:
         if pct >= BUSY_PCT:
             busy.add(key)
         waits, watched = [], self.watched(key, comm)
+        if prev and ticks == prev[1] and not watched:
+            self.idle.add(key[0])
+        else:
+            self.idle.discard(key[0])
         if key in self.busy or watched:
             tasks = f"{self.proc}/{name}/task"
             for tid in os.listdir(tasks):
