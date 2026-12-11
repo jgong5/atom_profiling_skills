@@ -358,21 +358,18 @@ def export_run(
 
 def panel_tracks(w: TraceWriter, report: dict, shift_s: float) -> str:
     """L1's report-data panels (``<run_dir>/inputs/report-data.json``, on the scraper's clock, ``shift_s`` ahead of
-    the reference): one global counter track per panel, statistic and instance (``l1_timeline.bundles``,
-    ``points``), named '<panel> <statistic> [<instance>]'. Each point is a statistic over ``meta.window`` s ending at
+    the reference): one global counter track per panel, statistic and instance (``l1_timeline.panel_series``).
+    Each point is a statistic over ``meta.window`` s ending at
     its time, not one interval of a partition: it stays at that time, and no view reads these tracks
     (``atom_proc_counter_iv`` reads process tracks only). Returns the export note."""
-    from l1_timeline import bundles, points
+    from l1_timeline import panel_series
 
     n = 0
-    for panel in report.get("panels") or []:
-        for instance, series in bundles(panel):
-            for stat in series:
-                if pts := points(series, stat):
-                    tr = w.counter_track(0, f"{panel['id']} {stat} [{instance}]", panel.get("unit") or "")
-                    for t, v in pts:
-                        w.counter(tr, _ns(t - shift_s), float(v))
-                    n += 1
+    for name, unit, pts in panel_series(report.get("panels") or []):
+        tr = w.counter_track(0, name, unit)
+        for t, v in pts:
+            w.counter(tr, _ns(t - shift_s), float(v))
+        n += 1
     return f"report-data: {n} panel tracks"
 
 

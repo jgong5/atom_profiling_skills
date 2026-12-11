@@ -390,6 +390,13 @@ def test_with_a_host_view_l1_hands_l2_the_host_view_s_target(host_view, tmp_path
                        "baseline_forward_ms": 1.0, "reason": target["reason"], "stage": 1}
 
 
+def test_a_standalone_decode_target_reads_the_standalone_panels():
+    target = {"role": "decode", "instance": INST["standalone"], "reason": "slow", "stage": None}
+    handoff = l1_timeline.l2_handoff(make_report("standalone", AGG), target=target)
+    assert handoff["role"] == "standalone" and handoff["instance"] == INST["standalone"]
+    assert handoff["baseline_forward_ms"] == 8.0 and handoff["step_regime"]["kind"] == "decode"
+
+
 def test_an_l2_target_without_a_forward_step_fails():
     target = {"role": "decode", "instance": "10.9.9.9:8000", "reason": "slow", "stage": None}
     with pytest.raises(ValueError, match="decode instance 10.9.9.9:8000 has no decode_gpu_forward points"):
