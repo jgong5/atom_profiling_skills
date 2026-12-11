@@ -357,9 +357,12 @@ def test_s7_with_partial_logs_and_v3_v4_store(skill):
     assert s7.note.endswith("transfer events of some servers not measured (not measured: no log for decode0 (stdout "
                             "is a pipe))")
     v3, v4 = _by(v, "V3"), _by(v, "V4")
-    assert v3.passed is None and v3.note == "not measured: Store plan (no launcher log given)"
+    assert v3.passed is None and v3.note == ("not measured: Store plan (no mooncake_client command line and no Mooncake "
+                                             "master target recorded)")
     assert v4.passed is None and v4.note.startswith("70 stranded objects (peak minute); not judged: the Store's puts "
-                                                    "not measured: not available on the public path: Store puts")
+                                                    "not measured: no master_key_count rows: the Mooncake master's "
+                                                    "/metrics (master_key_count, master_evicted_key_count) is a scrape "
+                                                    "target off by default: [record] mooncake = true")
 
 
 def test_ttft_first_decode_step_not_measured_and_no_decode_names_its_input(no_steps):

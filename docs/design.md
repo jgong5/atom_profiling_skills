@@ -2536,6 +2536,38 @@ from spans, which mixes two measures in one criterion; dropping the
 step stand-in with the kit, which leaves every ATOM main build without
 decode steps.
 
+**D90. The Store's inputs.** V3, V4 and `capacity.store_shrink` read
+what a host view run records, with the Mooncake master's scrape on
+(`[record] mooncake = true`, the master a `[[service]]` of kind
+`mooncake`). The node sampler watches `mooncake_master` and
+`mooncake_client` and writes a procinfo row, with the full command line,
+for every watched process, idle ones included. A pool is a master target,
+joined to its `mooncake_master` by its `targets.json` node's host and
+`--metrics_port`; its owners are the `mooncake_client` processes whose
+`--master_server_address` names the master's `--rpc_port` (Mooncake's
+defaults when a flag is absent: 9003, `--port` 50051, `127.0.0.1:50051`).
+The importer's `atom.store_capacity` instant gives each pool its planned
+GiB (its owners' `--global_segment_size`, read with `launchfacts.option`:
+bytes, or a number with `KB`, `MB`, `GB` or `TB`, a space allowed, 4 GB
+when absent), its mounted GiB (`master_total_capacity_bytes`, the minimum
+inside the window: it reads 0 before the owners mount) and its mount
+failures, and the Store its planned, usable (planned x the smallest
+pool's mounted / planned) and limiting pool; a missing input (no owner
+command line, an unreadable size, a master target joined to no process,
+an owner in two pools) is its `status`, which V3 prints. V4's
+denominator is the masters' key count change plus their evicted keys
+over the window, per minute, from two `store` rows of `ENGINE_TRACKS`.
+Without a start log or `atom.store_start` instant, `store_shrink` names
+each pool below `store_usable_share` with its mounted and planned GiB and
+mount failures. Basis: the owner's decision of 2026-12-10 on #139 (no
+function is removed; the kit was these criteria's only input); code:
+`mooncake_client --help` (the flags and defaults), and on this host a
+real master's `master_batch_put_end_requests_total` counts BatchPutEnd
+requests, not objects. Rejected: `master_batch_put_end_requests_total`
+as the objects written, which counts batches; the master's
+`segment_total_capacity_bytes{segment=...}`, which names the transfer
+engine's address, not the owner.
+
 ### Simpler alternative
 
 Move `skills/sysprof` into `skills/l1-serving` as it is, drop the kit,

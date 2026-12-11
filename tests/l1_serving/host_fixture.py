@@ -11,7 +11,9 @@ decode ``D1`` on ``host-b``. host-a's clock is 0.1 s behind the reference, host-
 point's window crosses local midnight. Engine metrics are the ones ATOM main exports (no ROCm/ATOM#4369 family),
 the scrape is gzipped in two members, decode0 is down in one round, decode1 has no device timer. decode0's stdout
 is a pipe (no log), decode1 runs without the hook env. host-b has no node sampler; D1's collector writes its process
-CPU on host-b's clock. KFD rows are on change with '#tick' coverage lines. Every value is made up.
+CPU on host-b's clock. KFD rows are on change with '#tick' coverage lines. Opt-in: decode0's --max-num-seqs and
+generated tokens; a Mooncake Store on host-a (a master scraped as ``store``, owners planning 8 GiB of which the pool
+mounts 2 GiB). Every value is made up.
 """
 
 import datetime as dt
@@ -56,6 +58,14 @@ PROCS_HOST = [  # outside the containers: the router, the client, another tenant
     (5060, 1, "aiperf", "aiperf profile --concurrency 8", 1500, "", None, "", None),
     (5070, 1, "bash", "bash", 700, "", None, "", None),
 ]
+GIB = 1 << 30
+STORE = "store"  # the Mooncake master's scrape target
+STORE_MASTER = (5080, 1, "mooncake_master", "/usr/local/bin/mooncake_master --rpc_port=50051 --metrics_port=9003",
+                800, "", None, "", None)
+STORE_OWNERS = (  # 4 GiB with a space in the size, and Mooncake's default 4 GB
+    "/usr/local/bin/mooncake_client --global_segment_size=4 GB --master_server_address=10.0.0.1:50051 --port=50052",
+    "mooncake_client -master_server_address 10.0.0.1:50051 -port 50053")
+STORE_MOUNTED = 2 * GIB  # from W0 - 60 s; 0 before the owners mount
 INTERACTIVITY = '''"""A stand-in with the interactivity module's interface (test data)."""
 import json
 import math
@@ -289,11 +299,22 @@ def pr_families(k: int) -> dict[str, dict]:
     return {"prefill": pre, "decode0": dec, "decode1": dec}
 
 
-def _write_scrape(tel: Path, down: dict[str, set[int]], pr: bool = False) -> None:
+def _store_scrape(k: int, t: float) -> dict[str, float]:
+    """The Mooncake master at round k: 20 keys added and 30 evicted a round, 2 mount failures once mounted."""
+    up = t >= W0 - 60
+    return {"master_total_capacity_bytes": STORE_MOUNTED if up else 0, "master_key_count": 1000 + 20 * k,
+            "master_evicted_key_count": 30 * k, "master_mount_segment_failures_total": 2 if up else 0}
+
+
+def _write_scrape(tel: Path, down: dict[str, set[int]], pr: bool = False, gen: float = 0.0,
+                  store: bool = False) -> None:
     rows = []
     for k, t in enumerate(_seconds(TA, TB, 10.0)):
         extra = pr_families(k) if pr else {}
-        for j, (name, m) in enumerate(_scrape(k, t).items()):
+        if gen:
+            extra.setdefault("decode0", {})["atom:generation_tokens_total"] = gen * 10 * k
+        targets = _scrape(k, t) | ({STORE: _store_scrape(k, t)} if store else {})
+        for j, (name, m) in enumerate(targets.items()):
             m = {**m, **extra.get(name, {})}
             ts = round(t + 0.05 * j + OFF_A, 3)  # the scraper runs on host-a
             rows.append({"t": ts, "target": name, "error": "timed out"} if k in down.get(name, ()) else
@@ -302,6 +323,8 @@ def _write_scrape(tel: Path, down: dict[str, set[int]], pr: bool = False) -> Non
     with open(tel / "scrape.jsonl.gz", "wb") as f:  # two gzip members: a resumed scraper appends one
         for part in (rows[:half], rows[half:]):
             f.write(gzip.compress("".join(json.dumps(r) + "\n" for r in part).encode()))
+    store_tg = {STORE: {"url": "http://127.0.0.1:9003/metrics", "node": "P", "host": HOST_A, "role": "mooncake",
+                        "kind": "mooncake", "keep": "atom.sysprof.keep/2", "scraped": True}} if store else {}
     _json(tel / "targets.json", {
         "prefill": {"url": "http://10.0.0.1:8000/metrics", "node": "P", "host": HOST_A, "role": "prefill",
                     "kind": "atom", "keep": "atom.sysprof.keep/1", "scraped": True},
@@ -310,14 +333,15 @@ def _write_scrape(tel: Path, down: dict[str, set[int]], pr: bool = False) -> Non
         "decode1": {"url": "http://10.0.0.3:8000/metrics", "node": "D1", "host": HOST_B, "role": "decode",
                     "kind": "atom", "keep": "atom.sysprof.keep/1", "scraped": True},
         "router": {"url": "http://10.0.0.1:29000/metrics", "node": "P", "host": HOST_A, "role": "router",
-                   "kind": "router", "keep": "atom.sysprof.keep/1", "scraped": True}})
+                   "kind": "router", "keep": "atom.sysprof.keep/1", "scraped": True}} | store_tg)
 
 
-def _telemetry(tel: Path) -> None:
+def _telemetry(tel: Path, idle: list[tuple] = ()) -> None:
+    """host-a's node sampler; ``idle``: watched processes with a procinfo row and no sched row."""
     procs = PROCS_P + PROCS_D0 + PROCS_HOST
     a = OFF_A
     _csv(tel / f"procinfo-{HOST_A}.csv", "epoch,pid,ppid,uid,start_ticks,comm,cgroup,cmdline",
-         [(f"{TA + a:.3f}", p[0], p[1], 0, p[4], p[2], p[5], p[3]) for p in procs])
+         [(f"{TA + a:.3f}", p[0], p[1], 0, p[4], p[2], p[5], p[3]) for p in procs + list(idle)])
     _csv(tel / f"sched-{HOST_A}.csv", "epoch,pid,comm,cpu_pct,runq_ms,runq_max_ms,threads,last_cpu,rss_gib",
          [(f"{t + a:.3f}", p[0], p[2], f"{(p[0] % 7 + i % 5) * 9.5:.1f}", "1.50", "0.70", 4, i % 64, "1.5")
           for i, t in enumerate(_seconds(TA, TB)) for p in procs])
@@ -379,10 +403,13 @@ def _collector(nd: Path, procs: list[tuple], host_off: float = 0.0, proc_csv: bo
     _json(nd / "collector.json", {"clk_tck": 100, "status": "stopped", "sched": {"policy": "SCHED_IDLE"}})
 
 
-def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | None = None, pr: bool = False) -> Path:
+def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | None = None, pr: bool = False,
+          decode0: tuple[int, float] | None = None, store: tuple[str, ...] | None = None) -> Path:
     """Write the run dir under ``root``; returns its recording, ``<run_dir>/host`` (its phase labelled POINT).
     ``down``: target -> scrape rounds it was down in (default: decode0 in round 3). ``pr``: the scrape adds
-    pr_families and the producer log its 10 s 'Gates closed' summaries."""
+    pr_families and the producer log its 10 s 'Gates closed' summaries. ``decode0``: (its --max-num-seqs, the tok/s
+    its atom:generation_tokens_total counts). ``store``: the Store owners' command lines (STORE_OWNERS), with the
+    master's procinfo row and scrape target."""
     run = root / RUN / "host"
     _json(run / "run.json", {
         "schema": "atom.sysprof.run/1", "run": RUN, "mode": "attach", "created_utc": "2026-01-05T15:30:00Z",
@@ -417,7 +444,8 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
         "env": {"ATOM_SYSPROF_SPANS": "1", "ATOM_KV_OFFLOAD": "mooncake_store", "TZ": "Etc/GMT-8"},
         "log_clock": {"gmtoff": GMT, "source": "TZ=Etc/GMT-8"}, "title_prefix": "ATOM"})
     _json(run / "launch" / "decode0.json", {
-        "argv": ["python3", "-m", "atom.entrypoints.openai_server", "--model", "/models/demo", "-tp", "2"],
+        "argv": ["python3", "-m", "atom.entrypoints.openai_server", "--model", "/models/demo", "-tp", "2",
+                 *(["--max-num-seqs", str(decode0[0])] if decode0 else [])],
         "env": {"ATOM_SYSPROF_SPANS": "1"}, "log_clock": {"gmtoff": 0, "source": "/etc/localtime"}})
     _json(run / "launch" / "decode1.json", {
         "argv": ["python3", "-m", "atom.entrypoints.openai_server", "--model=/models/demo",
@@ -433,8 +461,9 @@ def build(root: Path, interactivity: bool = True, down: dict[str, set[int]] | No
     (run / "logs" / "router.log").write_text(_router_log())
     tel = run / "telemetry"
     tel.mkdir(parents=True)
-    _telemetry(tel)
-    _write_scrape(tel, {"decode0": {3}} if down is None else down, pr)
+    owners = [(5081 + i, 1, "mooncake_client", c, 810 + i, "", None, "", None) for i, c in enumerate(store or ())]
+    _telemetry(tel, [STORE_MASTER, *owners] if store is not None else [])
+    _write_scrape(tel, {"decode0": {3}} if down is None else down, pr, decode0[1] if decode0 else 0.0, store is not None)
     _collector(run / "nodes" / "P", PROCS_P)
     _collector(run / "nodes" / "D0", PROCS_D0)
     _collector(run / "nodes" / "D1", [(0, 0, "ATOM::EngineCor", "ATOM::EngineCore", 3100, "", 9, "engine",

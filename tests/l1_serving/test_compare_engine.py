@@ -155,3 +155,31 @@ def test_pd_send_phases_are_not_compared_across_send_modes(cmp):
     c = run("proc2", pd_send=True, launches=proc)
     same = {(r.section, r.metric, r.scope): r for r in compare.diff(a, c, 0.03)}
     assert same[("engine", "producer pd-send queue ms/send (worst stage)", "P")].note == ""
+
+
+def test_compare_reads_l1_run_directories(tp_bin, tmp_path, capsys):
+    """Two analysed host fixture runs, the second with decode0 at twice the seats and more generated tokens: compare
+    reads each run's trace and verdict through its findings' host block and shows the launch fact's change and the
+    moved decode row; a run without a host view is named and skipped."""
+    import json
+
+    import host_fixture as sf
+    from hostview import cli
+
+    runs = []
+    for name, decode0 in (("a", (64, 500.0)), ("b", (128, 900.0))):
+        run = sf.build(tmp_path / name, decode0=decode0).parent
+        assert cli.main(["analyze", str(run)]) == 0
+        host = json.loads((run / "artifacts" / "host" / "host.json").read_text())
+        (run / "findings.md").write_text(f"```json\n{json.dumps({'layer': 'l1', 'host': host})}\n```\n")
+        runs.append(str(run))
+    bare = sf.build(tmp_path / "c").parent
+    (bare / "findings.md").write_text('```json\n{"layer": "l1"}\n```\n')
+    capsys.readouterr()
+    assert cli.main(["compare", str(bare), *runs, "--labels", "c,a,b"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"not comparable: {bare} has no host view\n# sysprof compare: a -> b\n")
+    assert "- config (launch argv and env): decode0 argv: --max-num-seqs 64 -> 128" in out
+    row = next(x for x in out.splitlines() if x.startswith("| decode generated tok/s | D0 |"))
+    assert "| 500.0 | 900.0 tok/s | +80.0% |" in row
+    assert "Limiting role (verdict.json): A not read" not in out and "B not read" not in out

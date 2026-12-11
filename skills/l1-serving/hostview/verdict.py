@@ -91,8 +91,17 @@ NO_STORE = "not applicable: no Store in the deployment"
 # the trace's node tags: process names '<node> · <role>', less the per-server keys of a node with several servers
 NODES_SQL = ("SELECT DISTINCT substr(name, 1, instr(name, ' · ') - 1) AS node FROM process "
              "WHERE name GLOB '[PDS]*-* · *' AND substr(name, 1, instr(name, ' · ') - 1) NOT GLOB '*/*'")
-STORE_PUB = ("not available on the public path: {what} (third-party endpoint: the Mooncake master's /metrics, a "
-             "default-off scrape target)")
+STORE_PUB = ("the Mooncake master's /metrics ({what}) is a scrape target off by default: [record] mooncake = true, "
+             "the master a [[service]] of kind mooncake")
+# V4's denominator: per master its key count change plus the keys it evicted over the window (the importer's store rows)
+STORE_PUTS_SQL = """
+WITH k AS (
+  SELECT track, value, dur, ts = min(ts) OVER (PARTITION BY track) AS first, ts = max(ts) OVER (PARTITION BY track) AS last
+  FROM atom_proc_counter_iv WHERE role = 'Store masters (metrics)' AND (track GLOB '* keys' OR track GLOB '* evicted keys/s'))
+SELECT count(DISTINCT iif(track GLOB '* keys', track, NULL)) AS masters,
+  sum(iif(track GLOB '* keys', iif(last, value, 0) - iif(first, value, 0), value * dur / 1e9)) AS objects,
+  (SELECT dur FROM atom_window) / 6e10 AS minutes
+FROM k"""
 
 
 @dataclass
@@ -1174,10 +1183,11 @@ def _store(tp, v: Verdict) -> None:
     lk = _instants(tp, "atom.store_lookups")
     sl = lk[0] if lk else {}
     masters = bool(_rows(tp, "SELECT 1 AS x FROM process WHERE name GLOB '* · Store master*' LIMIT 1"))
+    puts = _rows(tp, STORE_PUTS_SQL)[0]
     no_store = any(st == NO_STORE for (f, _), st in v.coverage.items() if f in ("offload profile", "store lookups"))
     v.store = {"capacity": cap, "stranded_objects": sl.get("stranded_objects"), "lookups": sl.get("lookups"),
                "uneven": sl.get("uneven"), "lookups_source": "trace (atom.store_lookups)" if lk else "",
-               "puts_per_min": None,  # V4's denominator: no recorded input gives the Store's puts yet
+               "puts_per_min": puts["objects"] / puts["minutes"] if puts["masters"] and puts["minutes"] else None,
                "deployed": True if cap or sl or masters else (False if no_store else None)}
 
 
@@ -1189,7 +1199,7 @@ def _store_validity(v: Verdict) -> list[Criterion]:
     src = f"{cap.get('source', 'atom.store_capacity')} ({cap.get('read_from', 'not in the trace')})"
     if st.get("deployed") is False:
         out.append(Criterion("V3", "Store", None, t3, None, src, "n/a", NO_STORE))
-    elif cap.get("usable_gib") and cap.get("planned_gib"):
+    elif cap.get("usable_gib") is not None and cap.get("planned_gib"):
         r = cap["usable_gib"] / cap["planned_gib"]
         lim = (f"; pool {cap['limiting_pool']} {cap['limiting_pool_gib']:,.0f} of {cap['limiting_pool_planned_gib']:,.0f} GiB"
                if cap.get("limiting_pool_gib") else "")
@@ -1202,10 +1212,13 @@ def _store_validity(v: Verdict) -> list[Criterion]:
     elif cap.get("planned_gib"):
         out.append(Criterion("V3", "Store", None, t3, None, src, "n/a",
                              f"planned {cap['planned_gib']:,.0f} GiB; usable not recorded: "
-                             + STORE_PUB.format(what="the Store's usable capacity")))
+                             + STORE_PUB.format(what="master_total_capacity_bytes")))
+    elif cap.get("status"):
+        out.append(Criterion("V3", "Store", None, t3, None, src, "n/a", cap["status"]))
     elif st.get("deployed"):
         out.append(Criterion("V3", "Store", None, t3, None, src, "n/a",
-                             "not measured: Store plan (no launcher log given)"))
+                             "not measured: Store plan (no mooncake_client command line and no Mooncake master target "
+                             "recorded)"))
     else:
         out.append(Criterion("V3", "Store", None, t3, None, src, "n/a",
                              "not measured: Store plan (no atom.store_capacity in the trace; whether the deployment "
@@ -1217,13 +1230,13 @@ def _store_validity(v: Verdict) -> list[Criterion]:
         out.append(Criterion("V4", "Store", None, t4, None, s4, "n/a", NO_STORE))
     elif so is not None and pm:
         out.append(Criterion("V4", "Store", round(so / pm, 3), t4, so / pm <= STRANDED_OK,
-                             f"{s4}, the Store's puts", "M",
+                             f"{s4}, the Store masters' key count and evicted keys", "M",
                              f"{so:,} objects present on some ranks past an uneven hit (unusable); {pm:,.0f} objects written "
                              f"per minute; {st.get('uneven') or 0:,} uneven of {st.get('lookups') or 0:,} lookups"))
     elif so is not None:
         out.append(Criterion("V4", "Store", None, t4, None, s4, "n/a",
-                             f"{so:,} stranded objects (peak minute); not judged: the Store's puts not measured: "
-                             + STORE_PUB.format(what="Store puts per minute")))
+                             f"{so:,} stranded objects (peak minute); not judged: the Store's puts not measured: no "
+                             "master_key_count rows: " + STORE_PUB.format(what="master_key_count, master_evicted_key_count")))
     else:
         why = _absent(v, "store lookups") or ("not measured: no [OFFLOAD-LOOKUP-STATS] stranded objects in the trace"
                                               + ("" if st.get("deployed") else " (whether the deployment runs a Store "

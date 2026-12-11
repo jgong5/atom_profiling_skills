@@ -292,6 +292,22 @@ def test_sched_watch_runq_per_second_and_procinfo(tmp_path, fake):
     assert info["100"]["uid"] == "0" and info["100"]["start_ticks"] == "5000"
 
 
+def test_an_idle_watched_process_gets_its_command_line(tmp_path, fake):
+    """A Store owner and an ATOM-titled process that never use 1% of a core: each in procinfo once, with its full
+    command line (a Store owner's plan); an idle process nobody watches is not."""
+    owner = "/usr/local/bin/mooncake_client --global_segment_size=4 GB --master_server_address=10.0.0.1:50051"
+    fake.process(500, "mooncake_client", owner)
+    fake.process(510, "ATOM::TP0", "ATOM::TP0")
+    fake.process(400, "idle", "/usr/bin/idle")
+    s = sampler(tmp_path, fake)
+    for t in (1000.0, 1001.0, 1002.0):
+        s.tick(t)
+    s.close()
+    out = tmp_path / "out"
+    assert sched_rows(out) == {}
+    assert sorted((r["pid"], r["cmdline"]) for r in rows(out, "procinfo")) == [("500", owner), ("510", "ATOM::TP0")]
+
+
 def test_procinfo_again_when_comm_changes(tmp_path, fake):
     fake.process(600, "python3", "python3 -c from multiprocessing.spawn import spawn_main", ticks=0)
     s = sampler(tmp_path, fake)

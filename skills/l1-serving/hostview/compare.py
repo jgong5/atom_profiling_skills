@@ -4,6 +4,11 @@
 
 """``python -m hostview compare A B``: what moved between two runs (or N).
 
+A and B are traces or L1 run directories. A run directory is read through its findings' ``host`` block: its trace
+``host.trace``, its verdict the ``verdict.json`` beside ``host.verdict.path``; a run without the block is not
+comparable and is skipped. A run's server argv are its ``host/launch/<server>.json``, which its trace carries as
+``atom.launch`` instants.
+
 Each trace's ``atom_metrics`` (``sql/atom/metrics.sql``: one row per metric and
 stable scope -- ``stage k``, the node's role tag ``P`` / ``D0``, a process
 label -- with the node's host in its own column) is joined on (section,
@@ -39,12 +44,16 @@ import os
 import re
 import shlex
 import statistics
+import sys
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from hostview.query import SQL_PKG, _rows, _tp, thresholds
 from launchfacts import flags, option
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared"))
+from atomprof import findings_block  # noqa: E402
 
 ENGINE = "engine"  # atom_metrics_engine's section
 TOK_GPU = "tok/s/GPU (AIPerf records, InferenceX method)"
@@ -113,8 +122,8 @@ class Run:
 
 
 # -- loading ---------------------------------------------------------------------
-def load(path: str, label: str, refs: dict | None = None) -> Run:
-    """A trace's rows, and the verdict page beside it."""
+def load(path: str, label: str, refs: dict | None = None, verdict: Path | None = None) -> Run:
+    """A trace's rows, and its verdict page: ``verdict`` (a run directory's), else the one beside the trace."""
     run = Run(path=path, label=label)
     tp = _tp(path)
     try:
@@ -144,7 +153,7 @@ def load(path: str, label: str, refs: dict | None = None) -> Run:
         run.norm["send_spans"] = _send_spans(tp)
     finally:
         tp.close()
-    _side_files(run)
+    _side_files(run, verdict)
     run.norm["send_mode"] = _send_mode(run)
     return run
 
@@ -819,21 +828,36 @@ def _decode_norm(tp, run: Run, ref: dict) -> None:
                        "time", -1, "decode_index"))
 
 
-def _side_files(run: Run) -> None:
-    """The verdict page beside the trace (limiting role, validity)."""
+def _side_files(run: Run, verdict: Path | None = None) -> None:
+    """The verdict page (limiting role, validity): ``verdict``, else the one beside the trace when it is this point's."""
     r, p = str(run.meta.get("run") or "").rstrip("/"), run.meta.get("point")
-    f = Path(run.path).parent / "verdict.json"
-    if r and p and f.is_file():
+    f = verdict or Path(run.path).parent / "verdict.json"
+    if (verdict or r and p) and f.is_file():
         try:
             v = json.loads(f.read_text())
         except (OSError, ValueError) as e:
             run.notes.append(f"verdict.json: unreadable ({e})")
             v = {}
-        if v and (str(v.get("run") or "").rstrip("/"), v.get("point")) == (r, p):
+        if v and (verdict or (str(v.get("run") or "").rstrip("/"), v.get("point")) == (r, p)):
             run.norm["verdict"] = {"path": str(f), "role": v.get("binding_role_as_read") or v.get("binding_role") or "",
                                    "invalid": v.get("invalid") or ""}
         elif v:
             run.notes.append(f"verdict.json beside the trace is another point's ({v.get('point')}): not read")
+
+
+def source(path: str) -> tuple[str, Path | None]:
+    """(trace, verdict.json) of a trace path (None: the one beside it) or an L1 run directory, read through its
+    findings' host block; ValueError 'not comparable: ...' for a run directory without one."""
+    p = Path(path)
+    if not p.is_dir():
+        return path, None
+    try:
+        host = findings_block(p, ["l1"]).get("host")
+    except (OSError, ValueError) as e:
+        raise ValueError(f"not comparable: {e}") from None
+    if not host:
+        raise ValueError(f"not comparable: {path} has no host view")
+    return str(p / host["trace"]), (p / host["verdict"]["path"]).parent / "verdict.json"
 
 
 def _env_change(k: str, va, vb) -> str:
@@ -1418,20 +1442,25 @@ def render_wide(runs: list[Run], min_rel: float, top: int) -> tuple[str, list[di
 
 
 def main_compare(args) -> int:
-    paths = args.traces
-    if len(paths) < 2:
-        print("compare needs two or more traces", flush=True)
-        return 2
     labels = [x.strip() for x in args.labels.split(",")] if args.labels else []
-    if len(paths) == 2:
+    if len(args.traces) == 2:
         labels = [args.label_a or (labels[0] if labels else None), args.label_b or (labels[1] if len(labels) > 1 else None)]
-    labels = [(labels[i] if i < len(labels) and labels[i] else Path(p).stem) for i, p in enumerate(paths)]
+    labels = [(labels[i] if i < len(labels) and labels[i] else Path(p).stem) for i, p in enumerate(args.traces)]
+    sources = []  # (trace, verdict.json, label) of each comparable argument
+    for p, lab in zip(args.traces, labels):
+        try:
+            sources.append((*source(p), lab))
+        except ValueError as e:
+            print(e, flush=True)
+    if len(sources) < 2:
+        print("compare needs two or more traces or L1 run directories", flush=True)
+        return 2
     try:
         refs = load_refs(args)
     except (OSError, ValueError) as e:
         print(f"compare: reference not readable ({e})", flush=True)
         return 2
-    runs = [load(p, lab, refs=refs) for p, lab in zip(paths, labels)]
+    runs = [load(t, lab, refs=refs, verdict=v) for t, v, lab in sources]
     if len(runs) == 2:
         rows = diff(runs[0], runs[1], args.min_rel)
         if args.json:

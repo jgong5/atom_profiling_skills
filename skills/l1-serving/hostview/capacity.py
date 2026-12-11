@@ -537,13 +537,14 @@ def _nodes_from_trace(tp) -> list[dict]:
 def store_shrink(run: str | None, capacity: dict | None = None, tp=None) -> dict:
     """Why the Store came up below its plan: per Store node and NUMA node the free memory and page cache before the
     Store started, compaction, and the owners' autosize, from the trace's ``atom.store_start`` instants, else the
-    run dir's Store start logs; {"measured": False, "needs": ...} when neither has them."""
+    run dir's Store start logs; without either, each pool of the ``atom.store_capacity`` instant short of its plan,
+    with its mounted and planned GiB and mount failures; {"measured": False, "needs": ...} when none has them."""
     if capacity is None and tp is not None:
         r = _rows(tp, "SELECT substr(a.key, 7) AS k, coalesce(a.real_value, a.int_value, a.string_value) AS x FROM slice s "
                       "JOIN args a USING (arg_set_id) WHERE s.name = 'atom.store_capacity' AND a.key GLOB 'debug.*'")
         capacity = {x["k"]: x["x"] for x in r} or None
     cap = capacity or {}
-    ratio = cap["usable_gib"] / cap["planned_gib"] if cap.get("usable_gib") and cap.get("planned_gib") else None
+    ratio = cap["usable_gib"] / cap["planned_gib"] if cap.get("usable_gib") is not None and cap.get("planned_gib") else None
     out = {"usable_gib": cap.get("usable_gib"), "planned_gib": cap.get("planned_gib"), "have_gib": cap.get("have_gib"),
            "usable_over_plan": ratio, "short": ratio is not None and ratio < STORE_SHORT,
            "limiting_pool": cap.get("limiting_pool")}
@@ -551,6 +552,17 @@ def store_shrink(run: str | None, capacity: dict | None = None, tp=None) -> dict
     src = "trace (atom.store_start)"
     if not nodes:
         nodes, src = [x for x in (_store_log(p) for p in _store_logs(run)) if x], "run dir Store start logs"
+    n = sum(re.fullmatch(r"pool\d+_target", k) is not None for k in cap)
+    pools = [{k: cap.get(f"pool{i}_{k}") for k in ("target", "planned_gib", "mounted_gib", "mount_failures")}
+             for i in range(n)]
+    if not nodes and pools:
+        short = [p for p in pools if p["mounted_gib"] is not None and p["planned_gib"]
+                 and p["mounted_gib"] / p["planned_gib"] < STORE_SHORT]
+        out.update(measured=True, source="trace (atom.store_capacity)", nodes=[], shrunk_numa=[], cause="; ".join(
+            f"pool {p['target']} mounted {p['mounted_gib']:,.1f} of {p['planned_gib']:,.1f} GiB planned, "
+            + ("mount failures not recorded" if p["mount_failures"] is None else f"{p['mount_failures']:,.0f} mount failures")
+            for p in short) or f"no pool below {STORE_SHORT:g} of its plan")
+        return out
     if not nodes:
         out.update({"measured": False, "needs": (
             "per Store node and NUMA node before the Store started (free and page cache GiB, pinned + reserve, "
@@ -605,6 +617,10 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     run, point = _contract(tp)
     run = run_dir or run
     out: dict = {"version": LEDGER_VERSION, "run": run, "point": point}
+    try:  # the Store's shrink, a skipped ledger's too: a failure there keeps the rest of the ledger
+        out["store"] = store_shrink(run, tp=tp)
+    except Exception as e:  # noqa: BLE001 - said in the ledger
+        out["store"] = {"measured": False, "needs": f"Store shrink not computed: {type(e).__name__}: {e}"}
     a = _rows(tp, "SELECT * FROM atom_cap_a")
     if not a:
         from hostview.export.tracks import ENGINE_CHANGE
@@ -782,10 +798,6 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     else:
         out["loop"] = {"measured": False, "why": "no client records or no point concurrency in the trace"}
 
-    try:  # the Store's start logs only: a failure there keeps the rest of the ledger
-        out["store"] = store_shrink(run, tp=tp)
-    except Exception as e:  # noqa: BLE001 - said in the ledger
-        out["store"] = {"measured": False, "needs": f"Store shrink not computed: {type(e).__name__}: {e}"}
     if keep_rows:
         out["fit_rows"] = {k: {s: x.get("rows") for s, x in v["stages"].items()} for k, v in fits.items()}
     return out
@@ -799,7 +811,7 @@ def _k(x: float | None) -> str:
 def render_md(led: dict) -> str:
     """The ledger as a Markdown section (the verdict page can append it)."""
     if led.get("skipped"):
-        return f"## Capacity ledger\n\nnot measured: {led['skipped']}\n"
+        return "\n".join(["## Capacity ledger", "", f"not measured: {led['skipped']}", *_store_md(led)]) + "\n"
     m, inp, A, C, B1, B2 = led["measured_tok_s"], led["inputs"], led["A"], led["C"], led["B1"], led["B2"]
     L = ["## Capacity ledger", "",
          (f"Producer computed {m:,.0f} new tok/s over {inp['window_s']:,.0f} s; a full step {inp['budget_tok']:,.0f} tokens "
@@ -867,14 +879,19 @@ def render_md(led: dict) -> str:
     elif lp.get("conc") is not None and lp.get("producer_queue_s") is None:
         L += ["", "Closed loop: bounds and knee not measured: the producer queue time (atom:request_queue_time_seconds of "
                   "the prefill server) is absent, and every bound removes it."]
+    return "\n".join(L + _store_md(led)) + "\n"
+
+
+def _store_md(led: dict) -> list[str]:
+    """The ledger's Store lines ([] when it read no usable over planned)."""
     st = led.get("store") or {}
-    if st.get("usable_over_plan") is not None:
-        L += ["", f"Store: usable {st['usable_gib']:,.0f} of {st['planned_gib']:,.0f} GiB planned ({st['usable_over_plan']:.3f}); "
-              + (f"cause: {st['cause']}" if st.get("measured") else "cause not measured: the run dir has no Store start logs")]
-        L += [f"- {c['file']} NUMA {c['numa']}: " + (f"owners x{c['factor']:.3f} = {c['owners_gib']:,} of "
-                                                       f"{c['owners_planned_gib']:,} GiB; " if c["factor"] is not None else "")
-              + c["why"] for c in st.get("shrunk_numa") or []]
-    return "\n".join(L) + "\n"
+    if st.get("usable_over_plan") is None:
+        return []
+    return ["", f"Store: usable {st['usable_gib']:,.0f} of {st['planned_gib']:,.0f} GiB planned ({st['usable_over_plan']:.3f}); "
+            + (f"cause: {st['cause']}" if st.get("measured") else "cause not measured: the run dir has no Store start logs")] + [
+        f"- {c['file']} NUMA {c['numa']}: " + (f"owners x{c['factor']:.3f} = {c['owners_gib']:,} of "
+                                               f"{c['owners_planned_gib']:,} GiB; " if c["factor"] is not None else "")
+        + c["why"] for c in st.get("shrunk_numa") or []]
 
 
 def main(argv: list[str] | None = None) -> int:

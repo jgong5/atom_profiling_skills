@@ -152,4 +152,7 @@ ENGINE_TRACKS: tuple[EngineTrack, ...] = (
     # a Store master
     T("store", "{target} allocated GiB", "GiB", "gauge", "master_allocated_bytes", scale=1 / 2**30),
     T("store", "{target} evicted GiB/s", "GiB/s", "rate", "master_evicted_size_bytes", scale=1 / 2**30),
+    # the objects the Store writes: key count change plus evicted keys (the master counts batches, not objects, put)
+    T("store", "{target} keys", "keys", "gauge", "master_key_count"),
+    T("store", "{target} evicted keys/s", "1/s", "rate", "master_evicted_key_count"),
 )

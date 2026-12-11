@@ -358,9 +358,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--include", action="append", default=[], help="PerfettoSQL module, e.g. atom.pp")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_query)
-    p = sub.add_parser("compare", help="what moved between two traces (atom_metrics joined on metric + scope); 3+: a wide table")
-    p.add_argument("traces", nargs="+", help="two traces (A B), or more for a wide table vs the first")
-    p.add_argument("--label-a", help="name of A in the output (default: its file stem)")
+    p = sub.add_parser("compare", help="what moved between two traces or L1 run directories (atom_metrics joined on "
+                                       "metric + scope); 3+: a wide table")
+    p.add_argument("traces", nargs="+", help="two traces or L1 run directories (A B), or more for a wide table vs the "
+                                             "first; a run directory without a host view is skipped")
+    p.add_argument("--label-a", help="name of A in the output (default: its file stem or directory name)")
     p.add_argument("--label-b", help="name of B")
     p.add_argument("--labels", help="comma-separated names, one per trace")
     p.add_argument("--min-rel", type=float, default=0.03, help="smallest relative change shown (default 0.03)")

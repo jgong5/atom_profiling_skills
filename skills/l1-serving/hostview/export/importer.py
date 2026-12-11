@@ -57,6 +57,7 @@ import itertools
 import json
 import re
 import shlex
+import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,6 +85,10 @@ _PP_STAGE = ("atom:pp_stage_seconds_total", "atom:pp_stage_steps_total")  # the 
 _FORWARD_STEPS = next(t for t in ENGINE_TRACKS if t.coverage == "forward-steps")  # its stand-in names its source
 _PASS = re.compile(r"Scheduled prefill batch: \d+ reqs, (\d+) new tokens")
 _LOOKUPS = re.compile(r"\[OFFLOAD-LOOKUP-STATS\] lookups=(\d+) uneven_lookups=(\d+) stranded_objects=(\d+)")
+# Mooncake's flags (gflags: '--' or '-', '=' or a space) and their defaults; a size is bytes or a number with a unit
+MC_SEGMENT, MC_MASTER, MC_METRICS_PORT, MC_PORT = "4 GB", "127.0.0.1:50051", 9003, 50051
+_MC_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])B)?", re.I)
+_MC_UNIT = re.compile(r"(?<=\d)\s+(?=[KMGT]B(?:\s|$))", re.I)  # '4 GB': one argv item, two words in procinfo
 KFD_EVICTED = thresholds()["kfd_evicted_share"]  # the verdict's V1: a GPU process evicted over this share of the window
 KFD_TICK_GAP_S = 45.0  # tick lines further apart: the sampler stopped between them (it writes one every 30 s)
 SMALL_PASS_SHORT = 64  # new tokens: a pass more than this short of the token budget left it unfilled
@@ -1169,6 +1174,7 @@ class RunImporter:
                 self._emit_rows("store", up, sc[k], target=k)
         self._engine_coverage(sc)
         self._store_lookups(P)
+        self._store_capacity(sc)
 
     def _engine_coverage(self, sc) -> None:
         """Per scrape target: its rounds (M-SCR when it was down in every one), each engine family its role exports
@@ -1371,6 +1377,83 @@ class RunImporter:
         self.sources["store lookups"] = (f"{len(inside)} [OFFLOAD-LOOKUP-STATS] lines in the window; " + (
             f"peak {args['stranded_objects']:,} stranded objects/min" if peak is not None else args["status"]))
         self.cov[f"store lookups {server}"] = "present" if peak is not None else args["status"]
+
+    def _store_capacity(self, sc) -> None:
+        """V3's input, one atom.store_capacity instant at the window end when the recording has a Mooncake master
+        target or an owner (a mooncake_client procinfo row). A pool is a master target, joined to its mooncake_master
+        by its node's host and --metrics_port; its owners point --master_server_address at the master's --rpc_port.
+        Per pool: the owners' --global_segment_size (Mooncake's 4 GB when absent), the master's
+        master_total_capacity_bytes (its minimum over the window: it reads 0 before the owners mount) and
+        master_mount_segment_failures_total. ``status`` names a missing input in place of the plan."""
+        def opt(argv: list[str], name: str, default):
+            name = name.replace("_", "-")  # as launchfacts reads a flag
+            v = launchfacts.option(argv, (f"--{name}", f"-{name}"))
+            return default if v is None else v
+
+        procs = [(h, p.pid, _MC_UNIT.sub("", p.cmdline).split(), match_title(p.cmdline).get("role"))
+                 for h, ns in self.host_nodes.items() for p in self._procinfo(ns[0]).values()]
+        owners = [x for x in procs if x[3] == "store_client"]
+        targets = sorted(k for k, t in self.tg.items() if t.kind in ("store", "mooncake"))
+        if not owners and not targets:
+            return
+        hosts, miss, pools = {n.idx: n.host for n in self.nodes}, [], []
+        for k in targets:
+            url = urllib.parse.urlsplit(self.tg[k].url)
+            host = hosts.get(self.tg[k].node) or (url.hostname if url.hostname in self.host_nodes else None)
+            m = next((argv for h, _pid, argv, role in procs if role == "store_master" and h == host
+                      and str(opt(argv, "metrics_port", MC_METRICS_PORT)) == str(url.port)), None)
+            if m is None:
+                miss.append(f"master target {k} joins no recorded mooncake_master (on {host or 'no recorded host'} "
+                            f"with --metrics_port {url.port})")
+                continue
+            win = [x for t, x in sc.get(k, ()) if self.win[0] <= t <= self.win[1]]
+            cap = [x["master_total_capacity_bytes"] for x in win if "master_total_capacity_bytes" in x]
+            rpc = opt(m, "rpc_port", "0")  # 0: --port
+            rpc = opt(m, "port", MC_PORT) if rpc == "0" else rpc
+            pools.append({"target": k, "rpc": rpc, "planned_gib": 0.0,
+                          "mounted_gib": min(cap) / 2**30 if cap else None,
+                          "mount_failures": next((x["master_mount_segment_failures_total"] for x in reversed(win)
+                                                  if "master_mount_segment_failures_total" in x), None)})
+            if not cap:
+                miss.append(f"no master_total_capacity_bytes of {k} in the window")
+        planned, default, owned = 0.0, 0, set()
+        for h, pid, argv, _role in owners:
+            port = opt(argv, "master_server_address", MC_MASTER).rpartition(":")[2]
+            mine = [p for p in pools if str(p["rpc"]) == port]
+            owned.update(p["target"] for p in mine)
+            if len(mine) > 1:
+                miss.append(f"mooncake_client {pid} on {h} matches pools {', '.join(p['target'] for p in mine)}")
+            raw = opt(argv, "global_segment_size", None)
+            default += raw is None
+            size = _MC_SIZE.fullmatch(MC_SEGMENT if raw is None else raw)
+            if size is None or not float(size[1]):
+                miss.append(f"mooncake_client {pid} on {h}: --global_segment_size {raw!r} is not a size")
+                continue
+            gib = float(size[1]) * 1024 ** "BKMGT".index((size[2] or "B").upper()) / 2**30
+            for p in mine:
+                p["planned_gib"] += gib
+            planned += gib
+        if not owners:
+            miss.append("no mooncake_client command line in the node sampler's procinfo")
+        else:
+            miss += [f"no mooncake_client command line points at {p['target']}" for p in pools if p["target"] not in owned]
+        args: dict = {"source": "owners' --global_segment_size (procinfo" + (f"; Mooncake's {MC_SEGMENT} default for "
+                      f"{default}" if default else "") + "), masters' master_total_capacity_bytes (window minimum)"}
+        for i, p in enumerate(pools):
+            args.update({f"pool{i}_{x}": p[x] for x in ("target", "planned_gib", "mounted_gib", "mount_failures")
+                         if p[x] is not None})
+        if miss:
+            args["status"] = f"not measured: Store plan ({'; '.join(miss)})"
+        elif not pools:  # owners, no master target: the plan without what mounted
+            args["planned_gib"] = planned
+        else:
+            lim = min(pools, key=lambda p: p["mounted_gib"] / p["planned_gib"])
+            planned = sum(p["planned_gib"] for p in pools)  # an owner of no recorded master is not in the plan
+            args.update(planned_gib=planned, have_gib=sum(p["mounted_gib"] for p in pools),
+                        usable_gib=planned * lim["mounted_gib"] / lim["planned_gib"], limiting_pool=lim["target"],
+                        limiting_pool_gib=lim["mounted_gib"], limiting_pool_planned_gib=lim["planned_gib"])
+        self.w.instant(self.w.track(self.run_up, "store capacity"), _ns(self.win[1]), "atom.store_capacity", args)
+        self.sources["store capacity"] = args.get("status") or f"{len(owners)} owners, {len(pools)} pools"
 
     @classmethod
     def _decode_steps(cls, s) -> tuple:

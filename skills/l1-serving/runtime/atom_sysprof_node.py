@@ -29,8 +29,9 @@ the router and the client need the host's pid namespace. It reads /proc and /sys
                       >= 1% of a core or >= 1 ms/s run-queue wait (runq: ms per second of the tick, summed over
                       the threads, and the worst thread's); thread schedstat for watched processes and those
                       on >= 5% of a core
-  procinfo-<host>.csv epoch,pid,ppid,uid,start_ticks,comm,cgroup,cmdline: a process a stream names, again when
-                      its comm changes; the full command line for watched processes, else the program name
+  procinfo-<host>.csv epoch,pid,ppid,uid,start_ticks,comm,cgroup,cmdline: a process a stream names and every
+                      watched process, again when its comm changes; the full command line for watched
+                      processes, else the program name
   sampler-<host>.json the sampler: user, pid namespace, NIC counter sources, CPU per tick, max RSS, rows,
                       the first error of each stream; rewritten every 30 s and at the end
   gpuclk-/gpumap-<host>.csv  gpuclk_sampler.py's (its docstring), unless --no-gpuclk
@@ -83,7 +84,7 @@ HEADERS = {
     "sched": "epoch,pid,comm,cpu_pct,runq_ms,runq_max_ms,threads,last_cpu,rss_gib",
     "procinfo": "epoch,pid,ppid,uid,start_ticks,comm,cgroup,cmdline",
 }
-DEFAULT_WATCH = r"atom\.entrypoints|atomesh|aiperf"
+DEFAULT_WATCH = r"atom\.entrypoints|atomesh|aiperf|mooncake_master|mooncake_client"
 KFD_TICK_S = 30.0
 VRAM_STEP_MIB, VRAM_EVERY_S = 64, 30.0
 STATUS_EVERY_S = 30.0
@@ -350,8 +351,8 @@ class Sampler:
         pct = (ticks - prev[1]) / CLK_TCK / dt * 100 if dt > 0 else 0.0
         if pct >= BUSY_PCT:
             busy.add(key)
-        waits = []
-        if key in self.busy or self.watched(key, comm):
+        waits, watched = [], self.watched(key, comm)
+        if key in self.busy or watched:
             tasks = f"{self.proc}/{name}/task"
             for tid in os.listdir(tasks):
                 ns = read(f"{tasks}/{tid}/schedstat").split()
@@ -361,9 +362,11 @@ class Sampler:
                     if k in self.runq and dt > 0:
                         waits.append(max(0, runq[k] - self.runq[k]) / 1e6 / dt)
         q, qmax = sum(waits), max(waits, default=0.0)
-        if pct >= ROW_PCT or q >= ROW_RUNQ_MS:
+        shown = pct >= ROW_PCT or q >= ROW_RUNQ_MS
+        if shown:
             vals = (f"{pct:.1f}", f"{q:.1f}", f"{qmax:.1f}", threads, cpu, f"{rss * PAGE / GIB:.2f}")
             self.row("sched", f"{t:.3f}", key[0], text(comm), *vals)
+        if shown or watched:  # an idle watched process too: a Store owner's command line holds its plan
             self.note(t, key[0], st)
 
     def note(self, t: float, pid: int, st: tuple | None = None) -> None:
