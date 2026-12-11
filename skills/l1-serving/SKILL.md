@@ -75,9 +75,9 @@ on Python 3.12 (`tomllib`). `<cache>` is `/workspace/.cache/atom-profiling`.
 |---|---|---|---|
 | `perfetto` 0.59.1 | the analysis | `$HV init` prints `analysis: perfetto` | `pip install --target <cache>/perfetto/0.59.1 perfetto==0.59.1` (an `install` intrusion); `<perfetto dir>` is that target |
 | `trace_processor_shell` v59.1 | the analysis | `$HV init` prints `analysis: trace_processor` (`ATOM_SYSPROF_TP_BIN` names an executable) | `PYTHONPATH=<cache>/perfetto/0.59.1 python3 -c "from perfetto.prebuilts.manifests.trace_processor_shell import TRACE_PROCESSOR_SHELL_MANIFEST as M; from perfetto.prebuilts.perfetto_prebuilts import get_perfetto_prebuilt as g; print(g(M))"` downloads the SHA-pinned binary and prints its path (a `download` intrusion); set `ATOM_SYSPROF_TP_BIN` to it |
-| Python >= 3.10 | the runtime on each host | the recording's pre-check: `host <h> Python` | `[[host]] python = "<path>"` |
+| Python >= 3.10 | the runtime on each host | the recording's pre-check: `host <h> Python` | `[[host]] python = "<path>"`, or `[record] node_telemetry = "container"` |
 | Python 3.12 | span mode: a server below it records no spans | the pre-check: `<server> Python` | relaunch the server on 3.12, or record it without spans |
-| austin 4.x (optional, GPL, the user's; never vendored) | stack samples; without it the card reads `not measured: no stack samples` | the pre-check: `austin on <node>` | the user's; `[record] austin = "<path in the server's namespace>"`; a container needs `--cap-add SYS_PTRACE` |
+| austin 4.x (optional, GPL, the user's; never vendored) | stack samples; without it the card reads `not measured: no stack samples` | the pre-check: `austin on <node>` (`austin -V` in the server's namespace, ptrace permission from CapEff and yama, no attach) | the user's, e.g. `pip install --target <cache>/austin/4.1.0 austin-dist==4.1.0` inside the server's image (the 4.1.0 binary needs glibc >= 2.38); `[record] austin = "<cache>/austin/4.1.0/bin/austin"`; a container needs `--cap-add SYS_PTRACE` |
 
 austin samples only the processes the hook armed, so it runs in span mode
 only: its cost on the default host view is not measured yet.
@@ -88,9 +88,11 @@ only: its cost on the default host view is not measured yet.
    as the conventions say (`l1-<UTC stamp>` by default). Past run: go to
    step 7.
 2. **Spec.** `$HV init --discover <host>[=<exec words>] ... -o spec.toml`
-   drafts a spec from the servers found on this host (a host named with an
-   exec prefix is searched by the recording's pre-check, after the
-   consent); `$HV init --observe -o spec.toml` drafts one to fill by hand.
+   drafts a spec from the servers found on this host, by their `ATOM::`
+   process titles or the server argv (port, role, log on fd 1); a host
+   named with an exec prefix is searched by the recording's pre-check,
+   after the consent. `$HV init --observe -o spec.toml` drafts one to fill
+   by hand.
    Either runs nothing remote and prints the analysis rows of the Setup
    table. Edit it (`<recipes>`, Spec): a `[[host]]` and `[[node]]` per
    host and container with their exec prefixes, a `[[server]]` per server;
@@ -99,19 +101,22 @@ only: its cost on the default host view is not measured yet.
    it; under a Mooncake Store, `[record] mooncake = true` and the master as
    a `[[service]]` of kind `mooncake` with its `/metrics` URL, which feeds
    the Store criteria V3 and V4. `$HV plan spec.toml` prints what the
-   recording starts.
+   recording starts; it exits 3 until the gate is satisfied.
 3. **Consent, once.** Show the plan and ask before anything runs: each
    host and what runs there (the runtime install into the run directory,
    the node sampler, the scraper, the collectors over the phase, austin
    when configured) and the perfetto and trace_processor installs the
-   Setup table marks missing. On consent install them. Declined: L1 runs
-   as a past run once the user's load is done, with the report-data the
-   user has.
+   Setup table marks missing. When the task already authorised the
+   recording, do not ask: record that authority in the spec (`[gate]
+   confirm = "given"`, `authority = "<the task text>"`). With consent or
+   that authority, make the installs. Declined: L1 runs as a past run once the user's load is done, with
+   the report-data the user has.
 4. **Span mode (optional).** Spans and engine tracepoints need the
    servers started with the hook: `$HV env --node <node> --spans-root
    <dir>` prints the environment (`<recipes>`, Hook environment). The user
    restarts the servers with it; L1 never does. Recording stops only by
-   relaunching without it: drains have no size cap.
+   relaunching without it: drains have no size cap. Watch the disk rows
+   the recording's pre-check prints.
 5. **Record.** Start, in the background, with its output in a log:
    `$HV record <run_dir> --spec spec.toml --aiperf-dir <dir> --confirm`.
    It installs the runtime, runs the pre-check (a refused row stops it
@@ -257,8 +262,8 @@ AIPerf, the router, the server logs, the decode views (decode steps from
 `atom:decode_batch_size_count{dp_rank="0"}`, labelled a stand-in for
 `atom:forward_steps_total`), sessions and the PP head. ROCm/ATOM#4348 (open)
 adds the engine tracepoints (span mode): the per-request TTFT chain, the
-decode prefix hit per request, the exact P->D send queue and write, the PP
-pass. ROCm/ATOM#4369 (open) adds the producer stage metrics, the P/D send
+decode prefix hit per request, the exact P->D send queue and write (also for
+the runner's sends, which have no queue span), the PP pass. ROCm/ATOM#4369 (open) adds the producer stage metrics, the P/D send
 phases, the hand-off hold's legs, the admission gates and the engine GC
 pauses. Without them each row reads `not measured: needs ...` with the
 missing input, never a 0 or a pass. Two run settings, not ATOM changes:
@@ -277,8 +282,9 @@ and runs after the recording. The table is `<recipes>`, Cost.
 ## Rules
 
 - Never stop, restart or signal a server; never measure on a node that
-  runs someone else's benchmark. Analyse after the recording, on a host
-  with spare cores.
+  runs someone else's benchmark. The hook and the observers are light; the
+  export and the card are not: analyse after the recording, on a host with
+  spare cores and no ATOM server.
 - A number from a trace whose export log reports problems is not a result.
 - Do not edit `<skill-dir>/runtime/` or `hostview/` between the recording
   and its analysis: the recording runs its own copy of the runtime, and
