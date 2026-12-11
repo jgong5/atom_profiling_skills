@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "skills" / "l1-serving"), str(ROOT / "shared")]
+sys.path[:0] = [str(ROOT / "skills" / "l1-serving" / "runtime"), str(ROOT / "skills" / "l1-serving"), str(ROOT / "shared")]
 
 
 @pytest.fixture

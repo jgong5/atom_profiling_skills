@@ -33,6 +33,7 @@ sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview"), str(ROO
 from atomprof import findings_block, read_findings, redact_env  # noqa: E402
 from hostview.analyze import REPORT  # noqa: E402
 from hostview.coverage import STATUSES  # noqa: E402
+from hostview.runsrc import SkillRun  # noqa: E402
 from l1_timeline import panel_series  # noqa: E402
 from overview import LAYERS, STRINGS, host_summary, same_analysis  # noqa: E402
 
@@ -118,7 +119,7 @@ def check_host(run, b):
     run.file(h["card"], "host.card")
     run.file(h["verdict"]["path"], "host.verdict.path")
     try:
-        recorded = [i for i in json.loads((run.dir / "host" / "run.json").read_text()).get("intrusions") or []
+        recorded = [i for i in SkillRun(run.dir / "host").manifest.get("intrusions") or []
                     if i.get("kind") == "collection"]
     except (OSError, ValueError, AttributeError) as e:
         run.fail(f"host/run.json: not read: {e}")
