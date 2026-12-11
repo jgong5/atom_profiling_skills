@@ -227,6 +227,9 @@ class Proc:
             return None
 
 
+OWN = Proc(Path("/proc"))  # the processes this agent starts, tracked in its own namespace whatever --proc observes
+
+
 def brief(st: dict, P: Proc) -> dict:
     return {"pid": st["pid"], "comm": st["comm"], "title": title(P.cmdline(st["pid"])), "pgid": st["pgid"],
             "sid": st["sid"], "state": st["state"]}
@@ -911,7 +914,7 @@ def clear_stop_file(stop_file: Path) -> None:
 
 
 def cmd_observers_start(a) -> dict:
-    P = Proc(a.proc)
+    P = OWN
     rec_path = observers_path(a)
     rec = load(rec_path) or {}
     plan = [o for o in OBSERVERS if o.scope in ("host", "load") and getattr(a, o.option)]
@@ -950,7 +953,7 @@ def touch(path: Path) -> str | None:
 
 
 def cmd_observers_stop(a) -> dict:
-    P = Proc(a.proc)
+    P = OWN
     rec = load(observers_path(a)) or {}
     out, ok = {}, True
     for kind in [o.name for o in reversed(OBSERVERS) if o.scope in ("host", "load")]:
@@ -997,7 +1000,7 @@ def snapshot_live(d: dict | None, watch: dict, path: str, t0: float, stale: floa
 
 
 def cmd_collect_start(a) -> dict:
-    P = Proc(a.proc)
+    P = OWN
     col, aus = OBSERVER["collector"], OBSERVER["austin"]
     nd = node_dir(a)
     nd.mkdir(parents=True, exist_ok=True)
@@ -1039,7 +1042,7 @@ def cmd_collect_start(a) -> dict:
 
 
 def cmd_collect_stop(a) -> dict:
-    P = Proc(a.proc)
+    P = OWN
     nd = node_dir(a)
     rec = load(collect_path(a))
     mine = rec if rec and ours(rec, P) else None
@@ -1160,7 +1163,7 @@ def cmd_log_slice(a) -> dict:
 
 
 def cmd_status(a) -> dict:
-    P = Proc(a.proc)
+    P = OWN
     rows = []
     for f in sorted((a.run / "agent").glob("*.json")):
         rec, (kind, _, name) = load(f) or {}, f.stem.partition("-")

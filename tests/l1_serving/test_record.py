@@ -29,9 +29,9 @@ def test_record_in_the_background_writes_the_host_layout(tmp_path):
     slog = tmp_path / "srv.log"
     srv = hf.start_server(hf.atom_tree(tmp_path / "atomtree"), port, slog)
     run, adir = tmp_path / "run", tmp_path / "run" / "inputs" / "aiperf"
-    d = hf.fast(t, gate={"confirm": "ask"}, nodes=[{"name": "N0", "host": "A"}],
-                hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=SKEW_US * 1000),
-                        "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}],
+    fake = hf.roots(tmp_path / "host", srv)
+    d = hf.fast(t, gate={"confirm": "ask"}, nodes=[{"name": "N0", "host": "A", **fake}],
+                hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=SKEW_US * 1000), **fake}],
                 servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}", "log": str(slog)}])
     spec = hf.write(tmp_path / "spec.toml", d)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH")])))

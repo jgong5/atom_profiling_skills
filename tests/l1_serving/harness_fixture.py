@@ -5,7 +5,8 @@
 """Fakes for the harness tests (generic, synthetic): an ATOM tree whose ``atom.entrypoints.openai_server`` is a tiny
 HTTP server (/health, /v1/models, /v1/completions, /v1/chat/completions, /metrics; ``[atom HH:MM:SS]`` log lines;
 children titled ATOM::), an AIPerf that writes a valid artifact dir over a few seconds, an ssh stand-in that shifts
-the stamp loop by a known skew, and a sysfs tree with two GPUs, so no test reads this host's."""
+the stamp loop by a known skew, a sysfs tree with two GPUs, and a procfs holding only the test's own processes, so
+no test reads this host's."""
 
 import os
 import socket
@@ -309,3 +310,21 @@ def fake_gpus(root: Path) -> Path:
         (node / "gpu_id").write_text(f"{gid}\n")
         (node / "properties").write_text(f"cpu_cores_count 0\ndomain 0\nlocation_id {loc}\nunique_id {uid}\n")
     return sysfs
+
+
+def proc_view(root: Path, *procs) -> Path:
+    """A procfs holding only the trees of the given processes (links to their /proc entries) and self, so an agent or
+    a sampler reading it sees no other process of this host."""
+    root.mkdir(parents=True)
+    os.symlink("/proc/self", root / "self")
+    todo = [p.pid for p in procs]
+    while todo:
+        pid = todo.pop()
+        os.symlink(f"/proc/{pid}", root / str(pid))
+        todo += map(int, Path(f"/proc/{pid}/task/{pid}/children").read_text().split())
+    return root
+
+
+def roots(root: Path, *procs) -> dict:
+    """A host's or node's spec keys: a procfs of the given processes' trees and the two-GPU sysfs."""
+    return {"procfs": str(proc_view(root / "proc", *procs)), "sysfs": str(fake_gpus(root))}

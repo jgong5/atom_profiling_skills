@@ -146,7 +146,9 @@ def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.T
     return th, rc
 
 
-def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
+def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin, monkeypatch):
+    from hostview.harness import transport
+
     t, tree, runs = env["t"], env["tree"], env["runs"]
     hook = hook_env(H, capsys, env["tmp"] / "spans", "N0")
     assert hook["ATOM_SYSPROF_SPANS"] == "1" and hook["ATOM_SYSPROF_SPANS_DIR"] == str(env["tmp"] / "spans" / "N0")
@@ -154,12 +156,12 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
     log0, log1 = env["tmp"] / "s0.log", env["tmp"] / "s1.log"
     s0 = hf.start_server(tree, p0, log0, env=hook)
     s1 = hf.start_server(tree, p1, log1)
-    sysfs = hf.fake_gpus(env["tmp"] / "gpus")
+    fake = hf.roots(env["tmp"] / "host", s0, s1)
     try:
         # the decode views need a whole scrape interval inside AIPerf's ~1.95 s window at any scrape phase
         d = hf.fast(t, record={"scrape_interval_s": 0.5},
-                    hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), "sysfs": str(sysfs)}],
-                    nodes=[{"name": "N0", "host": "A"}],
+                    hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), **fake}],
+                    nodes=[{"name": "N0", "host": "A", **fake}],
                     servers=[{"name": "srv0", "role": "standalone", "url": f"http://127.0.0.1:{p0}"},
                              {"name": "srv1", "role": "standalone", "url": f"http://127.0.0.1:{p1}",
                               "log_exec": ["cat", str(log1)]}],
@@ -168,6 +170,7 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
         assert H.cli.main(["plan", str(spec)]) == 0  # confirm = given: no gate exit
         assert "gate: confirmed by the task" in capsys.readouterr().out
         init = env["tmp"] / "init.toml"
+        monkeypatch.setattr(H.cli, "Where", lambda *a: transport.Where(*a, **fake))
         assert H.cli.main(["init", "--discover", "local", "-o", str(init)]) == 0
         assert "analysis: perfetto" in capsys.readouterr().out
         drafted = {x["url"]: x for x in tomllib.loads(init.read_text())["server"]}
@@ -262,10 +265,11 @@ def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path)
     far = tmp_path / "far"  # holds the place's recordings: this one goes to far/r
     (far / "host/nodes/N0").mkdir(parents=True)
     (far / "host/nodes/N0/old.txt").write_text("an earlier recording's\n")
+    fake = hf.roots(tmp_path / "host", srv)
     try:
         d = hf.fast(t, run={"shared_fs": False},
-                    hosts=[{"name": "A", "exec": hf.ssh(t), "run_dir": str(far),
-                            "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}], nodes=[{"name": "N0", "host": "A"}],
+                    hosts=[{"name": "A", "exec": hf.ssh(t), "run_dir": str(far), **fake}],
+                    nodes=[{"name": "N0", "host": "A", **fake}],
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
@@ -332,8 +336,8 @@ def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsy
     srv = hf.start_server(env["tree"], port, tmp_path / "srv.log",
                           kv=json.dumps({"kv_connector": "mooncake", "kv_role": "kv_consumer"}))
     try:
-        gpus = str(hf.fake_gpus(tmp_path / "gpus"))
-        d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], "sysfs": gpus}],
+        fake = hf.roots(tmp_path / "host", srv)
+        d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], **fake}], nodes=[{"name": "A", "host": "A", **fake}],
                     servers=[{"name": "p", "role": "prefill", "url": f"http://127.0.0.1:{port}"}])
         assert H.cli.main(["record", str(env["runs"] / "r"), "--spec", str(hf.write(tmp_path / "c.toml", d))]) == 1
         assert "[REFUSED] p role: spec prefill, argv decode: refused" in capsys.readouterr().out
@@ -345,7 +349,8 @@ def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsy
 
 def test_stop_tears_a_recording_down(H, env, tmp_path):
     runs = env["runs"]
-    d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], "sysfs": str(hf.fake_gpus(tmp_path / "gpus"))}],
+    fake = hf.roots(tmp_path / "host")  # no server: the procfs holds only self
+    d = hf.fast(env["t"], hosts=[{"name": "A", "exec": [], **fake}], nodes=[{"name": "A", "host": "A", **fake}],
                 record={"scrape": False})  # no server to scrape
     spec = hf.write(tmp_path / "d.toml", d)
     e = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH")])))

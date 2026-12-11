@@ -412,11 +412,12 @@ def test_the_spec_sysfs_and_procfs_reach_the_node_sampler(tmp_path, fake):
     tel = dr.root / "telemetry"
     started = json.loads((dr.root / "agent" / "observers-h1.json").read_text())["node"]
     try:
-        time.sleep(2.5)
-        Path(started["stop_file"]).touch()  # observers-stop would look for its pid in the fake procfs
         end = time.monotonic() + 30
-        while json.loads((tel / "sampler-h1.json").read_text())["status"] == "running" and time.monotonic() < end:
+        while not all((tel / f"{k}-h1.csv").exists() and rows(tel, k) for k in ("procinfo", "gpuclk")):
+            assert time.monotonic() < end, "no procinfo and gpuclk rows within 30 s"
             time.sleep(0.2)
+        stop = dr.hosts["h1"].call("observers-stop", {"host": "h1", "timeout": 30})["observers"]["node"]
+        assert (stop["stopped"], stop["how"]) == (True, "stop file")
         st = json.loads((tel / "sampler-h1.json").read_text())
         assert (st["status"], st["proc"], st["sys"]) == ("stopped", str(fake.proc), str(fake.sys))
         assert st["gpus"] == ["0000:03:00.0"] and st["errors"] == {}

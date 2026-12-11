@@ -151,6 +151,13 @@ def wait_for(cond, timeout=30.0, what="condition"):
         time.sleep(0.1)
 
 
+def roots(tmp_path) -> tuple:
+    """--proc and --sys: empty trees under tmp_path, so no command reads this host's."""
+    for d in ("fakeproc", "fakesys"):
+        (tmp_path / d).mkdir(exist_ok=True)
+    return ("--proc", tmp_path / "fakeproc", "--sys", tmp_path / "fakesys")
+
+
 def alive(pid) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
@@ -183,7 +190,7 @@ def test_install_through_ssh_then_docker_without_shell_or_shared_fs(tmp_path, pr
     for p in sorted(RUNTIME.glob("*.py")):
         atomprof.install_file(prefixes(), p, far / "runtime" / p.name, python=PY)
         assert (far / "runtime" / p.name).read_bytes() == p.read_bytes()
-    facts = call("--sys", tmp_path / "nosys", "host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
+    facts = call(*roots(tmp_path), "host-facts", "--name", "A", prefix=prefixes(), agent_path=dest)
     assert (facts["name"], facts["python"].count(".")) == ("A", 2) and facts["clk_tck"] > 0
     assert facts["gpus"] == []  # listed from --sys, not this host's /sys
     assert isinstance(facts["clock"]["tm_gmtoff"], int) and facts["pid_ns"] in ("host", "container", "unknown")
@@ -459,27 +466,28 @@ def test_the_hook_keeps_the_skill_src_for_sp_itself(tmp_path):
 def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path, monkeypatch, capsys):
     run = tmp_path / "run"
     nd = run / "nodes/D0"
-    out = call("collect-start", "--node", "D0", "--duration", "120", "--stop-timeout", "5", run=run)
+    fake = roots(tmp_path)
+    out = call(*fake, "collect-start", "--node", "D0", "--duration", "120", "--stop-timeout", "5", run=run)
     try:
         assert (out["austin"], out["stop_file"]) == ({"status": "not configured", "text": (
             "not measured: no stack samples (austin not configured)")}, str(nd / "STOP"))
-        assert "already runs" in call("collect-start", "--node", "D0", run=run)["error"]
+        assert "already runs" in call(*fake, "collect-start", "--node", "D0", run=run)["error"]
         wait_for(lambda: (nd / "collector.json").exists(), what="collector.json")
-        stop = call("collect-stop", "--node", "D0", "--timeout", "30", run=run)
+        stop = call(*fake, "collect-stop", "--node", "D0", "--timeout", "30", run=run)
         assert (stop["how"], stop["status"], stop["live"]) == (["STOP"], "stopped", False)
         assert (nd / "collect.log").exists()
     finally:
         if alive(out["pid"]):
             os.kill(out["pid"], signal.SIGKILL)
-    out = call("collect-start", "--node", "D0", "--duration", "120", "--stop-timeout", "5", run=run)
+    out = call(*fake, "collect-start", "--node", "D0", "--duration", "120", "--stop-timeout", "5", run=run)
     try:  # a STOP this identity cannot write (another one's dir): SIGTERM to the recorded pid instead
         monkeypatch.setattr(agent, "touch", lambda path: "Permission denied")
-        assert agent.main(["--run", str(run), "collect-stop", "--node", "D0", "--timeout", "30"]) == 0
+        assert agent.main(["--run", str(run), *map(str, fake), "collect-stop", "--node", "D0", "--timeout", "30"]) == 0
         stop = json.loads(capsys.readouterr().out)
         assert (stop["how"], stop["status"], stop["live"]) == (["STOP not written (Permission denied)", "SIGTERM"],
                                                                "stopped", False)
         (nd / "STOP").mkdir()
-        assert "cannot remove the last" in call("collect-start", "--node", "D0", run=run)["error"]
+        assert "cannot remove the last" in call(*fake, "collect-start", "--node", "D0", run=run)["error"]
     finally:
         if alive(out["pid"]):
             os.kill(out["pid"], signal.SIGKILL)
@@ -503,27 +511,32 @@ def test_collector_liveness_reads_snapshot_epoch_never_mtime(tmp_path):
 
 def test_observers_start_says_when_one_exits_at_once(tmp_path):
     run = tmp_path / "run"
-    out = call("--json-stdin", "observers-start", run=run, stdin=json.dumps(
+    out = call(*roots(tmp_path), "--json-stdin", "observers-start", run=run, stdin=json.dumps(
         {"host": "hb", "node_sampler": True, "no_gpuclk": True, "watch": "(", "settle": 5}).encode())
     assert out["ok"] is False and out["started"]["node"]["exited"] == 2
     assert out["error"].startswith("the node observer exited at once with 2 (log ") and "--watch" in out["error"]
-    assert call("collect-start", "--node", "D9", "--rates", "nonsense", "--settle", "5", run=run)["error"].startswith(
+    assert call(*roots(tmp_path), "collect-start", "--node", "D9", "--rates", "nonsense", "--settle", "5",
+                run=run)["error"].startswith(
         "the collector exited at once with ")
 
 
 def test_observers_start_once_and_stop_on_their_stop_files(tmp_path, toy_server):
     run = tmp_path / "run"
     tel = run / "telemetry"
-    out = call("--sys", tmp_path / "nosys", "observers-start", "--host", "ha", "--node-sampler", "--no-gpuclk",
-               "--scrape", "--target", f"e0={toy_server}", "--interval", "1", run=run)  # no GPU of this host read
+    fake = roots(tmp_path)  # no process or GPU of this host read
+    out = call(*fake, "observers-start", "--host", "ha", "--node-sampler", "--no-gpuclk", "--scrape", "--target",
+               f"e0={toy_server}", "--interval", "1", run=run)
     pids = [out["started"][k]["pid"] for k in ("node", "scrape")]
     try:
-        assert "already runs" in call("observers-start", "--host", "ha", "--scrape", "--target", f"e0={toy_server}",
-                                      run=run)["error"]
+        assert "already runs" in call(*fake, "observers-start", "--host", "ha", "--scrape", "--target",
+                                      f"e0={toy_server}", run=run)["error"]
+        st = call(*fake, "status", run=run)["processes"]
+        assert {(r["what"], r["alive"]) for r in st} == {("node", True), ("scrape", True)}
         wait_for(lambda: (tel / "scrape.jsonl").exists() and (tel / "scrape.jsonl").stat().st_size, what="a scrape")
-        stop = call("observers-stop", "--host", "ha", "--timeout", "60", run=run)
+        stop = call(*fake, "observers-stop", "--host", "ha", "--timeout", "60", run=run)
         assert {k: (v["stopped"], v["how"]) for k, v in stop["observers"].items() if k != "sampler"} == {
             "node": (True, "stop file"), "scrape": (True, "stop file")}
+        assert not [pid for pid in pids if alive(pid)]
         rows = [json.loads(x) for x in gzip.decompress((tel / "scrape.jsonl.gz").read_bytes()).splitlines()]
         assert rows and rows[0]["target"] == "e0" and "atom:requests_total" in rows[0]["m"]
         assert (tel / "sampler-ha.json").exists() and (tel / "node-ha.log").exists()

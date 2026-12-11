@@ -6,8 +6,9 @@
 fake AIPerf, `hostview init`, `record` in the background, `l1_report.py`, `hostview analyze`, `l1_timeline.py`, the
 findings block, `accept.py l1`, and on the default run the overview and `accept.py overview`. The default run has no
 Prometheus on PATH and no ATOM_SYSPROF_ name in its server's environment; the span-mode run starts its server with
-`hostview env`'s environment. Each server, its children and the recording carry this test's process-title prefix, so
-nothing else on the host is recorded; the node sampler reads a fake sysfs."""
+`hostview env`'s environment. Each server, its children and the recording carry this test's process-title prefix; the
+host and its node read a fake sysfs and a procfs holding only the server's tree, so nothing else on the host is
+recorded."""
 
 import json
 import os
@@ -220,15 +221,15 @@ def chain(tmp: Path, spans: bool) -> tuple[Path, dict, dict]:
         srv = hf.start_server(fake_tree(tmp / "atomtree"), port, slog, env=server_env)
     rec = None
     try:
+        fake = hf.roots(tmp / "host", srv)
         spec = tmp / "spec.toml"
         assert "[ok] analysis: trace_processor" in run(["-m", "hostview", "init", "--observe", "-o", spec],
                                                          env).stdout
         draft = tomllib.loads(spec.read_text())  # the user's edits: the host, its node and server, a short scrape
         hf.write(spec, {"gate": draft["gate"], "load": {**draft["load"], "aiperf": t["aiperf"], "poll_s": 0.3},
                         "record": {"scrape_interval_s": 1.0, "tail_s": 0.5, "gpuclk": False, "title_prefix": PREFIX},
-                        "hosts": [{"name": "A", "exec": hf.ssh(t, skew_ns=SKEW_US * 1000),
-                                   "sysfs": str(hf.fake_gpus(tmp / "gpus"))}],
-                        "nodes": [{"name": "N0", "host": "A"}],
+                        "hosts": [{"name": "A", "exec": hf.ssh(t, skew_ns=SKEW_US * 1000), **fake}],
+                        "nodes": [{"name": "N0", "host": "A", **fake}],
                         "servers": [{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}"}],
                         "services": [], "router": None})
         adir = rd / "inputs" / "aiperf"
