@@ -273,10 +273,10 @@ def _absent(v: Verdict, family: str) -> str:
 
 
 def _node_absent(v: Verdict, key: str | None) -> str:
-    """Why the GPU busy % of server key ``key``'s node may be absent: its GPUs' coverage status, else its host's node
-    telemetry status; '' when both are present."""
+    """Why the GPU busy % of server key ``key``'s node may be absent: its host's node telemetry status (no sampler: no
+    GPU of the host is read), else its GPUs' coverage status; '' when both are present."""
     name, host = v.node_scopes.get(_node_of(key or ""), (None, None))
-    return next((st for st in (v.coverage.get(("gpus", name)), v.coverage.get(("node telemetry", host)))
+    return next((st for st in (v.coverage.get(("node telemetry", host)), v.coverage.get(("gpus", name)))
                  if st and not st.startswith("present")), "")
 
 

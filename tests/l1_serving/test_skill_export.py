@@ -201,12 +201,17 @@ def test_a_hosts_only_node_with_kfd_vram_under_other_pids_reads_no_gpu(tmp_path,
     assert src["gpu clocks D0-a"] == "not recorded: this node's GPUs not identified"
 
 
-@pytest.mark.parametrize(("alone", "host"), [("D1", "host-b"), ("P", "host-b"), ("D1", "other-a")])
-def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone, host):
-    # ``alone`` by itself on ``host``, which runs no node sampler: its GPUs are the host's, their busy % not recorded.
-    # The other two share host-a with no KFD GPU memory and no spec gpus: their GPUs are not identified. Each node's
-    # GPU-active, device-time, producer side-work and GPU-clock notes name its own status, never another node's,
-    # also when ``host`` shares host-a's suffix (other-a: every tag ends in -a).
+@pytest.mark.parametrize(("on_b", "host", "spec"), [
+    (("D1",), "host-b", False), (("P",), "host-b", False), (("D1",), "other-a", False), (("D0",), "host-b", True),
+    (("D0", "D1"), "host-b", False), (("D0", "D1"), "host-b", True)],
+    ids=["D1-alone", "P-alone", "D1-alone-other-a", "D0-spec-alone", "D0-D1", "D0-spec-D1"])
+def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, on_b, host, spec):
+    # ``on_b`` on ``host``, which runs no node sampler, the rest on host-a, which does but lists no KFD GPU memory.
+    # Only D0 has spec gpus, and only when ``spec``. A node on ``host`` reads no GPU, whatever its GPUs' status: its
+    # notes name the missing sampler. Two nodes on host-a without spec gpus are not identified: their notes name
+    # their GPUs' status. A node alone on host-a reads every GPU of it. Each node's GPU-active, device-time, producer
+    # side-work and GPU-clock notes name its own status, never another node's, also when ``host`` shares host-a's
+    # suffix (other-a: every tag ends in -a).
     import json
 
     from hostview import analyze
@@ -216,8 +221,8 @@ def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone, host):
     run = sf.build(tmp_path / "runs", pr=True)  # pr: the stages' F is measured, so P6 reads their side work
     m = json.loads((run / "run.json").read_text())
     for n in m["nodes"]:
-        n["host"] = sf.HOST_B if n["name"] == alone else sf.HOST_A
-        if n["name"] == "D0":
+        n["host"] = sf.HOST_B if n["name"] in on_b else sf.HOST_A
+        if n["name"] == "D0" and not spec:
             n["gpus"], n["gpu_source"] = [], "host-all"
     (run / "run.json").write_text(json.dumps(m))
     for f in (run / "run.json", run / "telemetry" / "targets.json"):  # host-b renamed to ``host``
@@ -226,18 +231,27 @@ def test_a_nodes_gpu_busy_notes_name_its_own_status(tmp_path, alone, host):
     kv.write_text(kv.read_text().splitlines(keepends=True)[0])
     _notes, tracks = _export(run, tmp_path)
     cov = _coverage(tracks)
-    own = {n: cov[("node telemetry", host) if n == alone else ("gpus", n)]["status"] for n in ("P", "D0", "D1")}
-    assert own[alone] == f"not recorded: no node sampler on {host}"
-    assert all(own[n].startswith(f"not measured: GPUs of {n} not identified (2 nodes") for n in own if n != alone)
+    on_a = [n for n in ("P", "D0", "D1") if n not in on_b]
+    own = {n: cov[("node telemetry", host) if n in on_b else ("gpus", n)]["status"] for n in ("P", "D0", "D1")}
+    for n in on_b:
+        assert own[n] == f"not recorded: no node sampler on {host}"
+        gpus = cov[("gpus", n)]["status"]  # several nodes on ``host`` without spec gpus: both statuses are not present
+        assert gpus.startswith(f"not measured: GPUs of {n} not identified (2 nodes" if len(on_b) > 1 and not (
+            spec and n == "D0") else "present")
+    for n in on_a:
+        assert own[n].startswith(f"not measured: GPUs of {n} not identified (2 nodes" if len(on_a) > 1 else "present")
     assert analyze.analyze(run)["status"] == "ok"
     vj = json.loads((run.parent / "artifacts" / "host" / "verdict.json").read_text())
     crit = {(c["id"], c["scope"]): c["note"] for c in vj["criteria"]}
-    tags = {n: f"{n}-{host[-1] if n == alone else 'a'}" for n in own}
-    for n in ("D0", "D1"):
-        assert crit[("D1", tags[n])] == own[n]
-        assert f"{tags[n]} GPU busy % not measured ({own[n]})" in crit[("V2", "device time")]
-    assert crit[("P6", "all stages")] == own["P"]
-    assert all(f"{tags[n]}: {own[n]}" in crit[("S8", "nodes")] for n in own)
+    tags = {n: f"{n}-{host[-1] if n in on_b else 'a'}" for n in own}
+    absent = [n for n in own if not own[n].startswith("present")]
+    for n in absent:
+        if n == "P":
+            assert crit[("P6", "all stages")] == own["P"]
+        else:
+            assert crit[("D1", tags[n])] == own[n]
+            assert f"{tags[n]} GPU busy % not measured ({own[n]})" in crit[("V2", "device time")]
+        assert f"{tags[n]}: {own[n]}" in crit[("S8", "nodes")]
 
 
 def test_kfd_deltas_across_tick_covered_gaps(exported):
