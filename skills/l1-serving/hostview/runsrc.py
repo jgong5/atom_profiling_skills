@@ -403,8 +403,9 @@ class SkillRun:
 
     # -- coverage ------------------------------------------------------------------------------------------
     def coverage(self, point: str | None = None) -> dict[str, str]:
-        """'<family> <scope>' -> 'present' or its status text (section 4's vocabulary), for the inputs the run dir
-        alone decides; the importer adds what needs its reads (GPU sets, target rounds, engine families)."""
+        """'<family> <scope>' -> 'present' or its status text (one of the texts hostview/coverage.py lists), for the
+        inputs the run dir alone decides; the importer adds what needs its reads (GPU sets, target rounds, engine
+        families)."""
         out: dict[str, str] = {}
         if point:  # the point record's status: warm-up records alone are none
             st, d = self.point(point).get("records_status"), self.aiperf_dir(point)
