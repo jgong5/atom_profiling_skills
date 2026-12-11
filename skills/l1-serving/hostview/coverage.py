@@ -12,7 +12,9 @@ card and the verdict read them instead of a silent 0 or pass.
   M-PR    not measured: needs <metric or module> (<ATOM change>); <cause>
   M-SCR   not measured: no /metrics scrape of <target> (<scraper not run | target down N of M rounds>)
   M-NODE  not recorded: no node sampler on <host>
-  M-GPU   not measured: GPUs of <node> not identified (<n> nodes on host <h>; give gpus in the spec)
+  M-GPU   not measured: GPUs of <node> not identified (<n> nodes on host <h>; give gpus in the spec), or (KFD lists
+          GPU memory only under pids that are not <node>'s: a pid namespace mismatch, as when recorded inside a
+          container; give gpus in the spec)
   M-HOOK  not measured: <server> not launched with the sysprof hook env (or: launched with it, but no process of its
           node opened a drain file)
   M-AUS   not measured: no stack samples (austin <not configured | failed: <reason>>)

@@ -159,6 +159,45 @@ def test_a_hosts_only_node_without_spec_gpus_reads_the_gpu_its_processes_hold(tm
     assert _coverage(tracks)[("gpus", "P")]["status"] == "present (kfd: 0000:05:00.0)"
 
 
+@pytest.mark.parametrize("vram", ["other pids", "none"])
+def test_a_hosts_only_node_with_kfd_vram_under_other_pids_reads_no_gpu(tmp_path, vram):
+    # D0 alone on host-a with no spec gpus. KFD lists VRAM under pids that are not D0's (its collector saw a
+    # container's pids, KFD the host's): no GPU is D0's, and its GPU-active row is not measured. No VRAM: every GPU.
+    import json
+
+    from hostview import analyze
+    from test_parity import _need_tp
+
+    _need_tp()
+    run = sf.build(tmp_path / "runs")
+    m = json.loads((run / "run.json").read_text())
+    for n in m["nodes"]:
+        if n["name"] == "P":
+            n["host"] = sf.HOST_B
+        elif n["name"] == "D0":
+            n["gpus"], n["gpu_source"] = [], "host-all"
+    (run / "run.json").write_text(json.dumps(m))
+    kv = run / "telemetry" / f"kfdvram-{sf.HOST_A}.csv"
+    head, *rows = kv.read_text().splitlines(keepends=True)
+    kv.write_text(head + ("".join(x.replace(",", ",139", 1) for x in rows) if vram == "other pids" else ""))
+    _notes, tracks = _export(run, tmp_path)
+    busy = {k.split(" / ", 1)[1] for k in tracks if k.startswith("D0-a · node (host-a) / ") and "busy" in k}
+    status = _coverage(tracks)[("gpus", "D0")]["status"]
+    assert analyze.analyze(run)["status"] == "ok"
+    vj = json.loads((run.parent / "artifacts" / "host" / "verdict.json").read_text())
+    (active,) = [c for c in vj["criteria"] if c["id"] == "D1" and c["scope"] == "D0-a"]
+    if vram == "none":
+        assert len(busy) == len(sf.GPUS_P + sf.GPUS_D0) and status == "present (every GPU of host host-a)"
+        assert active["value"] is not None
+        return
+    assert busy == set() and status == (
+        "not measured: GPUs of D0 not identified (KFD lists GPU memory only under pids that are not D0's: a pid "
+        "namespace mismatch, as when recorded inside a container; give gpus in the spec)")
+    assert active["value"] is None and status in active["note"]
+    (src,) = _instants(tracks, "atom.sources")
+    assert src["gpu clocks D0-a"] == "not recorded: this node's GPUs not identified"
+
+
 def test_kfd_deltas_across_tick_covered_gaps(exported):
     _run, _notes, tracks = exported
     share = {k: [e for e in v if e[0] == "C"] for k, v in tracks.items() if k.endswith("kfd evicted share")

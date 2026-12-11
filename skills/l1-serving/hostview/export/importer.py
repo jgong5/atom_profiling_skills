@@ -497,9 +497,11 @@ class RunImporter:
     # -- node counters --------------------------------------------------------------
     def _node_gpus(self, n: Node) -> tuple[set[str] | None, str]:
         """n's GPUs (PCI, lower case) and how they were found: KFD (where n's processes hold >= _STAGE_GPU_MIB,
-        gpumap's PCI), else the run record's set; (None, 'unidentified')."""
+        gpumap's PCI), else the run record's set; else (None, 'pid namespace') when KFD lists such holders and none
+        is n's (n's pids are a container's, KFD's the host's), (None, 'unidentified')."""
         gm, kv = self.src.telemetry(n.host, "gpumap"), self.src.telemetry(n.host, "kfdvram")
         mine = set(self.procs.get(n.idx, {}))
+        held = False  # KFD lists a process holding VRAM
         if gm is not None and kv is not None and mine:
             with gm.open() as f:
                 pci = {r["kfd_gpu_id"]: r["gpu"].lower() for r in csv.DictReader(f) if r.get("kfd_gpu_id")}
@@ -507,13 +509,15 @@ class RunImporter:
             with kv.open() as f:
                 for r in csv.DictReader(f):
                     pid, mib = _num(r.get("pid")), _num(r.get("vram_mib"))
-                    if pid is not None and int(pid) in mine and (mib or 0) >= _STAGE_GPU_MIB and r.get("gpu_id") in pci:
-                        got.add(pci[r["gpu_id"]])
+                    if pid is not None and (mib or 0) >= _STAGE_GPU_MIB and r.get("gpu_id") in pci:
+                        held = True
+                        if int(pid) in mine:
+                            got.add(pci[r["gpu_id"]])
             if got:
                 return got, "kfd"
         if n.pci_gpus():
             return n.pci_gpus(), n.gpu_source or "spec"
-        return None, "unidentified"
+        return None, "pid namespace" if held else "unidentified"
 
     def _gpu_set(self, n: Node) -> tuple[set[str] | None, str]:
         if n.idx not in self.gpu_sets:
@@ -533,7 +537,7 @@ class RunImporter:
 
     def _node_counters(self, n: Node) -> None:
         """GPU busy, NIC and memory counters. A host's only node: the spec's GPUs, else its KFD set (_node_gpus), else
-        every GPU of the host. A host with several nodes: each node's own GPUs (_node_gpus), the NICs
+        none when KFD's VRAM holders are other pids (M-GPU), else every GPU of the host. A host with several nodes: each node's own GPUs (_node_gpus), the NICs
         on the host's process; GPUs no node identifies on the host's process too (M-GPU), written once by the first
         unidentified node."""
         w, sh, sib = self.w, self._sh(n.host), self._shared(n)
@@ -552,6 +556,11 @@ class RunImporter:
                                               f"host {n.host}; give gpus in the spec)")
             else:
                 self.cov[f"gpus {n.name}"] = f"present ({how}: {', '.join(sorted(sel))})"
+        elif sel is None and how == "pid namespace":
+            gpu_up = None
+            self.cov[f"gpus {n.name}"] = (f"not measured: GPUs of {n.name} not identified (KFD lists GPU memory only "
+                                          f"under pids that are not {n.name}'s: a pid namespace mismatch, as when "
+                                          "recorded inside a container; give gpus in the spec)")
         else:
             self.cov[f"gpus {n.name}"] = (f"present ({how}: {', '.join(sorted(sel))})" if sel else
                                           f"present (every GPU of host {n.host})")
@@ -573,7 +582,8 @@ class RunImporter:
         if gpu_up is not None:
             self._gpu_clocks(n, gpu_up, rows, sel, skip)
         else:
-            self.sources[f"gpu clocks {n.tag}"] = f"on the host's process ({n.host}): this node's GPUs not identified"
+            self.sources[f"gpu clocks {n.tag}"] = (f"on the host's process ({n.host}): this node's GPUs not identified"
+                                                   if sib else "not recorded: this node's GPUs not identified")
         p = self.src.telemetry(n.host, "nic") if not sib or sib[0] is n else None
         if p is not None:
             nic_up = self._host_process(n) if sib else up

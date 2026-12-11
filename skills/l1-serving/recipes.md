@@ -259,7 +259,9 @@ namespaces on one host (1P1D split 4+4 on one machine) are two `[[node]]`
 entries with the same `host`: one node sampler and one clock for the host,
 two collectors, and GPU tracks split per node (by KFD, else the spec's
 `gpus`; without either, host-level tracks and `M-GPU`). A host's only node
-reads its known GPUs (the spec's or KFD's) too, else every GPU of the host.
+reads its known GPUs (the spec's or KFD's) too, else every GPU of the host;
+when KFD lists GPU memory only under other pids (a node recorded inside a
+container sees its own pids, KFD the host's), none, with `M-GPU`.
 A node with no `[[server]]` row records the servers the pre-check finds
 there.
 
