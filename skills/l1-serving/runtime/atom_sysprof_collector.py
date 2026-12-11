@@ -564,8 +564,8 @@ class Collector:
         return None
 
     def discover_titled(self, now: float) -> None:
-        """Each process of --proc titled <--title-prefix>:: (comm or command line, as the node sampler watches),
-        parents (lower pids) first."""
+        """Each live process of --proc titled <--title-prefix>:: (comm or command line, as the node sampler watches),
+        parents (lower pids) first. A zombie keeps its comm but runs nothing: it is skipped."""
         for pid in sorted(int(n) for n in os.listdir(self.a.proc) if n.isdigit()):
             try:
                 with open(f"{self.a.proc}/{pid}/stat", "rb") as f:
@@ -573,7 +573,7 @@ class Collector:
             except OSError:  # exited since the listing
                 continue
             title = read_cmdline(pid, self.a.proc)
-            if len(fl) > 19 and daemon.titled(self.a.title_prefix, comm.decode(errors="replace"), title):
+            if len(fl) > 19 and fl[0] != b"Z" and daemon.titled(self.a.title_prefix, comm.decode(errors="replace"), title):
                 with contextlib.suppress(OSError):
                     self._track(pid, fl, {"title": title}, now, {})
 

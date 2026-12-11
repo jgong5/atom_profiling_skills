@@ -85,3 +85,28 @@ def test_collector_samples_the_titled_processes_of_its_procfs(tmp_path):
     recs = [json.loads(x) for x in (nd / "procs.jsonl").read_text().splitlines()]
     assert [(r["pid"], r["role"], r.get("rank"), r["mojo"], "drain" in r) for r in recs] == [
         (k.pid, "model_worker", r, f"samples/{k.pid}.mojo", False) for k, r in ((kids[0], 0), (kids[2], 2))]
+
+
+def test_collector_skips_a_zombie_titled_by_its_comm(tmp_path):
+    rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"))
+    nd, prefix = tmp_path / "node", f"Zombie{os.getpid()}"
+    live = subprocess.Popen([f"{prefix}::TP0", "-c", "import time; time.sleep(120)"], executable=sys.executable)
+    zombie = subprocess.Popen([sys.executable, "-c", f"import pathlib; pathlib.Path('/proc/self/comm')"
+                               f".write_text('{prefix}::TP1')"])  # exits; never reaped while the collector runs
+    p = None
+    try:
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)  # a zombie now, its comm titled
+        p = subprocess.Popen([sys.executable, "-I", str(rt / "atom_sysprof_collector.py"), "--out", str(nd),
+                              "--title-prefix", prefix, "--proc", str(hf.proc_view(tmp_path / "proc", live, zombie)),
+                              "--austin", str(hf.fake_austin(tmp_path / "austin")), "--tap", str(rt / "austin_tap.py"),
+                              "--stop-file", str(nd / "STOP"), "--stop-timeout", "5"], stderr=subprocess.PIPE, text=True)
+        procs = nd / "procs.jsonl"
+        hf.wait_for(lambda: procs.exists() and procs.stat().st_size, "TP0's row", p, 30)
+        (nd / "STOP").touch()  # the titled scan is one pass, done before the collector reads its stop file
+        assert p.wait(timeout=30) == 0, p.communicate()[1]
+    finally:
+        for x in (live, zombie, p):
+            if x is not None and x.poll() is None:
+                x.kill()
+    recs = [json.loads(x) for x in procs.read_text().splitlines()]
+    assert [(r["pid"], r.get("rank")) for r in recs] == [(live.pid, 0)]
