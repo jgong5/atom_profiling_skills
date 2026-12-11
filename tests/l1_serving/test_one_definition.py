@@ -741,6 +741,94 @@ def test_one_definition_the_closed_loop_reads_the_ttft_split(tmp_path, tp_bin):
     assert next(c for c in v.criteria if c.id == "S6").passed is None
 
 
+def _loop_trace(path: Path, inflight: float | None = 1.0, conc: int | None = 8) -> str:
+    """60 requests ending in the 600 s window, 10 s each with a 0.8 s TTFT (X 0.1 req/s, R 10 s), _LITTLE's producer
+    queue (0.5 s), the client's requests in flight at ``inflight`` (None: no track) and C = ``conc``, and one PP stage
+    computing half its wall at 1,000 tok/s: Z = (8 - 1) / 0.1 = 70 s leads the cycle of 80 s."""
+    tracks = {**_LITTLE, "P-h1 · scheduler (engine metrics)": {
+        **_LITTLE["P-h1 · scheduler (engine metrics)"], "prefill computed tok/s": _every(-1, 61, 1000.0),
+        "prefill passes/s": _every(-1, 61, 1.0)},
+        "P-h1 · PP stage 0 (engine metrics)": {"device: compute share": _every(-1, 61, 0.5),
+                                               "device: upstream wait share": _every(-1, 61, 0.1),
+                                               "steps/s": _every(-1, 61, 1.0)}}
+    if inflight is not None:
+        tracks["client · requests (aiperf)"] = {"requests in flight": _every(-1, 61, inflight)}
+    reqs = [(10.0 * k - 5, 10.0, {"ttft_ms": 800.0}) for k in range(60)]
+    return _engine_trace(path, tracks, reqs, conc=conc)
+
+
+def _little_card(trace: str) -> tuple[dict, dict]:
+    """atom_cap_little and the card's closed-loop section (item -> (value, note))."""
+    from hostview import query
+
+    tp = query._tp(trace)
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.card")
+        row = query._rows(tp, "SELECT * FROM atom_cap_little")[0]
+        card = {r["item"]: (r["value"], r["note"]) for r in query._rows(
+            tp, "SELECT * FROM atom_card WHERE section = 'closed loop X = N / (R + Z)' ORDER BY ord")}
+    finally:
+        tp.close()
+    return row, card
+
+
+def test_one_definition_the_closed_loop_decomposition_is_one_view(tmp_path, tp_bin):
+    """X = N / (R + Z) with R = TTFT + decode and Z out of service: the card's section and the verdict's readout and
+    role read atom_cap_little (atom_cap_loop's terms); Z leads, and with the producer's spare high against the given
+    ceiling and its queue 0.6% of R + Z the verdict reads demand / latency bound, not an admission bottleneck, while
+    the producer is full by its queue alone. The card has no reading: against a ceiling the producer nearly reaches
+    the verdict reads it full, which A (half its wall) would not tell."""
+    from hostview import verdict
+
+    trace = _loop_trace(tmp_path / "loop.pftrace")
+    row, card = _little_card(trace)
+    assert (row["conc"], row["req_s"], row["latency_s"], row["ttft_s"]) == (
+        8.0, pytest.approx(0.1), pytest.approx(10.0), pytest.approx(0.8))
+    assert (row["decode_s"], row["z_s"], row["cycle_s"]) == (
+        pytest.approx(9.2), pytest.approx(70.0), pytest.approx(80.0))
+    assert row["little_req_s"] == pytest.approx(8 / 80) and row["dominant"] == "Z" and row["status"] is None
+    assert row["z_share"] == pytest.approx(70 / 80) and row["queue_share"] == pytest.approx(0.5 / 80)
+    assert card["X = N / (R + Z)"][0] == "0.100 req/s = 8 / (10.00 + 70.00 s)"
+    assert "R the client's mean latency (TTFT 0.80 s + decode 9.20 s)" in card["X = N / (R + Z)"][1]
+    assert card["R + Z split"][0] == "Z leads: TTFT 1.0% · decode 11.5% · Z 87.5% of R + Z = 80.00 s"
+    assert card["R + Z split"][1] == ("producer queue 0.50 s = 0.6% of R + Z; with it gone the loop bound is 0.101 "
+                                      "req/s (+0.6%); demand / latency bound or admission: the verdict's closed-loop "
+                                      "line")
+    assert "reading" not in card
+    v = verdict.build(trace, ceiling=2000.0)  # 1,000 computed tok/s: spare 0.5 of its full rate
+    assert {k: v.little[k] for k in row} == {k: pytest.approx(x) if isinstance(x, float) else x for k, x in row.items()}
+    full = v.fill["producer_full"]  # its queue signals alone, never its spare
+    assert v.binding_role == "producer" and "queue > 0.5 x TTFT" in full and not [s for s in full if "spare" in s]
+    read = ("demand / latency bound, not an admission bottleneck: the producer has spare 0.500 (> 0.1 of its full "
+            "rate) and its queue is 0.6% of R + Z (<= 0.1)")
+    lead = "closed loop X = N / (R + Z): Z (the clients' time out of service) leads (87.5% of R + Z): "
+    assert lead + read in v.binding_why
+    page = verdict.render_md(v)
+    assert ("Closed loop (Little): X = N / (R + Z) = 0.100 req/s = 8 / (TTFT 0.80 + decode 9.20 + Z 70.00 s), measured "
+            "0.100 req/s; Z (the clients' time out of service) leads (87.5% of R + Z); producer queue 0.50 s = 0.6% of "
+            "R + Z, the loop bound with it gone 0.101 req/s (+0.6%); " + read + ".") in page.splitlines()
+    v = verdict.build(trace, ceiling=1050.0)  # spare 1 - 1,000 / 1,050 of its full rate
+    assert lead + "the producer is full (spare 0.048 <= 0.1): the loop's lead term does not cap it" in v.binding_why
+
+
+@pytest.mark.parametrize("absent", ["inflight", "conc"])
+def test_one_definition_the_closed_loop_names_an_absent_input(tmp_path, tp_bin, absent):
+    """No client requests-in-flight track (Z) or no point concurrency (N): the card's section, the verdict's readout
+    and its role name the absent input, never a 0."""
+    from hostview import verdict
+
+    status = {"inflight": "Z not measured: no client 'requests in flight' track (Z = (N - in service) / X)",
+              "conc": "N not measured: the profiling window carries no client concurrency (conc)"}[absent]
+    trace = _loop_trace(tmp_path / "loop.pftrace", **({"inflight": None} if absent == "inflight" else {"conc": None}))
+    row, card = _little_card(trace)
+    assert (row["little_req_s"], row["dominant"], row["status"]) == (None, None, status)
+    assert card["X = N / (R + Z)"] == ("not measured", status) and card["R + Z split"] == ("not measured", status)
+    assert "reading" not in card
+    v = verdict.build(trace, ceiling=2000.0)
+    assert f"; closed loop X = N / (R + Z): the leading term not measured: {status}" in v.binding_why
+    assert f"Closed loop (Little): X = N / (R + Z) not measured: {status}." in verdict.render_md(v).splitlines()
+
+
 def _decode_trace(path: Path, forward: bool, lo: int = 64, step: int = 4) -> str:
     """A decode at N = lo + step x (0..15) whose wall grows 0.07 ms a row and, with forward, its forward 0.05 (the
     gap grows too)."""

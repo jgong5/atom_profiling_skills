@@ -300,6 +300,20 @@ export ATOM_SYSPROF_SPANS=1 ATOM_SYSPROF_SPANS_DIR=<dir>/<node>   # stable acros
 # recording stops only by relaunching without these: drains have no size cap and no runtime off switch
 ```
 
+Python imports only the first `sitecustomize` on the path, so the runtime
+dir has to come before any other `sitecustomize` dir and survive every later
+change to PYTHONPATH: apply the PYTHONPATH line last. A server whose env
+sets `ATOM_SYSPROF_SPANS=1` while its PYTHONPATH lacks the runtime dir, and
+that has no drain file open, is refused by the recording's pre-check:
+`refused: <server> has the hook env but not the hook: <why>; relaunch it
+with 'hostview env''s PYTHONPATH applied after every other change to
+PYTHONPATH`. Another `sitecustomize` dir before the runtime dir is a note:
+the hook loads only if that one runs the next, as the runtime's own does,
+and no path tells. `$HV env --check <pid>` reads one running server the
+same way, in its own pid namespace (inside its container): exit 1 with that
+refusal (`<server>` reads `pid <pid>`), 0 when the hook loads, 2 when not
+told (its environ cannot be read, or another `sitecustomize` dir first).
+
 The hook (`runtime/sitecustomize.py`) is read once, at interpreter start;
 every process of the server inherits it through spawn. A process arms the
 role whose trigger it runs first (`runtime/atom_sysprof_catalog.py:
@@ -354,12 +368,13 @@ names.
 The pre-check, read-only and signalling no process, prints one row per
 item (refused, ok, or a note with its cause): per server, its process on
 the URL's port, its role against its argv (a mismatch is refused), its
-GPUs (tp x pp x dp, without dp under `--enable-dp-attention`), hook state,
-Python, ATOM root and `interactivity.py`, and log; the GPUs in all; the run
-dir writable from each node; per node, the free disk against the spans
-dir's growth over 10 s times `[load] duration_s`; austin and ptrace when
-configured; each host's Python and GPU telemetry. The analysis rows are
-`$HV init`'s.
+GPUs (tp x pp x dp, without dp under `--enable-dp-attention`), hook state
+(the hook env with a PYTHONPATH without the runtime dir is refused;
+Hook environment), Python, ATOM root and `interactivity.py`, and log; the
+GPUs in all; the run dir writable from each node; per node, the free disk
+against the spans dir's growth over 10 s times `[load] duration_s`; austin
+and ptrace when configured; each host's Python and GPU telemetry. The
+analysis rows are `$HV init`'s.
 
 The phase's summary, the trace's `profiling window` slice args, is computed
 from these files when read (`hostview/pointsum.py`): the window (first
@@ -545,7 +560,8 @@ bands.
   hop's transfer only with `--hop-us`, else an upper bound). Then the
   binding stage's wall, the closed loop (time out of service Z, the bound
   with the producer queue gone, the knee N* and whether a higher
-  concurrency can still help), and, when the Store came up below its plan,
+  concurrency can still help; its X = N / (R + Z) split is the verdict's
+  Closed loop line), and, when the Store came up below its plan,
   the free memory, page cache and compaction per NUMA node before it
   started (its start logs' `[numa-budget]` lines) and the likely cause.
 - **Sessions** (`atom.sessions`): client requests paired into session turns
@@ -598,9 +614,10 @@ bands.
 ## The verdict
 
 `verdict.md` / `verdict.json`: the limiting role (producer, decode or the
-P->D hand-off), every criterion (producer P*, decode D*, system S*,
-validity V*) with its value, target, status and an estimated tok/s gain,
-failing criteria ranked by gain, and the TTFT split. Each criterion's
+P->D hand-off), the closed loop X = N / (R + Z), every criterion (producer
+P*, decode D*, system S*, validity V*) with its value, target, status and
+an estimated tok/s gain, failing criteria ranked by gain, and the TTFT
+split. Each criterion's
 group, role, inputs, flags, lever and gain model are one row of
 `hostview/criteria.py: CRITERIA`, in the page's order. The thresholds are
 `hostview/sql/atom/thresholds.sql`, which the card reads too.
@@ -612,6 +629,24 @@ group, role, inputs, flags, lever and gain model are one row of
   ceiling, the producer's spare and the tok/s losses read M-CEIL. A loss
   row never goes negative: a part computed above the ceiling shows 0 with a
   note.
+- **Closed loop.** Under the role line the page prints Little's
+  decomposition X = N / (R + Z) (`atom_cap_little`, over the capacity
+  ledger's `atom_cap_loop`): N the point's client concurrency, R the
+  client's mean latency split into TTFT and decode, Z = (N - in service) /
+  X the time a request is out of service (think and client gaps); the term
+  that leads R + Z, the producer queue's share of it with the loop bound
+  with that queue gone, and the reading. Z or decode leading while the
+  producer has spare (over `producer_spare_full` of its full rate) and its
+  queue is at most `loop_queue_share` of R + Z reads demand / latency
+  bound, not an admission bottleneck, also when the producer's queue
+  signals call it full: its queue is that small a part of the cycle. A
+  larger queue share reads admission, with the loop bound with the queue
+  gone; an unmeasured spare or queue reads not told. The role's why
+  carries the same term and reading. An absent input (N, X, the TTFT, Z)
+  prints its status, never a 0. The card's `closed loop X = N / (R + Z)`
+  section reads the same row (the formula, the split and the queue's
+  share) without a reading: the reading needs the full rate, which the
+  card does not have.
 - **Launch facts.** Seats (`max_num_seqs`), CUDA-graph sizes and the
   producer's token budget come from each server's launch argv (the
   `atom.launch` instant, parsed by `runtime/launchfacts.py`), then the

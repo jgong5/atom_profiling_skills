@@ -133,9 +133,14 @@ waited for a CPU", the finding all 20 runs with the read raised, from all
 4. **Span mode (optional).** Spans and engine tracepoints need the
    servers started with the hook: `$HV env --node <node> --spans-root
    <dir>` prints the environment (`<recipes>`, Hook environment). The user
-   restarts the servers with it; L1 never does. Recording stops only by
-   relaunching without it: drains have no size cap. Watch the disk rows
-   the recording's pre-check prints.
+   restarts the servers with it; L1 never does. Its PYTHONPATH line goes
+   last, after every other change to PYTHONPATH: `$HV env --check <pid>`
+   (in the server's pid namespace) refuses a server whose PYTHONPATH lacks
+   the runtime dir, as the recording's pre-check does; another
+   `sitecustomize` dir before it is a note (the hook loads only if that one
+   runs the next). Recording stops only by relaunching without
+   it: drains have no size cap. Watch the disk rows the recording's
+   pre-check prints.
 5. **Record.** Start, in the background, with its output in a log:
    `$HV record <run_dir> --spec spec.toml --aiperf-dir <dir> --confirm`.
    It installs the runtime, runs the pre-check (a refused row stops it
@@ -241,7 +246,11 @@ waited for a CPU", the finding all 20 runs with the read raised, from all
    confirm or correct the split; spans stay out of the timeline.
 10. **Read the host view.** `artifacts/host/card.md` and `verdict.md`
     (`<recipes>`, Reading a trace and The verdict): the limiting role,
-    the failing criteria ranked by gain, and every `not measured`, `not
+    the closed loop X = N / (R + Z) and the term that leads it (a point
+    that Z or decode leads while the producer has spare and its queue is
+    at most `loop_queue_share` of R + Z is demand / latency bound, not an
+    admission bottleneck), the failing criteria
+    ranked by gain, and every `not measured`, `not
     applicable` and `not judged` line with its cause, each repeated in the
     findings; a host whose two clock offsets differ by over 1 ms is a
     warning to repeat. `host.missing` lists each absent input with its

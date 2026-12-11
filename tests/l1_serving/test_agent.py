@@ -462,6 +462,84 @@ def test_the_hook_keeps_the_skill_src_for_sp_itself(tmp_path):
     assert r.stdout.startswith(f"export PYTHONPATH={RUNTIME}")
 
 
+NO_DIR = ("ATOM_SYSPROF_SPANS=1 but no PYTHONPATH entry is a sysprof runtime dir (sitecustomize.py beside "
+          "atom_sysprof_spans.py): the hook never loads; PYTHONPATH={!r}")
+SHADOWED = ("ATOM_SYSPROF_SPANS=1 but {} holds a sitecustomize before the sysprof runtime dir {} on PYTHONPATH: Python "
+            "imports only the first sitecustomize, so the hook loads only if that one runs the next (as the runtime's "
+            "own does)")
+# a site hook that runs the next sitecustomize on sys.path but its own dir's, as an image's or a launcher's may
+CHAINS = ("import importlib.machinery, importlib.util, os, sys\n"
+          "_here = os.path.dirname(os.path.abspath(__file__))\n"
+          "_rest = [p for p in sys.path if os.path.abspath(p or os.curdir) != _here]\n"
+          "_spec = importlib.machinery.PathFinder.find_spec('sitecustomize', _rest)\n"
+          "if _spec is not None and _spec.loader is not None:\n"
+          "    _spec.loader.exec_module(importlib.util.module_from_spec(_spec))\n")
+
+
+def test_discover_names_a_hook_env_whose_pythonpath_drops_or_shadows_the_hook(tmp_path):
+    """ATOM_SYSPROF_SPANS=1 with a PYTHONPATH set after the hook's line (the runtime dir gone): not armed, with the
+    exact path error the harness refuses on. Another sitecustomize dir before the runtime dir (also a relative one,
+    from the server's cwd): not told and no path error, as that one may run the runtime's. The runtime dir first, or a
+    drain file open (the hook did load), is armed."""
+    fp = FakeProc(tmp_path / "proc")
+    site, tree = tmp_path / "site", tmp_path / "tree"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text("")
+    hook = {"ATOM_SYSPROF_SPANS": "1", "ATOM_SYSPROF_SPANS_DIR": str(tmp_path / "spans")}
+    srv = [PY, "-m", "atom.entrypoints.openai_server"]
+    fp.add(10, srv, env={**hook, "PYTHONPATH": str(tree)})
+    fp.add(20, srv, env={**hook, "PYTHONPATH": f"{site}:{RUNTIME}"})
+    fp.add(30, srv, env={**hook, "PYTHONPATH": f"site:{RUNTIME}"}, cwd=str(tmp_path))
+    fp.add(40, srv, env={**hook, "PYTHONPATH": f"{RUNTIME}:{site}"})
+    fp.add(50, srv, env={**hook, "PYTHONPATH": f"{site}:{RUNTIME}"})
+    fp.add(51, ["ATOM::EngineCore"], ppid=50, fds={9: f"{tmp_path}/spans/spans-n-51-555.bin"})
+    by = {s["pid"]: s["hook"] for s in call("--proc", fp.root, "discover")["servers"]}
+    no_dir = NO_DIR.format(str(tree))
+    assert (by[10]["armed"], by[10]["why"], by[10]["path_error"]) == (False, no_dir, no_dir)
+    for pid in (20, 30):
+        assert (by[pid]["armed"], by[pid]["why"], "path_error" in by[pid]) == (None, SHADOWED.format(site, RUNTIME),
+                                                                               False), pid
+    assert [by[p]["runtime_dir"] for p in (10, 20, 40)] == [None, str(RUNTIME), str(RUNTIME)]
+    assert (by[40]["armed"], by[40]["why"], "path_error" in by[40]) == (True, "hook env set; no role has triggered yet",
+                                                                        False)
+    assert (by[50]["armed"], by[50]["why"], "path_error" in by[50]) == (True, "drain file open", False)
+
+
+def test_env_check_refuses_a_server_whose_pythonpath_drops_the_hook(tmp_path):
+    """'hostview env --check PID' on a running process: refused (exit 1) with the pre-check's exact words when its
+    PYTHONPATH lacks the runtime dir; exit 0 when the runtime dir comes first. A site hook dir before the runtime dir
+    is not told (exit 2), never refused: one that runs the next sitecustomize loads the hook, as the process shows."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(CHAINS)
+    base = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    hook = {"ATOM_SYSPROF_SPANS": "1", "ATOM_SYSPROF_SPANS_DIR": str(tmp_path / "spans")}
+    hv = {**base, "PYTHONPATH": str(ROOT / "skills" / "l1-serving")}
+    ran = "import sys, time; print(sys.__dict__.get('_atom_sysprof_gate_ran'), flush=True); time.sleep(120)"
+
+    def check(pythonpath: str) -> tuple[int, str, int, str]:
+        p = subprocess.Popen([PY, "-c", ran], cwd=tmp_path, env={**base, **hook, "PYTHONPATH": pythonpath},
+                             stdout=subprocess.PIPE, text=True)
+        try:
+            gates = p.stdout.readline()  # the dirs whose sysprof gate ran: the hook loaded when the runtime's did
+            r = subprocess.run([PY, "-m", "hostview", "env", "--check", str(p.pid)], env=hv, cwd=tmp_path,
+                               capture_output=True, text=True, timeout=120, check=False)
+        finally:
+            p.kill()
+            p.wait()
+        return r.returncode, (r.stdout + r.stderr).strip(), p.pid, gates
+
+    fix = "; relaunch it with 'hostview env''s PYTHONPATH applied after every other change to PYTHONPATH"
+    rc, out, pid, gates = check(str(tmp_path / "tree"))
+    assert (rc, out, gates) == (1, f"refused: pid {pid} has the hook env but not the hook: "
+                                   + NO_DIR.format(str(tmp_path / "tree")) + fix, "None\n")
+    rc, out, pid, gates = check(f"{site}:{RUNTIME}")
+    assert (rc, out) == (2, f"pid {pid}: not told: " + SHADOWED.format(site, RUNTIME)) and str(RUNTIME) in gates
+    rc, out, pid, gates = check(f"{RUNTIME}:{site}")
+    assert (rc, out) == (0, f"pid {pid}: hook armed (hook env set; no role has triggered yet); runtime dir {RUNTIME}")
+    assert str(RUNTIME) in gates
+
+
 # -- observers and the collector -------------------------------------------------------------------------------
 def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path, monkeypatch, capsys):
     run = tmp_path / "run"

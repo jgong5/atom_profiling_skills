@@ -970,6 +970,13 @@ def _row(what: str, ok, text: str) -> dict:
     return {"what": what, "ok": ok, "text": text}
 
 
+def hook_refusal(name: str, path_error: str) -> str:
+    """The refusal of a server whose hook env does not load the hook (the agent's hook_state ``path_error``); the
+    pre-check and 'hostview env --check' say it alike."""
+    return (f"refused: {name} has the hook env but not the hook: {path_error}; relaunch it with 'hostview env''s "
+            "PYTHONPATH applied after every other change to PYTHONPATH")
+
+
 def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
           growth_s: float = 10.0) -> tuple[list[dict], dict[str, list[str]]]:
     """The read-only pre-check of a resolved spec through the installed agents; a row's ok is True, False (refused:
@@ -1010,9 +1017,15 @@ def check(s: dict, hosts: dict[str, Where], nodes: dict[str, Where],
             text += f"; spec gpus lists {len(ids)}, the argv gives {par['gpus']}"
         rows.append(_row(f"{name} GPUs", True if par.get("gpus") else None, text))
         hook = f.get("hook") or {}
-        rows.append(_row(f"{name} hook", True if hook.get("armed") else None,
-                         "armed" if hook.get("armed") else f"hook not armed on {name}: process sections not measured "
-                         f"(relaunch with 'hostview env' or continue) [{hook.get('why')}]"))
+        if hook.get("path_error"):  # the hook env without the hook: the run would lose its process sections unsaid
+            rows.append(_row(f"{name} hook", False, hook_refusal(name, hook["path_error"])))
+        elif hook.get("armed") is None and hook.get("runtime_dir"):  # another sitecustomize first: it may chain
+            rows.append(_row(f"{name} hook", None, f"hook may not load on {name} (relaunch with the runtime dir first, "
+                             f"or continue) [{hook.get('why')}]"))
+        else:
+            rows.append(_row(f"{name} hook", True if hook.get("armed") else None,
+                             "armed" if hook.get("armed") else f"hook not armed on {name}: process sections not "
+                             f"measured (relaunch with 'hostview env' or continue) [{hook.get('why')}]"))
         try:
             ar = nodes[x["node"]].call("atom-root", {"pid": f["pid"]}, timeout=180)
             rows.append(_row(f"{name} Python", True if ar.get("python_ok") else None, f"Python {ar.get('python')} "

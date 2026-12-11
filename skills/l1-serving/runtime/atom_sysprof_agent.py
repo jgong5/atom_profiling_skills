@@ -540,20 +540,54 @@ def parallel(argv: list[str]) -> dict:
             "gpus": gpus}
 
 
-def hook_state(env: dict | None, err: str | None, drains: list[str]) -> dict:
+HOOK_NO_DIR = ("ATOM_SYSPROF_SPANS=1 but no PYTHONPATH entry is a sysprof runtime dir (sitecustomize.py beside "
+               "atom_sysprof_spans.py): the hook never loads; PYTHONPATH={pythonpath!r}")
+HOOK_SHADOWED = ("ATOM_SYSPROF_SPANS=1 but {other} holds a sitecustomize before the sysprof runtime dir {runtime} on "
+                 "PYTHONPATH: Python imports only the first sitecustomize, so the hook loads only if that one runs "
+                 "the next (as the runtime's own does)")
+
+
+def _has_sitecustomize(d: str) -> bool:
+    """Whether the sys.path entry ``d`` gives a ``sitecustomize`` (a source, bytecode or extension file, or a package):
+    site imports only the first one on the path."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    return any(n.startswith("sitecustomize.") and n.endswith((".py", ".pyc", ".so")) for n in names) or any(
+        os.path.isfile(os.path.join(d, "sitecustomize", f"__init__.{x}")) for x in ("py", "pyc"))
+
+
+def hook_path(env: dict, cwd: str | None) -> tuple[str | None, str | None]:
+    """The sysprof runtime dir a server's PYTHONPATH loads the hook from, and why it does not: no runtime dir on it
+    (HOOK_NO_DIR) or another sitecustomize before it (HOOK_SHADOWED). An entry resolves as the interpreter resolves
+    it at start-up: a relative one against the server's cwd, an empty one is the cwd."""
+    pp, before = env.get("PYTHONPATH", ""), []
+    for p in pp.split(os.pathsep) if pp else []:
+        d = p if os.path.isabs(p) else os.path.normpath(os.path.join(cwd, p)) if cwd else (p or os.curdir)
+        if all(os.path.isfile(os.path.join(d, f)) for f in ("sitecustomize.py", "atom_sysprof_spans.py")):
+            return d, (HOOK_SHADOWED.format(other=before[0], runtime=d) if before else None)
+        if _has_sitecustomize(d):
+            before.append(d)
+    return None, HOOK_NO_DIR.format(pythonpath=pp)
+
+
+def hook_state(env: dict | None, err: str | None, drains: list[str], cwd: str | None = None) -> dict:
+    """Whether a server's hook is armed. ``path_error`` (the harness refuses the server) when its env asks for the hook
+    (ATOM_SYSPROF_SPANS=1), no drain file is open and its PYTHONPATH has no runtime dir (hook_path); armed None (not
+    told) with another sitecustomize before the runtime dir: the hook loads when that one runs the next."""
     out = {"recording": bool(drains)}
     if env is None:
         out.update(armed=True if drains else None, why=f"environ not readable ({err})")
         return out
     out["env"] = {k: v for k, v in sorted(env.items()) if k.startswith("ATOM_SYSPROF_")}
-    rt = next((p for p in env.get("PYTHONPATH", "").split(":")
-               if p and all(os.path.isfile(os.path.join(p, f)) for f in ("sitecustomize.py", "atom_sysprof_spans.py"))),
-              None)
-    out["runtime_dir"] = rt
+    out["runtime_dir"], problem = hook_path(env, cwd)
     if env.get("ATOM_SYSPROF_SPANS") != "1":
         out.update(armed=bool(drains), why="ATOM_SYSPROF_SPANS is not 1")
-    elif rt is None and not drains:
-        out.update(armed=False, why="no sysprof runtime dir on PYTHONPATH")
+    elif problem and not drains and out["runtime_dir"] is None:
+        out.update(armed=False, why=problem, path_error=problem)
+    elif problem and not drains:  # shadowed: armed only if that sitecustomize chains, which no path tells
+        out.update(armed=None, why=problem)
     else:
         out.update(armed=True, why="drain file open" if drains else "hook env set; no role has triggered yet")
     return out
@@ -635,9 +669,9 @@ def cmd_discover(a) -> dict:
             "port": port,
             "port_source": port_source,
             "listening": P.listening(pid, fds[pid]), "kv": kv_role(argv), "parallel": parallel(argv),
-            "hook": hook_state(env, err, drains), "spans_dir": spans_dirs(env, drains), "log": log_locate(P, pid),
-            "title_prefix": prefix, "processes": [{"pid": c, "title": title(cmds[c])} for c in members
-                                                  if titled(c, prefix)]})
+            "hook": hook_state(env, err, drains, P.link(pid, "cwd")), "spans_dir": spans_dirs(env, drains),
+            "log": log_locate(P, pid), "title_prefix": prefix,
+            "processes": [{"pid": c, "title": title(cmds[c])} for c in members if titled(c, prefix)]})
     for pid in sorted(stats):
         argv = cmds[pid]
         if argv and os.path.basename(argv[0]) == ROUTER:
@@ -812,7 +846,8 @@ def cmd_snapshot(a) -> dict:
            "environ_error": err, "title_prefix": (env or {}).get("ATOM_PROCESS_NAME_PREFIX") or "ATOM",
            "title_prefix_source": "environ" if (env or {}).get("ATOM_PROCESS_NAME_PREFIX") else "ATOM default"
            if env is not None else "assumed ATOM default (environ not readable)",
-           "hook": hook_state(env, err, drains), "spans_dir": spans_dirs(env, drains), "log": log_locate(P, a.pid),
+           "hook": hook_state(env, err, drains, P.link(a.pid, "cwd")), "spans_dir": spans_dirs(env, drains),
+           "log": log_locate(P, a.pid),
            "log_clock": log_clock(env.get("TZ")) if env is not None else None,
            "log_more": (env or {}).get("ATOM_LOG_MORE"), "kv": kv_role(P.cmdline(a.pid)),
            "parallel": parallel(P.cmdline(a.pid)), "hostname": socket.gethostname(), "pid_ns": P.pid_ns()}

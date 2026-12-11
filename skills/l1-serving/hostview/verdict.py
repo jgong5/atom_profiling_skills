@@ -73,6 +73,7 @@ DECODE_HOST_GAP_OK = TH["decode_host_gap.spans"]
 SEATS_FULL = TH["seats_full"]  # a decode tier below this share of its seats, D6 passing, cannot bind
 SPARE_FULL = TH["producer_spare_full"]  # the producer is full within this share of its full rate (ceiling x full-feed F) ...
 QUEUE_FULL_X = TH["producer_queue_full"]  # ... or when its queue is over this share of the client TTFT
+LOOP_QUEUE_SHARE = TH["loop_queue_share"]  # the closed loop reads demand / latency bound only with a queue this small
 # Hand-off role: (a) finished requests hold over this share of the KV pool while the kv gate is closed,
 # with kv_blocks the dominant gate for HANDOFF_GATE_TIME of the window; or (b) decode parked loads.
 HANDOFF_HELD = TH["handoff_held"]
@@ -172,6 +173,7 @@ class Verdict:
     fill: dict = field(default_factory=dict)  # how full each side is (producer spare / queue, decode seats / D6)
     ceiling: dict = field(default_factory=dict)  # the producer ceiling: tok_s, source, capacity, full_feed, ref_fit, given, legacy
     capacity: dict = field(default_factory=dict)  # the capacity ledger (capacity.ledger): A / C / B1 / B2, fit, loop, Store
+    little: dict = field(default_factory=dict)  # the closed loop's X = N / (R + Z) (atom_cap_little) and its reading
     account: dict = field(default_factory=dict)  # S2: the limiting GPU's wall as buckets, unexplained, E-only / n.a.
     flags: list[str] = field(default_factory=list)  # validity flags (V3 / V4): confounds, not levers; the role stands
     store: dict = field(default_factory=dict)  # Store capacity (usable / plan) and stranded objects
@@ -930,6 +932,81 @@ def _ttft(tp, v: Verdict) -> None:
               "store_load_wait_s_E": t["store_park_s"], "unmeasured": un}
 
 
+def _little(tp, v: Verdict) -> None:
+    """The closed loop's Little decomposition X = N / (R + Z), R = TTFT + decode (atom_cap_little over the capacity
+    ledger's atom_cap_loop: one row, an absent input in its status); _binding adds its reading."""
+    tp.query("INCLUDE PERFETTO MODULE atom.capacity")
+    v.little = (_rows(tp, "SELECT * FROM atom_cap_little") or [{}])[0]
+
+
+LEADS = {"Z": "Z (the clients' time out of service)", "decode": "decode", "TTFT": "TTFT"}
+SHARES = {"Z": "z_share", "decode": "decode_share", "TTFT": "ttft_share"}
+NO_QUEUE = "no atom:request_queue_time_seconds of the prefill server"
+
+
+def _little_lead(lt: dict) -> str:
+    """The term that leads the cycle R + Z, with its share."""
+    return f"{LEADS[lt['dominant']]} leads ({lt[SHARES[lt['dominant']]]:.1%} of R + Z)"
+
+
+def _little_read(v: Verdict) -> str:
+    """The closed loop's reading of the point: Z or decode leading is demand / latency bound, not an admission
+    bottleneck, only while the producer has spare (over SPARE_FULL of its full rate, the fill rule's) and its queue is
+    at most LOOP_QUEUE_SHARE of R + Z (a larger share is admission: the loop gains that much without it); '' when no
+    term leads (its input absent: the status says which) or the deployment has no producer to read."""
+    lt = v.little
+    dom = lt.get("dominant")
+    if not dom:
+        return ""
+    if dom == "TTFT":
+        return "the way to the first token sets the cycle (the TTFT split says which part)"
+    if not v.producer:
+        return (f"demand / latency vs admission not told: {NO_PRODUCER} ({v.why.get('producer')})"
+                if v.prefill_node else "")
+    spare, q, b = v.fill.get("producer_spare"), lt.get("queue_share"), lt.get("bound_req_s")
+    if spare is None:
+        return f"demand / latency vs admission not told: {NO_SPARE} ({v.ceiling['source']})"
+    if spare <= SPARE_FULL:
+        return f"the producer is full (spare {spare:.3f} <= {SPARE_FULL:g}): the loop's lead term does not cap it"
+    if q is None:
+        return f"demand / latency vs admission not told: the producer queue is not measured ({NO_QUEUE})"
+    if q > LOOP_QUEUE_SHARE:
+        return (f"not demand alone: admission (the producer queue) is {q:.1%} of R + Z (> {LOOP_QUEUE_SHARE:g})"
+                + (f"; the loop bound with it gone {b / lt['req_s'] - 1:+.1%}" if b and lt.get("req_s") else ""))
+    return (f"demand / latency bound, not an admission bottleneck: the producer has spare {spare:.3f} "
+            f"(> {SPARE_FULL:g} of its full rate) and its queue is {q:.1%} of R + Z (<= {LOOP_QUEUE_SHARE:g})")
+
+
+def _little_why(v: Verdict) -> str:
+    """The role's why: the closed loop's leading term and its reading, or the status of its absent input."""
+    lt = v.little
+    if not lt.get("dominant"):
+        return f"; closed loop X = N / (R + Z): the leading term not measured: {lt.get('status')}"
+    return f"; closed loop X = N / (R + Z): {_little_lead(lt)}" + (f": {lt['reading']}" if lt.get("reading") else "")
+
+
+def _little_text(v: Verdict) -> str:
+    """The page's closed-loop line: X = N / (R + Z) with R split into TTFT and decode, the leading term, the producer
+    queue's share and the loop bound with it gone, the reading; an absent input by its status, never a 0."""
+    lt = v.little
+    if lt.get("little_req_s") is None:
+        return f"X = N / (R + Z) not measured: {lt.get('status') or 'no closed-loop row (atom_cap_little)'}"
+    r = (f"TTFT {lt['ttft_s']:.2f} + decode {lt['decode_s']:.2f}" if lt.get("decode_s") is not None
+         else f"R {lt['latency_s']:.2f}")
+    out = (f"X = N / (R + Z) = {lt['little_req_s']:.3f} req/s = {lt['conc']:.0f} / ({r} + Z {lt['z_s']:.2f} s), "
+           f"measured {lt['req_s']:.3f} req/s")
+    if lt.get("dominant"):
+        out += f"; {_little_lead(lt)}"
+        q, b = lt.get("producer_queue_s"), lt.get("bound_req_s")
+        if q is None and not v.aggregated:  # an aggregated server has no producer queue
+            out += f"; producer queue not measured ({NO_QUEUE})"
+        elif not v.aggregated:
+            out += (f"; producer queue {q:.2f} s = {lt['queue_share']:.1%} of R + Z"
+                    + (f", the loop bound with it gone {b:.3f} req/s ({b / lt['req_s'] - 1:+.1%})" if b else ""))
+        out += f"; {lt['reading']}" if lt.get("reading") else ""
+    return out + (f"; {lt['status']}" if lt.get("status") else "")
+
+
 # -- tracepoints ----------------------------------------------------------------------------
 def _tp_read(tp, v: Verdict, source: str) -> None:
     """The engine's tracepoint summaries (atom.tp_summary) into v.tp, once; a trace without tp notes
@@ -1556,6 +1633,9 @@ def _binding(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
             _unjudge(v, f"{NO_SPARE} ({v.ceiling['source']}): whether the producer is full cannot be told")
     if p:
         v.binding_why += _loop_text(v)
+    if v.little:
+        v.little["reading"] = _little_read(v)
+        v.binding_why += _little_why(v)
     miss = _held_missing(p.get("handoff") or {}) if p and not ho else ""
     kvt = p.get("kv_gate_time") if p else None
     if miss and kvt is not None and kvt >= HANDOFF_GATE_TIME:  # the hand-off rule could fire, but its input is missing
@@ -2818,6 +2898,7 @@ def build(trace: str, ceiling: float | None = None, register: str | None = None,
         hold = _decode_hold(tp, v)
         v.quantiles = _quantiles(tp)
         _ttft(tp, v)
+        _little(tp, v)
         _health(tp, v)
         _tp_read(tp, v, "run trace")
         if v.decode:
@@ -2930,6 +3011,7 @@ def render_md(v: Verdict) -> str:
                 f"{' (' + rank + '; '.join(v.failing) + ')' if v.failing else ''}"
                 f"{'; structural: ' + '; '.join(_fail_label(c) for c in v.structural) if v.structural else ''}; {tail}**"), "",
                f"Run `{v.run}` point `{v.point}`. {v.binding_why}.", ""]
+    out += [f"Closed loop (Little): {_little_text(v)}.", ""]
     if v.flags:
         fl = "; validity flags: " + "; ".join(f.split(";")[0] for f in v.flags)
         out[0] = out[0][:-2] + fl + "**" if out[0].endswith("**") else out[0].removesuffix(".") + fl + "."
@@ -3106,7 +3188,8 @@ def main_verdict(args) -> int:
           "decode_index": v.decode_index, "decode_peers": v.decode_peers, "decode_ref_why": v.decode_ref_why,
           "notes": v.notes, "invalid": v.invalid, "unjudged": v.unjudged, "health": v.health,
           "fill": v.fill, "ceiling": v.ceiling, "account": v.account, "flags": v.flags, "store": v.store, "hold": v.hold,
-          "pacing": v.pace, "capacity": v.capacity, "storeload": v.storeload, "head": v.head, "tool": v.tool}
+          "pacing": v.pace, "capacity": v.capacity, "little": v.little, "storeload": v.storeload, "head": v.head,
+          "tool": v.tool}
     if v.tp:  # only with tp notes: a page without them stays as it was
         js["tp"] = v.tp
     for c in js["criteria"]:

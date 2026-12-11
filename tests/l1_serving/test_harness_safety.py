@@ -227,6 +227,51 @@ def test_remote_discovery_fills_a_node_without_rows_and_notes_the_rest(H, env, c
     assert "by hand" not in err
 
 
+@pytest.mark.parametrize("case", ["dropped", "shadowed"])
+def test_the_pre_check_refuses_a_hook_env_without_the_hook(H, env, tmp_path, capsys, case):
+    """A server launched with ATOM_SYSPROF_SPANS=1 whose PYTHONPATH was set after the hook's line (the runtime dir
+    dropped): the agent's hook state refuses the run before any observer, in the exact words 'hostview env --check'
+    prints. Another sitecustomize dir before the runtime dir, which may run the runtime's, and a server without the
+    hook env stay notes."""
+    import importlib.util
+
+    sp = importlib.util.spec_from_file_location("sysprof_rt_agent_precheck", SRC / "runtime" / "atom_sysprof_agent.py")
+    agent = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(agent)
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text("")
+    pythonpath = {"dropped": "/opt/atom", "shadowed": f"{site}:{agent.RUNTIME}"}[case]
+    why = {"dropped": "ATOM_SYSPROF_SPANS=1 but no PYTHONPATH entry is a sysprof runtime dir (sitecustomize.py beside "
+                      "atom_sysprof_spans.py): the hook never loads; PYTHONPATH='/opt/atom'",
+           "shadowed": f"ATOM_SYSPROF_SPANS=1 but {site} holds a sitecustomize before the sysprof runtime dir "
+                       f"{agent.RUNTIME} on PYTHONPATH: Python imports only the first sitecustomize, so the hook loads "
+                       "only if that one runs the next (as the runtime's own does)"}[case]
+    hooked = {**_server(10, 1, "aggregated"),
+              "hook": agent.hook_state({"ATOM_SYSPROF_SPANS": "1", "PYTHONPATH": pythonpath}, None, [])}
+    plain = {**_server(11, 2, "aggregated"), "hook": agent.hook_state({"PYTHONPATH": "/opt/atom"}, None, [])}
+    calls = []
+    dr = driver(H, env, servers=[{"name": "srv", "role": "standalone", "url": "http://127.0.0.1:1"},
+                                 {"name": "other", "role": "standalone", "url": "http://127.0.0.1:2"}],
+                load={"url": "http://127.0.0.1:1"})
+    dr.hosts = {h: Place(h, calls, answers=READS) for h in dr.hosts}
+    dr.nodes = {n: Place(n, calls, answers={**READS, "discover": {"servers": [hooked, plain], "routers": []}})
+                for n in dr.nodes}
+    dr.growth_s = 0.0
+    if case == "shadowed":
+        dr.precheck()  # no Stop: not told
+        out = capsys.readouterr().out
+        assert (f"pre-check [note] srv hook: hook may not load on srv (relaunch with the runtime dir first, or "
+                f"continue) [{why}]") in out and "REFUSED" not in out
+        return
+    with pytest.raises(H.driver.Stop) as e:
+        dr.precheck()
+    assert str(e.value) == ("pre-check refused: srv hook: refused: srv has the hook env but not the hook: " + why
+                            + "; relaunch it with 'hostview env''s PYTHONPATH applied after every other change to "
+                              "PYTHONPATH")
+    assert not [c for _w, c, _o in calls if c in ("observers-start", "collect-start")]
+
+
 def test_remote_discovery_leaves_out_a_process_another_node_names(H, env):
     seen = {"hostname": "A", "pid_ns_inode": 7, "servers": [_server(10, 1, "aggregated")], "routers": []}
     dr = driver(H, env, hosts=[{"name": "A", "exec": []}], nodes=[{"name": "N0"}, {"name": "N1"}],

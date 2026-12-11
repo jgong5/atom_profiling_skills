@@ -94,6 +94,9 @@ FROM (SELECT EXTRACT_ARG(arg_set_id, 'debug.events_kv_transfer') AS kv,
              coalesce(EXTRACT_ARG(arg_set_id, 'debug.events_status'), 'present') AS st
       FROM slice WHERE name = 'profiling window')
 WHERE kv IS NOT NULL OR NOT EXISTS (SELECT 1 FROM _atom_card_na WHERE section = 'capacity')
+-- the closed loop (atom.capacity): X = N / (R + Z), the term that leads and the producer queue's share (ord 110-111)
+UNION ALL
+SELECT ord, section, item, value, note FROM atom_cap_little_card
 -- producer PP stages
 UNION ALL
 SELECT 200 + stage, 'producer PP stage', printf('stage %d', stage),

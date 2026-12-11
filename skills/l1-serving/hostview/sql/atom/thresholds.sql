@@ -65,6 +65,7 @@ SELECT column1 AS name, column2 AS value, column3 AS unit, column4 AS rule FROM 
   ('producer_spare_full', 0.10, 'share of the full rate', 'the producer is full within this ...'),
   ('producer_queue_full', 0.5, 'x the client TTFT', '... or when its queue is over this ...'),
   ('producer_backlog', 0.5, 'share of the window', '... or when at least 50 requests wait more than this'),
+  ('loop_queue_share', 0.10, 'share of R + Z', 'the closed loop reads demand / latency bound (not admission) only with the producer queue at most this'),
   ('handoff_held', 0.25, 'share of the KV pool', 'the hand-off limits: finished requests hold over this while the kv gate is closed ...'),
   ('handoff_gate_time', 0.25, 'share of the window', '... with kv_blocks the dominant gate at least this long'),
   ('decode_parked', 0.05, 'share of resident seats', 'or the hand-off limits: parked P->D loads over this'),
