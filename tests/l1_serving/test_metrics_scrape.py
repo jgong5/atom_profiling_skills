@@ -147,7 +147,24 @@ def server():
     srv.shutdown()
 
 
-def scraper(tmp_path, targets, *extra, stop_after=None, term_after=None):
+def wait_for(cond, what: str, proc, deadline_s: float = 30.0) -> None:
+    end = time.monotonic() + deadline_s
+    while not cond():
+        assert proc.poll() is None, f"{what}: the scraper exited ({proc.returncode})"
+        if time.monotonic() >= end:
+            proc.kill()
+            raise AssertionError(f"{what}: not within {deadline_s:g} s")
+        time.sleep(0.1)
+
+
+def complete_lines(path: Path) -> list[str]:
+    """The lines a writer has finished: a poll may read the last one mid-write."""
+    return path.read_text().split("\n")[:-1] if path.exists() else []
+
+
+def scraper(tmp_path, targets, *extra, until=None, term=False):
+    """until=(target or None, n): once scrape.jsonl holds n complete records of that target (of any target with
+    None), stop the scraper by SIGTERM when term, else by the stop file."""
     tel = tmp_path / "telemetry"
     specs = [x for name, d in targets.items()
              for x in ("--target", ",".join([f"{name}={d['url']}", *(f"{k}={v}" for k, v in d.items() if k != "url")]))]
@@ -156,12 +173,14 @@ def scraper(tmp_path, targets, *extra, stop_after=None, term_after=None):
             "--stop-file", str(tmp_path / "STOP"), *specs, "--interval", "0.3", *extra]
     t0 = time.time()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if stop_after is not None:
-        time.sleep(stop_after)
-        (tmp_path / "STOP").touch()
-    if term_after is not None:
-        time.sleep(term_after)
-        p.send_signal(signal.SIGTERM)
+    if until is not None:
+        (target, n), jsonl = until, tel / "scrape.jsonl"
+        wait_for(lambda: sum(target in (None, json.loads(ln)["target"]) for ln in complete_lines(jsonl)) >= n,
+                 f"{n} complete {target or 'any'} records in scrape.jsonl", p)
+        if term:
+            p.send_signal(signal.SIGTERM)
+        else:
+            (tmp_path / "STOP").touch()
     _, err = p.communicate(timeout=60)
     return p.returncode, err, tel, (t0, time.time())
 
@@ -173,7 +192,7 @@ def read_records(tel: Path) -> list[dict]:
 
 def test_scrape_records_errors_and_gzip(tmp_path, server):
     targets, hits = server
-    rc, err, tel, (t0, t1) = scraper(tmp_path, targets, stop_after=1.6)
+    rc, err, tel, (t0, t1) = scraper(tmp_path, targets, until=("prefill", 3))
     assert rc == 0, err
     assert "stop (stop-file)" in err and "gzipped to scrape.jsonl.gz" in err
     assert not (tel / "scrape.jsonl").exists()
@@ -203,10 +222,10 @@ def test_scrape_records_errors_and_gzip(tmp_path, server):
 
 def test_sigterm_then_restart_with_mooncake_appends_a_member(tmp_path, server):
     targets, _hits = server
-    rc, err, tel, _ = scraper(tmp_path, targets, term_after=1.0)
+    rc, err, tel, _ = scraper(tmp_path, targets, until=(None, 1), term=True)
     assert rc == 0 and "stop (signal SIGTERM)" in err, err
     first = read_records(tel)
-    rc, err, tel, _ = scraper(tmp_path, targets, "--mooncake", stop_after=0.8)
+    rc, err, tel, _ = scraper(tmp_path, targets, "--mooncake", until=("store0", 1))
     assert rc == 0 and "stop (stop-file)" in err, err
     recs = read_records(tel)  # both gzip members
     assert recs[: len(first)] == first and len(recs) > len(first)

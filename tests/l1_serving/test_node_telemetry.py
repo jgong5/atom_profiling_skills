@@ -344,18 +344,34 @@ def test_restart_appends_without_a_second_header(tmp_path, fake):
     assert text.count("epoch,gpu") == 1
 
 
-def run_cli(tmp_path, fake, *extra, stop_after=None, term_after=None):
+def wait_for(cond, what: str, proc, deadline_s: float = 30.0) -> None:
+    end = time.monotonic() + deadline_s
+    while not cond():
+        assert proc.poll() is None, f"{what}: the sampler exited ({proc.returncode})"
+        if time.monotonic() >= end:
+            proc.kill()
+            raise AssertionError(f"{what}: not within {deadline_s:g} s")
+        time.sleep(0.1)
+
+
+def complete_lines(path: Path) -> list[str]:
+    """The lines a writer has finished: a poll may read the last one mid-write."""
+    return path.read_text().split("\n")[:-1] if path.exists() else []
+
+
+def run_cli(tmp_path, fake, *extra, until, term=False):
+    """until=(what, cond(out)): once cond holds, stop the sampler by SIGTERM when term, else by the stop file."""
     out, stop = tmp_path / "out", tmp_path / "STOP"
     rt = shutil.copytree(RUNTIME, tmp_path / "runtime", ignore=shutil.ignore_patterns("__pycache__"))
     argv = [sys.executable, "-I", str(rt / "atom_sysprof_node.py"), "--out", str(out), "--stop-file", str(stop),
             "--host", "h1", "--proc", str(fake.proc), "--sys", str(fake.sys), *extra]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if stop_after is not None:
-        time.sleep(stop_after)
-        stop.touch()
-    if term_after is not None:
-        time.sleep(term_after)
+    what, cond = until
+    wait_for(lambda: cond(out), what, p)
+    if term:
         p.send_signal(signal.SIGTERM)
+    else:
+        stop.touch()
     _, err = p.communicate(timeout=30)
     return p.returncode, err, out, json.loads((out / "sampler-h1.json").read_text())
 
@@ -364,7 +380,9 @@ def test_cli_stop_file_with_gpuclk_child(tmp_path, fake):
     fake.gpu("card0", "0000:03:00.0", busy=40, vram=1 << 30, hwmon=True)
     fake.process(700, "ATOM::TP0", "ATOM::TP0", ticks=1)
     fake.kfd(700, 1111, evicted_ms=0, vram=1 << 30)
-    rc, err, out, st = run_cli(tmp_path, fake, stop_after=3.5)
+    rc, err, out, st = run_cli(tmp_path, fake, until=(
+        "three gpu rows and a gpuclk row",  # each CSV starts with its header
+        lambda out: len(complete_lines(out / "gpu-h1.csv")) > 3 and len(complete_lines(out / "gpuclk-h1.csv")) > 1))
     assert rc == 0, err
     assert (st["status"], st["stop_reason"], st["schema"]) == ("stopped", "stop-file", "atom.sysprof.node/1")
     assert st["ticks"] >= 3 and st["rows"]["gpu"] >= 3 and st["max_rss_mib"] > 0
@@ -379,7 +397,8 @@ def test_cli_stop_file_with_gpuclk_child(tmp_path, fake):
 
 
 def test_cli_sigterm_and_no_gpuclk(tmp_path, fake):
-    rc, err, _out, st = run_cli(tmp_path, fake, "--no-gpuclk", term_after=1.5)
+    rc, err, _out, st = run_cli(tmp_path, fake, "--no-gpuclk", term=True,
+                                until=("sampler-h1.json", lambda out: (out / "sampler-h1.json").exists()))
     assert rc == 0, err
     assert (st["stop_reason"], st["gpuclk"]) == ("signal SIGTERM", "off (--no-gpuclk)")
 
