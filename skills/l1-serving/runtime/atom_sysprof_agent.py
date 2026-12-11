@@ -875,7 +875,11 @@ def scrape_argv(a) -> list[str]:
 
 
 def collector_argv(a) -> list[str]:
-    return ["--out", str(node_dir(a)), "--spans-dir", str(a.spans_dir or node_dir(a) / "spans"),
+    """A default recording's collector (--title-prefix) samples the processes with that title, a span mode one the
+    writers of the spans dir's drain files."""
+    found = (["--title-prefix", a.title_prefix] if a.title_prefix else
+             ["--spans-dir", str(a.spans_dir or node_dir(a) / "spans")])
+    return ["--out", str(node_dir(a)), *found, "--proc", str(a.proc),
             "--cpu-period", str(a.cpu_period), "--max-austin", str(a.max_austin), "--stop-timeout", str(a.stop_timeout),
             *(["--rates", a.rates] if a.rates else []), *(["--duration", str(a.duration)] if a.duration else []),
             *(["--host", a.host] if a.host else [])]
@@ -893,7 +897,7 @@ OBSERVERS = (
              stop_file=lambda a: a.run / "telemetry" / "STOP-scrape", log=lambda a: a.run / "telemetry" / "scrape.log"),
     Observer("collector", "atom_sysprof_collector.py", "node", False, "node", collector_argv,
              stop_file=lambda a: node_dir(a) / "STOP", log=collector_log),
-    Observer("austin", "austin_tap.py", "collector", True, "austin",
+    Observer("austin", "austin_tap.py", "collector", False, "austin",
              lambda a: ["--austin", a.austin, "--tap", str(RUNTIME / "austin_tap.py")],
              stop_file=lambda a: node_dir(a) / "STOP", log=lambda a: node_dir(a) / "samples"),
 )
@@ -1017,7 +1021,9 @@ def cmd_collect_start(a) -> dict:
     clear_stop_file(stop_file)
     argv = [sys.executable, "-I", str(RUNTIME / col.script), *col.argv(a), "--stop-file", str(stop_file)]
     austin = {"status": "not configured"}
-    if getattr(a, aus.option):
+    if getattr(a, aus.option) and aus.spans_only and a.title_prefix:
+        austin = {"status": "off: it runs in span mode only"}
+    elif getattr(a, aus.option):
         try:
             r = subprocess.run([a.austin, "-V"], capture_output=True, text=True, timeout=10, check=False)
             text = (r.stdout + r.stderr).strip().splitlines()
@@ -1234,6 +1240,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("collect-start", "collect-stop"):
         p[name].add_argument("--node")
     p["collect-start"].add_argument("--spans-dir")
+    p["collect-start"].add_argument("--title-prefix", help="a default recording: the processes titled <prefix>::")
     p["collect-start"].add_argument("--duration", type=float, default=0.0)
     p["collect-start"].add_argument("--austin")
     p["collect-start"].add_argument("--rates")

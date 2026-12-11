@@ -527,6 +527,8 @@ def write_process(
                 notes.append(f"{tag}: span targets {what}: {tg[f'{cls}_names']}")
         if tg["unused"]:
             notes.append(f"{tag}: {tg['unused']} span targets in modules this process never imported")
+    elif rec.mojo:  # no drain file's thread registry: austin's MainThread is the pid, its other threads unnamed
+        threads[rec.pid] = "MainThread"
 
     clk, cpu_rows, comm = 100, {}, {}
     if rec.threads_csv:

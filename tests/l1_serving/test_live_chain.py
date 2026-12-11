@@ -16,7 +16,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 import tomllib
 from pathlib import Path
 
@@ -186,14 +185,6 @@ def run(argv, env, **kw) -> subprocess.CompletedProcess:
     return r
 
 
-def wait_for(cond, what: str, proc=None, deadline_s: float = 120.0) -> None:
-    end = time.monotonic() + deadline_s
-    while not cond():
-        assert proc is None or proc.poll() is None, f"{what}: the recorder exited ({proc.returncode})"
-        assert time.monotonic() < end, f"{what}: not within {deadline_s:g} s"
-        time.sleep(0.1)
-
-
 def hook_env(env: dict, spans_root: Path) -> dict:
     """`hostview env`'s exports, PYTHONPATH extending the server's own (the ATOM checkout)."""
     out = {}
@@ -205,8 +196,9 @@ def hook_env(env: dict, spans_root: Path) -> dict:
     return out
 
 
-def chain(tmp: Path, spans: bool) -> tuple[Path, dict, dict]:
-    """One L1 run with the host view: (run dir, the server's recorded environment, the commands' environment)."""
+def chain(tmp: Path, spans: bool, austin: Path | None = None) -> tuple[Path, dict, dict]:
+    """One L1 run with the host view, austin when given: (run dir, the server's recorded environment, the commands'
+    environment)."""
     path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
                            if not os.access(os.path.join(d, "prometheus"), os.X_OK))
     env = {k: v for k, v in os.environ.items() if k != "ATOMESH_PROMETHEUS_BIN"}
@@ -227,7 +219,8 @@ def chain(tmp: Path, spans: bool) -> tuple[Path, dict, dict]:
                                                          env).stdout
         draft = tomllib.loads(spec.read_text())  # the user's edits: the host, its node and server, a short scrape
         hf.write(spec, {"gate": draft["gate"], "load": {**draft["load"], "aiperf": t["aiperf"], "poll_s": 0.3},
-                        "record": {"scrape_interval_s": 1.0, "tail_s": 0.5, "gpuclk": False, "title_prefix": PREFIX},
+                        "record": {"scrape_interval_s": 1.0, "tail_s": 0.5, "gpuclk": False, "title_prefix": PREFIX,
+                                   "austin": str(austin or "")},
                         "hosts": [{"name": "A", "exec": hf.ssh(t, skew_ns=SKEW_US * 1000), **fake}],
                         "nodes": [{"name": "N0", "host": "A", **fake}],
                         "servers": [{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}"}],
@@ -237,7 +230,7 @@ def chain(tmp: Path, spans: bool) -> tuple[Path, dict, dict]:
                                 "--confirm", "--wait-s", "180", "--growth-s", "0.5"], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         state = rd / "host" / "state.json"
-        wait_for(lambda: state.exists() and "aiperf_started" in json.loads(state.read_text()), "AIPerf awaited", rec)
+        hf.wait_for(lambda: state.exists() and "aiperf_started" in json.loads(state.read_text()), "AIPerf awaited", rec)
         run([*t["aiperf"][1:], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
              "--benchmark-duration", PHASE_S, "--output-artifact-dir", adir], env)
         assert rec.wait(timeout=300) == 0, (rd / "host" / "record.log").read_text()[-3000:]
@@ -293,4 +286,17 @@ def test_span_mode_on_a_live_chain(tp_bin, tmp_path):
     assert b["host"]["spans"] is True and b["host"]["roles"]
     assert b["host"]["tp_state"].startswith("armed (") and b["host"]["tp_state"].endswith("/tracepoints.py)")
     assert b["host"]["records_lost"] == 0
+    assert leftovers(tmp_path) == []
+
+
+def test_austin_samples_the_server_processes_of_a_default_live_chain(tp_bin, tmp_path):
+    rd, _, _ = chain(tmp_path, spans=False, austin=hf.fake_austin(tmp_path / "austin"))
+    nd = rd / "host" / "nodes" / "N0"
+    procs = [json.loads(x) for x in (nd / "procs.jsonl").read_text().splitlines()]
+    assert [(p["role"], p["title"].split()[0], "drain" in p, p["mojo"]) for p in procs] == [
+        ("engine", f"{PREFIX}::EngineCore", False, f"samples/{procs[0]['pid']}.mojo")]
+    assert (nd / procs[0]["mojo"]).stat().st_size > 64
+    row = next(x for x in (rd / "artifacts" / "host" / "card.md").read_text().splitlines()
+               if x.startswith("| S0-A · EngineCore | running 100%"))
+    assert row.endswith(" s sampled; busiest on CPU: busy_loop |")
     assert leftovers(tmp_path) == []

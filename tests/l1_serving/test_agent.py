@@ -493,6 +493,25 @@ def test_collector_starts_once_stops_on_stop_and_falls_back_to_sigterm(tmp_path,
             os.kill(out["pid"], signal.SIGKILL)
 
 
+@pytest.mark.parametrize("spans_only", [False, True])
+def test_a_default_collect_start_reads_the_austin_rows_spans_only(tmp_path, monkeypatch, capsys, spans_only):
+    import harness_fixture as hf
+
+    run, fake = tmp_path / "run", roots(tmp_path)
+    monkeypatch.setitem(agent.OBSERVER, "austin", agent.OBSERVER["austin"]._replace(spans_only=spans_only))
+    assert agent.main(["--run", str(run), *map(str, fake), "collect-start", "--node", "N0", "--title-prefix", "T",
+                       "--austin", str(hf.fake_austin(tmp_path / "austin")), "--stop-timeout", "5"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    try:
+        cj = run / "nodes/N0/collector.json"
+        wait_for(cj.exists, what="collector.json")
+        argv = json.loads(cj.read_text())["argv"]
+    finally:
+        call(*fake, "collect-stop", "--node", "N0", "--timeout", "30", run=run)
+    assert (out["austin"]["status"], "--austin" in argv, argv[argv.index("--title-prefix") + 1]) == (
+        ("off: it runs in span mode only", False, "T") if spans_only else ("on", True, "T"))
+
+
 def test_collector_liveness_reads_snapshot_epoch_never_mtime(tmp_path):
     live, now, mono = agent.snapshot_live, time.time(), time.monotonic()
     cj = tmp_path / "collector.json"

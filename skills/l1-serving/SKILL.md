@@ -81,8 +81,9 @@ on Python 3.12 (`tomllib`). `<cache>` is `/workspace/.cache/atom-profiling`.
 
 austin's cost qualifies it for the default host view: request rate +0.39%
 (95% interval -1.81% to +2.59%) on and off over 10 pairs, Qwen3-0.6B TP1 on
-one MI308X in span mode (#117). The collector samples only the processes the
-hook armed, so austin runs in span mode only until #185.
+one MI308X in span mode (#117). austin runs in both modes: in span mode the
+collector samples the processes the hook armed, in the default mode those
+titled `<title_prefix>::` when the profiling phase starts.
 
 ## Steps
 

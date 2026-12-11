@@ -303,10 +303,14 @@ class Driver:
                 if on]
         what.append(f"collectors on {', '.join(sorted({s['node'] for s in self.m['servers']}))} over the profiling "
                     "phase" + (" with austin" if rec["austin"] else ""))
-        armed = [s["name"] for s in self.m["servers"] if s.get("snapshot") and (
-            (read_json(self.root / s["snapshot"]) or {}).get("hook") or {}).get("armed")]
+        armed = [s["name"] for s in self.m["servers"] if self._armed(s)]
         return (f"hosts {', '.join(self.hosts)}: {'; '.join(what)}; spans "
                 + (f"on ({', '.join(armed)})" if armed else "off"))
+
+    def _armed(self, server: dict) -> bool:
+        """The server's launch snapshot shows the hook armed (span mode)."""
+        return bool(server.get("snapshot") and ((read_json(self.root / server["snapshot"]) or {}).get("hook") or {})
+                    .get("armed"))
 
     def _observer(self, w: Where, opts: dict) -> dict:
         st = w.call("status", check=False)
@@ -538,11 +542,13 @@ class Driver:
 
     def collectors(self, duration: float) -> None:
         rec = self.spec["record"]
+        spans = {s["node"] for s in self.m["servers"] if self._armed(s)}  # else the collector finds them by title
         for n in self.m["nodes"]:
             if not any(s["node"] == n["name"] for s in self.m["servers"]):
                 continue
             opts = {"node": n["name"], "duration": duration, "rates": rec["rates"] or None,
-                    "austin": rec["austin"] or None, "spans_dir": n.get("spans_dir")}
+                    "austin": rec["austin"] or None, "spans_dir": n.get("spans_dir"),
+                    "title_prefix": None if n["name"] in spans else rec["title_prefix"]}
             r = self.where(n["name"]).call("collect-start", opts, check=False)
             self.started_collect[n["name"]] = bool(r.get("pid"))
             if not r.get("ok", True):
@@ -943,7 +949,7 @@ def plan(s: dict) -> dict:
     procs += [f"collector on node {n} once the pre-check finds a server there ({austin})" for n in bare]
     intr = ["observers: node sampler (/proc, /sys reads), /metrics scraper (HTTP GET), collectors (SCHED_IDLE)"]
     if rec["austin"]:
-        intr.append(f"austin ptrace sampling of armed processes at {rec['rates']}")
+        intr.append(f"austin ptrace sampling of the ATOM processes at {rec['rates']}")
     places = len(s["hosts"]) + len(s["nodes"])
     installs = (["runtime/*.py copied into <run_dir>/host/runtime (one hook version for the recording)"]
                 if s["run"]["shared_fs"] else
