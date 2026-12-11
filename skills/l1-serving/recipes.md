@@ -142,6 +142,18 @@ it through PerfettoSQL (Reading a trace); people open it at
 `$HV` is `python3 -m hostview` with `PYTHONPATH=<skill-dir>:<perfetto dir>`
 and `ATOM_SYSPROF_TP_BIN` set (SKILL.md, Setup).
 
+## Parts
+
+| Part | Where | Runs |
+|---|---|---|
+| hook | `runtime/sitecustomize.py`, `atom_sysprof_spans.py`, `atom_sysprof_catalog.py`, `drain.py` | span mode, inside every armed ATOM server process: stdlib, CPython 3.12 `sys.monitoring` local events; per-phase spans into an mmap ring, drained once a second; arms ATOM's tracepoint module when the tree has it |
+| collector | `runtime/atom_sysprof_collector.py`, `austin_tap.py` | one per node (pid namespace), SCHED_IDLE, nice 19: per-thread CPU, optional austin stacks; it samples only processes whose drain file proves they are armed |
+| node sampler | `runtime/atom_sysprof_node.py`, `gpuclk_sampler.py` | one per host, outside containers, nice 19: GPU busy, clocks, power, KFD evictions, NIC, memory, run queue |
+| scraper | `runtime/atom_sysprof_metrics.py` | on the load node: each server's and the router's `/metrics` every `scrape_interval_s` |
+| agent | `runtime/atom_sysprof_agent.py` | behind each exec prefix, on demand: host facts, clocks, discover, the pre-check, snapshots, observers and collectors, log slices, pack |
+| recorder | `hostview/record.py` (`$HV record`) | the driver: install, pre-check, observers, the wait for AIPerf's profiling phase, the collectors over it, clocks, log slices, pack |
+| analysis | `hostview/` (`$HV analyze`, `export-run`, `card`, `verdict`, `compare`, ...) | anywhere with the run directory; no GPU, never imports ATOM |
+
 ## Spec
 
 `spec.toml`, schema `atom.sysprof.spec/1`, read with `tomllib`. `$HV init`
@@ -305,7 +317,11 @@ has one (ROCm/ATOM#4348). More knobs, read by
 `ATOM_ENABLE_METRICS_DEVICE_TIMER=1` and `OFFLOAD_PROFILE=1` are run
 settings, not ATOM changes: without the first the decode and stage forward
 seconds read `device timer off`, without the second the Store load lines
-read `OFFLOAD_PROFILE off`.
+read `OFFLOAD_PROFILE off`. `$HV env` prints both as recommended.
+
+A server started without the hook keeps its metrics, logs, node telemetry
+and AIPerf; its span sections read `not measured: <server> not launched
+with the sysprof hook env` (M-HOOK).
 
 ## The recording
 
@@ -331,9 +347,28 @@ read `OFFLOAD_PROFILE off`.
 ```
 
 In span mode the drains stay in the servers' own spans dir, which `run.json`
-names. The phase's summary (its window, AIPerf's counts, tok/s by ATOM's
-`interactivity.agentic_throughput` or `M-IA`, the transfer events of each
-log slice) is computed from these files when read.
+names.
+
+The pre-check, read-only and signalling no process, prints one row per
+item (refused, ok, or a note with its cause): per server, its process on
+the URL's port, its role against its argv (a mismatch is refused), its
+GPUs (tp x pp x dp, without dp under `--enable-dp-attention`), hook state,
+Python, ATOM root and `interactivity.py`, and log; the GPUs in all; the run
+dir writable from each node; per node, the free disk against the spans
+dir's growth over 10 s times `[load] duration_s`; austin and ptrace when
+configured; each host's Python and GPU telemetry. The analysis rows are
+`$HV init`'s.
+
+The phase's summary, the trace's `profiling window` slice args, is computed
+from these files when read (`hostview/pointsum.py`): the window (first
+request start to last request end of the profiling records, on the AIPerf
+host's clock), the AIPerf phase ranges, the concurrency, completed and
+failed requests, cancelled ones (from AIPerf's phase-complete log line
+only), tok/s by ATOM's `interactivity.agentic_throughput` (the InferenceX
+method) or `null` with `M-IA`, AIPerf's own `total_token_throughput` beside
+it (never compared with the other), `tpot_p90_ms`, TTFT p50 / p90 and
+requests per second over the successful records (linear percentiles), and
+the transfer events of each server's log slice inside the window.
 
 ## Statuses
 
@@ -345,8 +380,13 @@ are `hostview/coverage.py`'s. The importer writes each as an
 `host.missing` names each with its input. On the verdict page a criterion
 reads pass, FAIL, `not judged: <terms> not measured` (any unmeasured term;
 never a pass), `not decided` (a value whose bound straddles the target) or
-a status. Compare prints `not comparable: <series> absent on A|B`. An
-analysis reads `ok`, `failed: <step> exit <n>` or `not run: <why>`.
+a status. `not applicable` gives its reason (`no Store in the
+deployment`, `aggregated server: no P/D hand-off`). The verdict adds one
+status of its own, M-CEIL: `not measured: no producer ceiling (...)` with
+its cause (`hostview/verdict.py: M_CEIL`). Compare prints `not comparable:
+<series> absent on A|B`. Kernel-level parts (D2's collective waits) read
+`kernel-level (out of scope)`. An analysis reads `ok`, `failed: <step>
+exit <n>` or `not run: <why>`.
 
 ## What each analysis needs
 
@@ -394,8 +434,9 @@ preemption. An older patch's note (b < 2^32) reads consumer rank 0.
 | hook (span mode) | every armed server process, local `sys.monitoring` events | once per pass, step, RPC, request or send, never per token | about 1.3 us a span on a VM (+2.3 us with thread CPU), about half on bare metal; an argument capture 1.2-2.5 us | the spans per unit of work per role: `runtime/atom_sysprof_catalog.py`; lost records: the card, `host.records_lost` |
 | collector | each node's pid namespace, SCHED_IDLE, nice 19 | /proc every 1 s | its own CPU share | `host/nodes/<node>/collector.json` (`self_cpu_core_pct`) |
 | austin (optional, span mode) | started by the collector per armed process, ptrace permission | the `rates`, per role | its CPU, separately | `collector.json` (`austin_cpu_s`, `tap_cpu_s`) |
-| node sampler, gpuclk | each host outside containers, nice 19, an ordinary user | 1 s | CPU per tick, max RSS | `host/telemetry/sampler-<host>.json` |
+| node sampler, gpuclk | each host outside containers, nice 19, an ordinary user | 1 s | CPU per tick, max RSS | `host/telemetry/sampler-<host>.json`, `gpuclk-<host>.log` |
 | scraper | the load node, SCHED_IDLE, nice 19, HTTP GET only | every `scrape_interval_s` per target | one `/metrics` render per target per round | `host/telemetry/targets.json`, error records |
+| AIPerf (the user's) | the load node | the load itself | its server-metrics polling at 10 s (`AIPERF_SERVER_METRICS_COLLECTION_INTERVAL=10`) instead of 0.333 s, so it does not compete with streaming on the API server | `host/aiperf/` |
 | analysis | the host running `$HV analyze`, after the recording | once | minutes and GB per run (a 120 s detail cut: about 4-5 min at 8 cores) | `artifacts/host/analysis.json` (seconds per step) |
 
 ## Analysis commands
@@ -404,7 +445,7 @@ preemption. An older patch's note (b < 2^32) reads consumer rank 0.
 window the detail cut); run them by hand for other cuts or traces.
 
 ```
-$HV export-run <run_dir>/host --point profiling -o run.pftrace.gz [--cut A:B ...]   # one trace, every node
+$HV export-run <run_dir>/host --point profiling -o run.pftrace.gz [--cut A:B ...]   # one trace, every node (pids namespaced)
 $HV export-run <run_dir>/host --window-from <epoch> --window-to <epoch> --pad 5 --no-aggregate -o detail.pftrace.gz
 $HV card <trace> [--json]                                            # the bottleneck card
 $HV query <trace> --include atom.<module> "<SQL>" [--json]
@@ -423,6 +464,15 @@ aggregates. A trace takes its name only when complete: an export that lost
 data exits non-zero and leaves `<out>.partial`; a number from a trace whose
 export log lists problems is not a result.
 
+Without `--point`, `export-run` reads only the node directories, over the
+window given in epoch seconds: any directory holding collector output as
+`nodes/<node>/` (a `run.json` beside them, when present, still names the
+nodes and their clocks) exports that way, with no engine, node-sampler or
+AIPerf tracks. Check such output before reading it: every armed process
+has a drain file, no records are lost (`lost` per process in the export
+log), and the card's span-target rows show none absent from the build and
+none refused.
+
 ## Reading a trace
 
 - Agents: `$HV card <trace>`, each row with its number and a note, then
@@ -436,11 +486,14 @@ export log lists problems is not a result.
 - Modules: `atom.spans` (span ledger), `atom.cpuprof` (hot functions),
   `atom.stages` (which PP stage paces the pipeline: compute, waiting for its
   GPU, or upstream), `atom.pdsend` / `atom.pdsend_detail` (P->D send phases
-  and stall events with a likely cause), `atom.gc`, `atom.gpu` (clocks and
+  and stall events with a likely cause; the sends of a send subprocess or,
+  ATOM's default, of a runner, whose queue wait and write per send come from
+  the ROCm/ATOM#4348 tracepoints, else `not measured: needs ROCm/ATOM#4348
+  tracepoints or ROCm/ATOM#4369 pd_send_phase_seconds`), `atom.gc`, `atom.gpu` (clocks and
   power per stage GPU), `atom.health` (KFD evictions, node memory),
   `atom.router` (5xx, GoAway, retries per second), `atom.agentx` (multi-turn
   hand-off: decode prefix hit, bytes per request, the collapse detector),
-  `atom.tp` (the engine's tracepoints: per-request TTFT chain, exact send
+  `atom.tp` (the engine's tracepoints, ROCm/ATOM#4348: per-request TTFT chain, exact send
   queue / write, PP pass), `atom.capacity`, `atom.sessions`,
   `atom.storeload`, `atom.hold`, `atom.headreplay`.
 - The card's `span targets (hook)` rows: a target in a module the process
@@ -448,8 +501,8 @@ export log lists problems is not a result.
   from an imported module means the catalog does not match the build, and
   its time stays in the parent span. Check the catalog against a server's
   tree without importing it: `PYTHONPATH=<skill-dir> python3 -m
-  hostview.attach.check <atom-root>` (another build's targets go in
-  `ATOM_SYSPROF_SPANS_EXTRA`).
+  hostview.attach.check <atom-root>` (it resolves on ROCm/ATOM main; another
+  build's targets go in `ATOM_SYSPROF_SPANS_EXTRA`).
 - TTFT reads the successful requests (a failed one carries `error = 1`),
   with linear percentiles.
 
@@ -469,7 +522,8 @@ instrumentation only); a server without a launch snapshot leaves the config
 not read. When the two runs send P->D differently (a send process vs a
 runner's send workers: `ATOM_PD_SEND_PROCESS` from the prefill's launch
 env, else the spans), their pd-send queue / lookup / write rows read `not
-comparable: send modes differ (...)`. `--stage-ref` / `--decode-ref` take
+comparable: send modes differ (...)`: the phases are not the same work
+across send modes. `--stage-ref` / `--decode-ref` take
 references built from earlier traces (`python3 -m hostview.stagefit fit
 OUT.json TRACE ...`, `hostview.decode_index.build_reference`) for the noise
 bands.
@@ -478,8 +532,9 @@ bands.
 
 - **Capacity ledger** (`atom.capacity`): how far the run is from being
   bound by GPU compute alone. Per PP stage the pass time t = a + b x new
-  tokens + c x context, fitted on the engine metrics with the producer's
-  per-pass log (passes in FIFO order), with R2, standard errors, a
+  tokens + c x context, fitted on each scrape's engine metrics with the
+  producer's per-pass log (passes in FIFO order; the 30 s interval fit
+  without the log), with R2, standard errors, a
   split-half check and its validity range; a stage under R2 0.8 is a poor
   fit and nothing is derived from it. Ceilings in new tok/s: A (the binding
   stage at F = 1 at the window's pass mix; measured / A is its F), C (full
@@ -488,8 +543,9 @@ bands.
   hop's transfer only with `--hop-us`, else an upper bound). Then the
   binding stage's wall, the closed loop (time out of service Z, the bound
   with the producer queue gone, the knee N* and whether a higher
-  concurrency can still help), and the Store's shrink when a pool came up
-  below its plan.
+  concurrency can still help), and, when the Store came up below its plan,
+  the free memory, page cache and compaction per NUMA node before it
+  started (its start logs' `[numa-budget]` lines) and the likely cause.
 - **Sessions** (`atom.sessions`): client requests paired into session turns
   (AIPerf `x_correlation_id`, turn - 1); per turn computed = ISL - cached,
   and the avoidable part: big prefix losses (>= 4,096 tokens of the previous
@@ -511,21 +567,29 @@ bands.
   request-seconds by leg per finished request (the primary one;
   ROCm/ATOM#4369) and Little on the `requests_deferred_free` gauge, which
   reads high because the gauge is read right after a pass's collect added
-  its finished requests. With spans, its steps: write request -> release,
-  release -> report, report -> applied at the head, read on whichever
-  process runs the sends; write request -> send done per send on every node
-  that sends, its queue from the listener spans or the ROCm/ATOM#4348
-  tracepoints. Write request -> release pairs each request's first write
-  request with its last release by the transfer key the hook records on
-  both, measured when the fully keyed requests hold at least 90% of the
-  window's write request and release spans (the coverage is printed), else
-  not measured.
+  its finished requests (`atom_hold_gauge_phase` measures it). With spans,
+  its steps: write request -> release, release -> report, report -> applied
+  at the head, read on whichever process runs the sends (a send subprocess,
+  or the runner); write request -> send done per send on every node that
+  sends, its queue from the listener spans or the ROCm/ATOM#4348
+  tracepoints (in the runner only those). Write request -> release pairs
+  each request's first write request with its last release by the transfer
+  key the hook records on both, measured when the fully keyed requests hold
+  at least 90% of the window's write request and release spans (the
+  coverage is printed), else not measured (the rest of the hold is then
+  shown as A + C, never as A). The report path is read from the push spans
+  (`pd.report.push`); with stack samples its line also says on which send
+  processes the push call shows ("push seen in stacks on ..."), evidence
+  beside the spans, not the path.
 - **PP head** (`atom.headreplay`, spans): the stage-0 GPU timeline replayed
   per forward; each gap split by who held the next launch, giving the head's
   share of the stage-0 wall: measured on the gaps an exact anchor pinned, an
-  upper bound on all of them; judged only when enough gaps have an exact
-  anchor and the replay hits its anchors within the 5 ms gap threshold
-  (else not judged, with the reason); GIL overlap of the head's threads
+  upper bound on all of them (a gap capped by an upper-bound anchor is not
+  measured); judged only when enough gaps have an exact anchor, the replay
+  hits its anchors within the 5 ms gap threshold and its idle correlates
+  with the engine's (else not judged, with the reason); its carry to every
+  stage (an estimate; the verdict reads its own binding stage's); GIL
+  overlap of the head's threads
   from stack samples; block accounting per pass by caller over the full
   window. Over a detail cut the share is that cut's.
 
@@ -541,9 +605,11 @@ group, role, inputs, flags, lever and gain model are one row of
 
 - **Producer ceiling.** Read from the run unless `--ceiling` is given: the
   capacity ledger's C when every stage's pass-time fit is good, else its
-  full-feed rate at F = 1; the page prints both and which one it used. A
-  run with neither has no ceiling: the ceiling, the producer's spare and
-  the tok/s losses read not measured. A loss row never goes negative.
+  full-feed rate at F = 1; the page prints both and which one it used, and
+  appends the capacity ledger. A run with neither has no ceiling: the
+  ceiling, the producer's spare and the tok/s losses read M-CEIL. A loss
+  row never goes negative: a part computed above the ceiling shows 0 with a
+  note.
 - **Launch facts.** Seats (`max_num_seqs`), CUDA-graph sizes and the
   producer's token budget come from each server's launch argv (the
   `atom.launch` instant, parsed by `runtime/launchfacts.py`), then the
@@ -551,34 +617,62 @@ group, role, inputs, flags, lever and gain model are one row of
   summary of ATOM main f8b83d0805 (`atom/model_engine/arg_utils.py`:
   `max_num_seqs` 512, `cudagraph_capture_sizes`
   `[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]`, `max_num_batched_tokens`
-  16384). The page names the source of each.
+  16384). The page names the source of each. As ATOM does at run time
+  (`launchfacts.py: decode_shape`), sizes above the schedulable batch are
+  dropped, `--enable-tbo all` makes the seats and every size above 2 even,
+  and `--enforce-eager` pads nothing.
 - **Producer.** Without ROCm/ATOM#4369's pp-stage series the producer is
-  read from the device timer's busy share per stage, labelled `F includes
-  upstream wait`: a stage below a floor still fails (P1, P4), while F
-  differences and the R-based rows (P2, P6, S2, S5, S10, S11) are not
-  judged. P3 uses the run's own fitted per-pass cost when that fit is good;
-  P8 (avoidable prefill) pairs turns by session. With spans in the trace,
-  P5 / P9 judge host pacing and GC, and P10-P12 the PP head.
+  read from the device timer's busy share per stage
+  (`atom:gpu_forward_seconds`, tp_rank 0), labelled `F includes upstream
+  wait`: an upper bound of F with R not measured, so a stage below a floor
+  still fails (P1, P4), while F differences and the R-based rows (P2, P6,
+  S2, S5, S10, S11) are not judged and no full-feed ceiling is taken from
+  it. P3 (partial-step fixed cost) uses the run's own fitted per-pass cost
+  when that fit is good; P8 (avoidable prefill) pairs turns by session
+  instance and says which source it read. With spans in the trace, P5 / P9
+  judge host pacing and GC, and P10-P12 the PP head (holding the stage-0
+  GPU, GIL contention, block accounting; causes inside P4 / the gates, not
+  added to them).
 - **Decode.** D6 (node speed) compares each decode's step time at matched
-  batch N with the run's other decodes (the median of at least two peers);
-  a second pass leaves out the peers the first read slow. With
-  `--decode-ref`, D6 also compares against the reference when its recorded
-  decode config equals the run's. D4 (host gap) with decode spans: the
-  workers' wait for the next step, at most 1% of the step. D7's held
-  threshold is a labelled default calibrated on one workload; `--held-ok`
-  overrides it.
+  batch N with the run's other decodes (8-row N cells, the median of at
+  least two peers, moved along the slope inside each node); a second pass
+  leaves out the peers the first read slow, and a node left with fewer
+  than two peers keeps a first failure, else is not judged ("a peer is
+  slow"). With `--decode-ref`, D6 also compares against the reference, only
+  when its recorded decode config (model, compilation level, CUDA-graph
+  mode and sizes or eager, quantization, speculative method and tokens per
+  step, forced acceptance length, block size, TP / DCP, KV and index cache
+  dtypes; `hostview/decode_index.py: MATCH`) equals the run's; else "not
+  judged: reference config differs (...)". Only a D6 failure against the
+  peers lets a decode tier under 0.6 of its seats (`seats_full`) be the
+  limiting role. D4 (host gap) with decode spans in the trace: per step the
+  EngineCore's step wall, the TP workers' wait for the GPU and for the next
+  step, and the EngineCore's own host phases; the criterion is the
+  workers' wait for the next step, at most 1% of the step; its gain is
+  capped by the engine's non-forward gap. Without decode spans D4 is the
+  non-forward gap, not split. D7's held threshold is 0.73, a labelled
+  default calibrated on one workload, not derived; `--held-ok` overrides
+  it.
 - **Hand-off.** It is the limiting role only when finished requests hold
-  over a quarter of the producer's KV pool while its kv gate is closed, or
-  a decode parks over 5% of its resident seats on P->D loads. An aggregated
-  deployment (nodes `S<i>`) is judged on its decode views; the P/D rows
-  read `not applicable`. S4's queue vs write reads the engine's pd-send
-  phases, else the tracepoints, else the spans' send summary, and names the
-  source it used.
+  over a quarter of the producer's KV pool while its kv gate is closed
+  (that gate dominant at least a quarter of the window), or a decode parks
+  over 5% of its resident seats on P->D loads. Requests parked on a Store
+  load are their own criterion (S10); the hand-off's part of the kv gate is
+  S11. The floor (P4) and each gate's loss below it (S5, S10, S11) are
+  counted once. An aggregated deployment (nodes `S<i>`) is judged on its
+  decode views; the P/D rows (S3, S4, the TTFT split) read `not
+  applicable`. S4's queue vs write reads the engine's pd-send phases, else
+  the tracepoints' exact sends (ROCm/ATOM#4348; stages with at least 20
+  paired sends), else the spans' send summary (`atom_pd_send_summary`, a
+  send process's sends), and names the source it used, or each source's
+  cause when none had it.
 - **Validity.** A run whose GPU queues the KFD driver evicted for more than
   1% of the window is INVALID (V1). V2 marks device time that is not
   compute. V3 (usable Store below 0.95 of the plan) and V4 (stranded Store
   objects) mark a confound, never a lever; without a Store they read `not
-  applicable`.
+  applicable`, and without the master scraped (The Store, under Spec) `not
+  measured`, naming `[record] mooncake`. S4 shows GB per request but never
+  judges it against a model size.
 - **Estimates.** An item estimated (E) ranks at half its gain. `--register`
   maps failing criteria to the rows of a Markdown register of levers. Each
   page records the verdict version and a digest of the package source.
@@ -601,7 +695,23 @@ no overlay content.
   the shipped empty `atom_overlay.patterns` with rows (module, kind, GLOB
   pattern) matched against function or thread names. Kinds: `storeload`
   `slot wait` and `ahead thread`, `hold` `push frame`.
+- Extra hook targets go into `ATOM_SYSPROF_SPANS_EXTRA` as usual.
 
-A bad part is dropped as if unset, with a warning on stderr and in the
-page, card or import sources; no command fails on a bad overlay. Without an
-overlay the slots read `not measured: no overlay on this engine build`.
+An example with made-up names: a build that logs its load's queue wait as
+`queue_ms` and waits on a helper `ExamplePool.wait`:
+
+```
+logs.json:                 {"storeload": {"fields": {"queue_ms": ["d2g", "float"]}}}
+atom_overlay/patterns.sql: CREATE PERFETTO TABLE atom_overlay_pattern(module STRING, kind STRING, pattern STRING) AS
+                           SELECT 'storeload' AS module, 'slot wait' AS kind, '*ExamplePool.wait*' AS pattern;
+```
+
+The overlay is checked once a process (`hostview/overlay.py`): `logs.json`
+parses, every value has the type its module reads, each pattern compiles
+with the named groups its slot needs; `patterns.sql` loads in a throwaway
+trace processor on an empty trace, gives the columns module, kind,
+pattern, and the modules that read it load with it. A bad part is dropped
+as if unset, with a warning on stderr and in the page, card or import
+sources; no command fails on a bad overlay. Without an overlay the slots
+read not measured, with the reason (`not measured: no overlay on this
+engine build`; ATOM main's own names are still matched).
