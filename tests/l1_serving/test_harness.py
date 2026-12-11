@@ -156,7 +156,9 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin):
     s1 = hf.start_server(tree, p1, log1)
     sysfs = hf.fake_gpus(env["tmp"] / "gpus")
     try:
-        d = hf.fast(t, hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), "sysfs": str(sysfs)}],
+        # the decode views need a whole scrape interval inside AIPerf's ~1.95 s window at any scrape phase
+        d = hf.fast(t, record={"scrape_interval_s": 0.5},
+                    hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), "sysfs": str(sysfs)}],
                     nodes=[{"name": "N0", "host": "A"}],
                     servers=[{"name": "srv0", "role": "standalone", "url": f"http://127.0.0.1:{p0}"},
                              {"name": "srv1", "role": "standalone", "url": f"http://127.0.0.1:{p1}",
