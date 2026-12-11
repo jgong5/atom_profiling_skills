@@ -708,7 +708,7 @@ class Driver:
     def _td_pack(self) -> None:
         t0, errs = time.time(), []
         places = [(w, ["telemetry", "hosts", "agent"]) for w in self.hosts.values()]
-        places += [(w, [f"nodes/{node}", "logs", "agent", "aiperf"]) for node, w in self.nodes.items()]
+        places += [(w, [f"nodes/{node}", "logs", "agent", "aiperf", "telemetry"]) for node, w in self.nodes.items()]
         for w, subtrees in places:
             try:
                 w.pack(subtrees, self.root)

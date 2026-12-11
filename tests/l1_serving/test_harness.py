@@ -312,6 +312,33 @@ def test_record_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path)
     assert cov["log srv"] == "present" and cov["stacks N0"] == "not measured: no stack samples (austin not configured)"
 
 
+def test_without_a_shared_fs_the_load_node_s_own_place_packs_its_scrape_and_node_samples(H, env, capsys, tmp_path):
+    t, runs = env["t"], env["runs"]
+    port = hf.free_port()
+    slog = tmp_path / "srv.log"
+    srv = hf.start_server(env["tree"], port, slog)
+    fake = hf.roots(tmp_path / "host", srv)
+    near = tmp_path / "near"  # the load node's run dir, not its host's: the scraper and its sampler write there
+    try:
+        d = hf.fast(t, run={"shared_fs": False}, record={"node_telemetry": "container"},
+                    hosts=[{"name": "A", "exec": hf.ssh(t), "run_dir": str(tmp_path / "far"), **fake}],
+                    nodes=[{"name": "N0", "host": "A", "run_dir": str(near), **fake}],
+                    servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
+                              "log": str(slog)}])
+        aiperf, _ = users_aiperf(t, port, near / "r/host/aiperf", runs)
+        rc = H.cli.main(["record", str(runs / "r"), "--spec", str(hf.write(tmp_path / "o.toml", d)),
+                         "--wait-s", "120"])
+        out = capsys.readouterr().out
+        aiperf.join(60)
+    finally:
+        hf.stop(srv)
+    assert rc == 0, out
+    assert (near / "r/host/telemetry/targets.json").exists()  # written on the node's place, not the host's
+    tel = runs / "r/host/telemetry"
+    assert (tel / "targets.json").exists() and (tel / "scrape.jsonl.gz").exists()
+    assert (tel / "sched-A.csv").exists()  # the node sampler's, in container mode
+
+
 def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
     from hostview.harness import transport
 
