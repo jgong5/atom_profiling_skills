@@ -419,11 +419,13 @@ def test_one_definition_spans_views_read_the_interval_after_a_stamp(sp, tp_bin, 
     assert st["window_store_evicted_gib_s"] == pytest.approx(0.2)
 
 
-def test_the_hold_reads_the_heads_poll_as_its_kv_status_read(sp, tp_bin, tmp_path):
-    """A pushing producer whose head has poll and poll.apply but no poll.recv_kv_status span: the push path's pickup
-    reads the poll, a report picked up by the poll's end and the apply searched from its start."""
+def _hold_rows(sp, path, recv: bool) -> dict:
+    """atom_hold_chain's push rows of a pushing producer: a head lap every 10 ms, poll [2, 6] ms with its ingest
+    apply [4.5, 5] ms, and one report a lap. recv: the poll holds poll.recv_kv_status [3.5, 4] ms and every report
+    ends at 4.2 ms (after the read, inside the poll); else no read span and the reports end at 1 ms (even laps) or 3 ms
+    (odd laps: inside the poll)."""
     writer, query = sp.load("hostview.trace.writer"), sp.load("hostview.query")
-    w = writer.TraceWriter(str(tmp_path / "k.pftrace"))
+    w = writer.TraceWriter(str(path))
     w.clock_identity(T0)
     lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
     w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
@@ -431,22 +433,38 @@ def test_the_hold_reads_the_heads_poll_as_its_kv_status_read(sp, tp_bin, tmp_pat
                     1000, 1000, "MainThread")
     send = w.process(1100, "N0 · pd-send pp0", ["node=N0", "role=kv_sender", "pid=1100", "stage=0"], 140)
     listener, worker = w.thread(send, 1100, 1101, "mooncake-listener"), w.thread(send, 1100, 1102, "pd-send-worker_0")
-    for i in range(100):  # a lap every 10 ms: poll [2, 6] ms, its ingest apply [4.5, 5] ms
+    for i in range(100):
         t = T0 + S // 10 + i * 10 * MS
         w.slice(head, t + 2 * MS, 4 * MS, "poll")
+        if recv:
+            w.slice(head, t + 7 * MS // 2, MS // 2, "poll.recv_kv_status")
         w.slice(head, t + 9 * MS // 2, MS // 2, "poll.apply")
         w.slice(listener, t, MS // 10, "pd.listen.release")
-        end = t + (3 if i % 2 else 1) * MS  # odd laps: the report ends inside the poll
+        end = t + (21 * MS // 5 if recv else (3 if i % 2 else 1) * MS)
         w.slice(worker, end - MS // 2, MS // 2, "pd.report", {"kind": 4})
         w.slice(worker, end - MS // 4, MS // 4, "pd.report.push", {"ok": 1})
     w.close()
-    tp = query._tp(str(tmp_path / "k.pftrace"))
+    tp = query._tp(str(path))
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.hold")
         rows = query._rows(tp, "SELECT part, n, mean_ms FROM atom_hold_chain WHERE path = 'push'")
     finally:
         tp.close()
+    return {r["part"]: (r["n"], round(r["mean_ms"], 6)) for r in rows}
+
+
+def test_the_hold_reads_the_heads_poll_as_its_kv_status_read(sp, tp_bin, tmp_path):
+    """No poll.recv_kv_status span: the push path's pickup reads the poll, a report picked up by the poll's end
+    and the apply searched from its start."""
     # picked up at the poll's end: 5 / 3 ms; its apply 2.5 ms after the poll's start, 3.5 / 1.5 ms after the report
-    assert {r["part"]: (r["n"], round(r["mean_ms"], 6)) for r in rows} == {
+    assert _hold_rows(sp, tmp_path / "k.pftrace", recv=False) == {
         "report -> head kv_status read (push)": (100, 4.0), "kv_status read -> head apply (push)": (100, 2.5),
         "report -> head apply (push)": (100, 2.5)}
+
+
+def test_the_hold_keeps_reading_poll_recv_kv_status_when_the_trace_has_it(sp, tp_bin, tmp_path):
+    """A report that ends after the head's read but inside its poll waits for the next lap's read (9.3 ms), never
+    the poll's end (1.8 ms); the last lap's report has no later read."""
+    assert _hold_rows(sp, tmp_path / "r.pftrace", recv=True) == {
+        "report -> head kv_status read (push)": (99, 9.3), "kv_status read -> head apply (push)": (99, 0.5),
+        "report -> head apply (push)": (99, 10.3)}
