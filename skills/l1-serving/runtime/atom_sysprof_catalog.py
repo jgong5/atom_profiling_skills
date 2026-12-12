@@ -18,8 +18,9 @@ the code object is found in the enclosing function's constants. Deployed standal
 ATOM build may lack: the hook still lists it as missing, the export calls that expected.
 
 Rules for a target: once per pass / step / RPC / request / P->D send at most, never per
-block or token; host code only (never inside the compiled model or a captured graph);
-a function, not a generator, unless flagged "gen". A "gen" target's first slice is
+block or token (the PP head laps back to back: only its Cost row's spans fire each lap);
+host code only (never inside the compiled model or a captured graph); a function, not a
+generator, unless flagged "gen". A "gen" target's first slice is
 PY_START to its first PY_YIELD, each later one (decode flag "resumed") PY_RESUME to the
 next yield or return: for aiter's MessageQueue.acquire_read / acquire_write
 (@contextmanager) the first is the ring wait, the resumed one the flag bookkeeping
@@ -34,6 +35,9 @@ its rate of work x the spans that work takes x that unit cost; the spans per uni
 counted from the code paths:
 
   role                       spans per unit of work
+  pp_head_engine             an idle lap 6 (16 events: head.step, schedule, poll.idle,
+                             dispatch.rpc, poll, collect); a pass adds its admissions,
+                             batch and dispatch spans
   pp_stage_engine            ~10 a step (an idle lap ~9)
   model_worker, PP stage     forward thread per step; the relay thread ~7 a step
   model_worker, decode TP    ~25 a step
@@ -82,7 +86,11 @@ _MQ = "aiter.dist.shm_broadcast"
 _TCS = "torch.cuda.streams"
 
 # PP head (EngineCore_PP0), resolved against ROCm/ATOM main f8b83d0805.
-# Per pass ~5.5/s, per loop iteration ~50-350/s, per request ~15/s.
+# Per pass ~5.5/s, per request ~15/s. While any request is unfinished the head laps back to
+# back without sleeping, idle laps included (nothing to launch: schedule, the idle KV advance,
+# flush_pp_send, poll, collect), so a lap's spans are the Cost table's head row and nothing
+# else runs each lap: schedule's children, the RPC's encode / enqueue / ring wait, the
+# aggregation poll and the kv_status read fold into their parents.
 PP_HEAD: tuple[tuple[str, str, str, str], ...] = (
     # -- loop --
     (_PPE, "PPEngineCoreProc._pp_head_step", "head.step", ""),
@@ -91,10 +99,7 @@ PP_HEAD: tuple[tuple[str, str, str, str], ...] = (
     (_EC, "EngineCore._advance_idle_kv_transfer", "poll.idle", ""),
     # -- schedule: gates, tier lookups, publish of Store hits, admission, batch --
     (_SCH, "Scheduler.schedule", "schedule", "cpu"),
-    (_SCH, "Scheduler._prioritize_ready_remote_kv_requests", "schedule.ready_loads", ""),
     (_BM, "BlockManager.publish_loaded_prefix", "schedule.publish_store_hit", ""),
-    (_SCH, "Scheduler._prefetch_waiting_lookups", "schedule.tier_prefetch", ""),
-    (_SCH, "Scheduler._early_load_tier_prefixes", "schedule.early_load", ""),
     (_SCH, "Scheduler._probe_hbm_prefix", "admit.hbm_probe", ""),
     (_SCH, "Scheduler._query_connector_prefill_match", "admit.tier_match", ""),
     (_SCH, "Scheduler._allocate_admitted_prefill", "admit.allocate",
@@ -109,18 +114,13 @@ PP_HEAD: tuple[tuple[str, str, str, str], ...] = (
      "MooncakeStoreOffloadScheduler._renew_before_load", "lease.renew_sync", ""),  # the state tier's too
     (_BM, "BlockManager.take_state_maintenance_ops", "batch.state_ops", ""),
     # -- dispatch (下发): connector RPC, metadata fan-out, forward RPC; call_func waits for
-    #    the reply inline (wait=1): its off-CPU self time (classes.sql) --
-    (_AP, "AsyncIOProcManager.call_func", "dispatch.rpc", "cpu,arg:wait=int(wait_out)"),
-    (_BTC, "BlockTableDeltaEncoder.encode_rpc", "dispatch.rpc_encode", ""),
-    (_MQ, "MessageQueue.enqueue", "dispatch.rpc_enqueue", ""),
-    (_MQ, "MessageQueue.acquire_write", "dispatch.rpc_enqueue.wait", "gen"),  # to its yield: a free ring slot
+    #    the reply inline: its off-CPU self time (classes.sql) --
+    (_AP, "AsyncIOProcManager.call_func", "dispatch.rpc", "cpu"),
     (_PPT, "PPStageTransport.send_metadata", "dispatch.send_metadata", "cpu"),
     (_BTC, "BlockTableDeltaEncoder.encode", "dispatch.table_encode", ""),
     (_PPE, "PPEngineCoreProc._dispatch_connector_only_batch", "dispatch.connector_only", ""),
     # -- poll: kv_status, deferred release --
     (_PPE, "PPEngineCoreProc._poll_kv_transfer_progress", "poll", ""),
-    (_AP, "AsyncIOProcManager.call_func_with_aggregation", "poll.workers", ""),
-    (_PPT, "PPStageTransport.recv_kv_status", "poll.recv_kv_status", ""),
     (_SCH, "Scheduler._update_from_kv_xfer_finished", "poll.apply", ""),
     (_BM, "BlockManager.deallocate", "poll.free", "arg:seq=seq.id,arg:blocks=len(seq.block_table)"),  # ~15/s
     (_SCH, "Scheduler._connector_should_defer_free", "finish.defer", "arg:seq=seq.id,ret:defer=int(_rv)"),  # finish -> hold
@@ -267,7 +267,7 @@ RUNNER: tuple[tuple[str, str, str, str], ...] = (
 # without a forward): ~5 spans a lap (ec.step, schedule, loop.utility, loop.input,
 # gil.yield), up to ~1e5 spans/s and a few MB/s of drain during ramps and at low load,
 # inside the 1 << 20 ring a second; the loop split shows those laps as host time.
-# gil.yield stays: its wall time is the GIL hand-off wait (review m8). The forward wait is
+# gil.yield stays: its wall time is the GIL hand-off wait. The forward wait is
 # dispatch.rpc's off-CPU self time (call_func waits for the reply inline).
 ENGINE_CORE: tuple[tuple[str, str, str, str], ...] = (
     (_EC, "EngineCore._process_engine_step_inner", "ec.step", ""),

@@ -19,7 +19,7 @@
 --   (not waiting for an RPC), or the runner waiting for the head's next RPC
 --   (rpc.dequeue.wait), that time by the head main thread's state: idle
 --   (loop.idle_wait), reply (dispatch.reply_wait; on ATOM main, which waits inside call_func, the
---   tail of each dispatch.rpc after its last child), GC, busy. Head share = the busy
+--   tail of each dispatch.rpc after its last child, at most its off-CPU time), GC, busy. Head share = the busy
 --   time, GC included, after the head's last idle / reply span that ended before the
 --   runner's wait did (the head had work to dispatch and was busy with it while the
 --   stage-0 GPU idled), in points (x 100) of the window's wall; the replay finds less idle
@@ -251,8 +251,10 @@ CREATE PERFETTO INDEX _atom_hr_gap5_id ON _atom_hr_gap5(id);
 
 -- The head main thread's slices from 10 s before the window, each with its loop phase (the
 -- depth-1 span over it, or the top-level span itself). Without dispatch.reply_wait spans (ATOM main
--- waits for the reply inside call_func) the tail after its last child of each dispatch.rpc that waits
--- (arg wait; every one without it) is a child row 'dispatch.rpc (reply wait)' (id + 2^40): the reply.
+-- waits for the reply inside call_func) each dispatch.rpc's tail after its last child, capped at its
+-- off-CPU time (offcpu_ms, what class rule 22 reads as the reply) and placed at its end, is a child row
+-- 'dispatch.rpc (reply wait)' (id + 2^40): the reply. Without offcpu_ms the whole tail; a call that does
+-- not wait reads its off-CPU time (preempted, the GIL) as reply too.
 CREATE PERFETTO TABLE _atom_hr_hs(id LONG, ts LONG, dur LONG, name STRING, depth LONG, parent_id LONG, phase STRING) AS
 WITH s AS (
   SELECT s.id, s.ts, s.dur, s.name, s.depth, s.parent_id,
@@ -267,11 +269,12 @@ hs AS MATERIALIZED (
 ),
 kid_end AS MATERIALIZED (SELECT parent_id AS id, max(ts + dur) AS te FROM hs WHERE parent_id IS NOT NULL GROUP BY parent_id),
 tail AS (
-  SELECT r.id + 1099511627776 AS id, coalesce(k.te, r.ts) AS ts, r.ts + r.dur AS te, r.depth + 1 AS depth,
-    r.id AS parent_id, r.phase
+  SELECT r.id + 1099511627776 AS id,
+    max(coalesce(k.te, r.ts), r.ts + r.dur - coalesce(CAST(EXTRACT_ARG(sl.arg_set_id, 'debug.offcpu_ms') * 1e6 AS INT),
+      r.dur)) AS ts,
+    r.ts + r.dur AS te, r.depth + 1 AS depth, r.id AS parent_id, r.phase
   FROM hs r JOIN slice sl USING (id) LEFT JOIN kid_end k USING (id)
-  WHERE r.name = 'dispatch.rpc' AND coalesce(EXTRACT_ARG(sl.arg_set_id, 'debug.wait'), 1) = 1
-    AND NOT EXISTS (SELECT 1 FROM slice WHERE name = 'dispatch.reply_wait')
+  WHERE r.name = 'dispatch.rpc' AND NOT EXISTS (SELECT 1 FROM slice WHERE name = 'dispatch.reply_wait')
 )
 SELECT id, ts, dur, name, depth, parent_id, phase FROM hs
 UNION ALL

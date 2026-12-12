@@ -48,11 +48,12 @@ COUNTERS = {
 }
 
 
-def _trace(sp, path, split_reply: bool, tp: bool = False, counters: bool = False) -> str:
+def _trace(sp, path, split_reply: bool, tp: bool = False, counters: bool = False, cpu: bool = True) -> str:
     """A PP head (a pass every 20 ms: a forward RPC waiting 7 ms for its reply, then a connector RPC
-    that does not wait) and a stage-0 runner sending P->D from a worker thread; split_reply: the
-    wait is its own dispatch.reply_wait span (an older catalog), else inline in dispatch.rpc; tp: the
-    sends' tracepoints too; counters: the COUNTERS tracks and the runner's forwards."""
+    that does not wait, 0.1 ms off CPU) and a stage-0 runner sending P->D from a worker thread;
+    split_reply: the wait is its own dispatch.reply_wait span (an older catalog), else inline in
+    dispatch.rpc; tp: the sends' tracepoints too; counters: the COUNTERS tracks and the runner's
+    forwards; cpu: the RPCs record thread CPU."""
     writer = sp.load("hostview.trace.writer")
     w = writer.TraceWriter(str(path))
     w.clock_identity(T0)
@@ -64,12 +65,11 @@ def _trace(sp, path, split_reply: bool, tp: bool = False, counters: bool = False
     for i in range(PASSES):
         t = T0 + S // 10 + i * 20 * MS
         w.slice(hm, t, 10 * MS, "head.step")
-        w.slice(hm, t + MS, 8 * MS, "dispatch.rpc", {"cpu_ms": 1.0, "offcpu_ms": 7.0, "wait": 1})
-        w.slice(hm, t + MS, MS // 2, "dispatch.rpc_encode")
-        w.slice(hm, t + 3 * MS // 2, MS // 2, "dispatch.rpc_enqueue")
+        w.slice(hm, t + MS, 8 * MS, "dispatch.rpc", {"cpu_ms": 1.0, "offcpu_ms": 7.0} if cpu else {})
+        w.slice(hm, t + MS, MS // 2, "dispatch.rpc_encode")  # an older catalog's child, before the wait
         if split_reply:
             w.slice(hm, t + 2 * MS, 7 * MS, "dispatch.reply_wait")
-        w.slice(hm, t + 9 * MS + MS // 5, 3 * MS // 10, "dispatch.rpc", {"cpu_ms": 0.3, "offcpu_ms": 0.0, "wait": 0})
+        w.slice(hm, t + 9 * MS + MS // 5, 3 * MS // 10, "dispatch.rpc", {"cpu_ms": 0.2, "offcpu_ms": 0.1} if cpu else {})
     runner = w.process(1001, runner_name, ["node=N0", "role=model_worker", "title=ATOM::TP0", "pid=1001", "stage=0", "rank=0"], 40)
     rm = w.thread(runner, 1001, 1001, "MainThread")
     sender = w.thread(runner, 1001, 1002, "pd-send-worker_0")
@@ -119,14 +119,28 @@ def test_reply_wait_inside_call_func(views):
     assert q("SELECT class FROM _atom_name_class WHERE name = 'dispatch.rpc'")[0]["class"] == (
         "host" if split else "compute_wait")
     head = q("SELECT compute_wait, host FROM atom_loop_split WHERE role = 'pp_head_engine'")[0]
-    assert head["compute_wait"] == pytest.approx(PASSES * 7 * MS / (10 * S), rel=1e-6)  # the wait span, or rule 22
+    wait_ms = 7 if split else 7.1  # the wait span, or rule 22 on both RPCs' off-CPU time
+    assert head["compute_wait"] == pytest.approx(PASSES * wait_ms * MS / (10 * S), rel=1e-6)
     reply = q("SELECT count(*) AS n, sum(dur) AS d FROM _atom_hr_hreply")[0]
-    assert (reply["n"], reply["d"]) == (PASSES, PASSES * 7 * MS)  # the waiting RPCs only (arg wait)
+    # the stand-in: each RPC's tail capped at its off-CPU time (7 ms, not the 7.5 ms tail after rpc_encode),
+    # the call that does not wait 0.1 ms
+    assert (reply["n"], reply["d"]) == ((PASSES, PASSES * 7 * MS) if split else (2 * PASSES, PASSES * 71 * MS // 10))
     stand_in = q("SELECT count(*) AS n FROM _atom_hr_hs WHERE name = 'dispatch.rpc (reply wait)'")[0]["n"]
-    assert stand_in == (0 if split else PASSES)
+    assert stand_in == (0 if split else 2 * PASSES)
     dispatch = q("SELECT value FROM atom_card WHERE item = 'head: dispatch (下发) share'")
     # the wait is no dispatch work: 33% of the window in dispatch.rpc is 5% once its reply wait is out
     assert [r["value"][:20] for r in dispatch] == (["dispatch* spans 33% "] if split else [])
+
+
+def test_reply_wait_without_thread_cpu_is_the_whole_tail(sp, tp_bin, tmp_path):
+    query = sp.load("hostview.query")
+    tp = query._tp(_trace(sp, tmp_path / "t.pftrace", False, cpu=False))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.headreplay")
+        reply = query._rows(tp, "SELECT count(*) AS n, sum(dur) AS d FROM _atom_hr_hreply")[0]
+    finally:
+        tp.close()
+    assert (reply["n"], reply["d"]) == (2 * PASSES, PASSES * 78 * MS // 10)  # 7.5 ms after rpc_encode, 0.3 ms
 
 
 def test_pdsend_reads_a_runners_sends(views):
@@ -403,3 +417,54 @@ def test_one_definition_spans_views_read_the_interval_after_a_stamp(sp, tp_bin, 
     assert (st["nic_tx_gb_per_s"], st["nic_tx_window_gb_per_s"]) == (pytest.approx(5.0), pytest.approx(1.4))
     assert st["store_evicted_gib_s"] == pytest.approx(2.0 / (st["dur_ms"] / 1e3 + 10))
     assert st["window_store_evicted_gib_s"] == pytest.approx(0.2)
+
+
+def _hold_rows(sp, path, recv: bool) -> dict:
+    """atom_hold_chain's push rows of a pushing producer: a head lap every 10 ms, poll [2, 6] ms with its ingest
+    apply [4.5, 5] ms, and one report a lap. recv: the poll holds poll.recv_kv_status [3.5, 4] ms and every report
+    ends at 4.2 ms (after the read, inside the poll); else no read span and the reports end at 1 ms (even laps) or 3 ms
+    (odd laps: inside the poll)."""
+    writer, query = sp.load("hostview.trace.writer"), sp.load("hostview.query")
+    w = writer.TraceWriter(str(path))
+    w.clock_identity(T0)
+    lane = w.track(w.process(1, "run", ["role=run"], 0), "run phases")
+    w.slice(lane, T0, 10 * S, "profiling window", {"what": "synthetic"})
+    head = w.thread(w.process(1000, "N0 · EngineCore_PP0 (head)", ["node=N0", "role=pp_head_engine", "pid=1000", "stage=0"], 10),
+                    1000, 1000, "MainThread")
+    send = w.process(1100, "N0 · pd-send pp0", ["node=N0", "role=kv_sender", "pid=1100", "stage=0"], 140)
+    listener, worker = w.thread(send, 1100, 1101, "mooncake-listener"), w.thread(send, 1100, 1102, "pd-send-worker_0")
+    for i in range(100):
+        t = T0 + S // 10 + i * 10 * MS
+        w.slice(head, t + 2 * MS, 4 * MS, "poll")
+        if recv:
+            w.slice(head, t + 7 * MS // 2, MS // 2, "poll.recv_kv_status")
+        w.slice(head, t + 9 * MS // 2, MS // 2, "poll.apply")
+        w.slice(listener, t, MS // 10, "pd.listen.release")
+        end = t + (21 * MS // 5 if recv else (3 if i % 2 else 1) * MS)
+        w.slice(worker, end - MS // 2, MS // 2, "pd.report", {"kind": 4})
+        w.slice(worker, end - MS // 4, MS // 4, "pd.report.push", {"ok": 1})
+    w.close()
+    tp = query._tp(str(path))
+    try:
+        tp.query("INCLUDE PERFETTO MODULE atom.hold")
+        rows = query._rows(tp, "SELECT part, n, mean_ms FROM atom_hold_chain WHERE path = 'push'")
+    finally:
+        tp.close()
+    return {r["part"]: (r["n"], round(r["mean_ms"], 6)) for r in rows}
+
+
+def test_the_hold_reads_the_heads_poll_as_its_kv_status_read(sp, tp_bin, tmp_path):
+    """No poll.recv_kv_status span: the push path's pickup reads the poll, a report picked up by the poll's end
+    and the apply searched from its start."""
+    # picked up at the poll's end: 5 / 3 ms; its apply 2.5 ms after the poll's start, 3.5 / 1.5 ms after the report
+    assert _hold_rows(sp, tmp_path / "k.pftrace", recv=False) == {
+        "report -> head kv_status read (push)": (100, 4.0), "kv_status read -> head apply (push)": (100, 2.5),
+        "report -> head apply (push)": (100, 2.5)}
+
+
+def test_the_hold_keeps_reading_poll_recv_kv_status_when_the_trace_has_it(sp, tp_bin, tmp_path):
+    """A report that ends after the head's read but inside its poll waits for the next lap's read (9.3 ms), never
+    the poll's end (1.8 ms); the last lap's report has no later read."""
+    assert _hold_rows(sp, tmp_path / "r.pftrace", recv=True) == {
+        "report -> head kv_status read (push)": (99, 9.3), "kv_status read -> head apply (push)": (99, 0.5),
+        "report -> head apply (push)": (99, 10.3)}
