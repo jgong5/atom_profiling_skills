@@ -433,7 +433,7 @@ preemption. An older patch's note (b < 2^32) reads consumer rank 0.
 
 | Part | Where, how | Rate | Cost | Read it in |
 |---|---|---|---|---|
-| hook (span mode) | every armed server process, local `sys.monitoring` events | once per pass, step, RPC, request or send, never per token | about 1.3 us a span on a VM (+2.3 us with thread CPU), about half on bare metal; an argument capture 1.2-2.5 us | the spans per unit of work per role: `runtime/atom_sysprof_catalog.py`; lost records: the card, `host.records_lost` |
+| hook (span mode) | every armed server process, local `sys.monitoring` events | once per pass, step, RPC, request or send, never per token; the PP head's per-lap spans each lap (the catalog's Cost table, its head row) | about 1.3 us a span on a VM (+2.3 us with thread CPU), about half on bare metal; an argument capture 1.2-2.5 us | the spans per unit of work per role: `runtime/atom_sysprof_catalog.py`; lost records: the card, `host.records_lost` |
 | collector | each node's pid namespace, SCHED_IDLE, nice 19 | /proc every 1 s | its own CPU share | `host/nodes/<node>/collector.json` (`self_cpu_core_pct`) |
 | austin (optional, span mode) | started by the collector per armed process, ptrace permission | the `rates`, per role | its CPU, separately | `collector.json` (`austin_cpu_s`, `tap_cpu_s`) |
 | node sampler, gpuclk | each host outside containers, nice 19, an ordinary user | 1 s | CPU per tick, max RSS | `host/telemetry/sampler-<host>.json`, `gpuclk-<host>.log` |
