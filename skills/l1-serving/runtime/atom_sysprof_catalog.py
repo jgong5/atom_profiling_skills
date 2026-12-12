@@ -267,7 +267,7 @@ RUNNER: tuple[tuple[str, str, str, str], ...] = (
 # without a forward): ~5 spans a lap (ec.step, schedule, loop.utility, loop.input,
 # gil.yield), up to ~1e5 spans/s and a few MB/s of drain during ramps and at low load,
 # inside the 1 << 20 ring a second; the loop split shows those laps as host time.
-# gil.yield stays: its wall time is the GIL hand-off wait (review m8). The forward wait is
+# gil.yield stays: its wall time is the GIL hand-off wait. The forward wait is
 # dispatch.rpc's off-CPU self time (call_func waits for the reply inline).
 ENGINE_CORE: tuple[tuple[str, str, str, str], ...] = (
     (_EC, "EngineCore._process_engine_step_inner", "ec.step", ""),
