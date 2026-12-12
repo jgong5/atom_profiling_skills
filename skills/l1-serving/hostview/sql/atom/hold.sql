@@ -113,10 +113,6 @@ SELECT p.node, count(x.id) AS sends, count(x.queue_ms) AS queued,
 FROM _atom_hd_sendproc p LEFT JOIN atom_pd_xfer x USING (upid) GROUP BY p.node;
 
 -- key: the request's transfer key (submit / release args; NULL in traces before it).
--- kv_read: the head's kv_status read, poll.recv_kv_status; a trace without that span reads the
--- enclosing poll instead, as ts = its end (the latest the read can start: a report picked up by it
--- ended before) and te = its start (the earliest the read can end: its next apply starts after), so
--- each lag on that read is off by at most the poll's duration.
 CREATE PERFETTO TABLE _atom_hd_ev(node STRING, kind STRING, ts LONG, te LONG, arg LONG, key LONG) AS
 SELECT r.node, CASE s.name WHEN 'pd.listen.submit' THEN 'submit' WHEN 'pd.listen.release' THEN 'release'
     WHEN 'pd.report' THEN 'report' ELSE 'push' END AS kind, s.ts, s.ts + s.dur AS te,
@@ -130,12 +126,7 @@ WHERE s.role = 'model_worker' AND s.name = 'pd.poll_done'
 UNION ALL
 SELECT s.node, iif(s.name = 'poll.apply', 'apply', 'kv_read'), s.ts, s.ts + s.dur, NULL, NULL
 FROM atom_span s WHERE s.role = 'pp_head_engine' AND s.thread = 'MainThread' AND s.name IN ('poll.apply', 'poll.recv_kv_status')
-  AND s.node IN (SELECT node FROM _atom_hd_relproc)
-UNION ALL
-SELECT s.node, 'kv_read', s.ts + s.dur, s.ts, NULL, NULL
-FROM atom_span s WHERE s.role = 'pp_head_engine' AND s.thread = 'MainThread' AND s.name = 'poll'
-  AND s.node IN (SELECT node FROM _atom_hd_relproc)
-  AND NOT EXISTS (SELECT 1 FROM atom_span WHERE role = 'pp_head_engine' AND name = 'poll.recv_kv_status');
+  AND s.node IN (SELECT node FROM _atom_hd_relproc);
 
 -- Each pickup (a runner poll, a head kv_status read): the head's next apply after it ends.
 CREATE PERFETTO TABLE _atom_hd_pickup(node STRING, kind STRING, ts LONG, te LONG, next_apply LONG) AS
