@@ -32,3 +32,7 @@ Source: requirement Goals 3-4.
 ## Upstream defects are measured, not blocking
 Defects in ATOM or its dependencies (Mooncake, aiter, rocprofv3) do not block this project's work: the skills measure and report them, a run's findings count them, and each gets an upstream issue labeled `agent-team/backlog` for the owner to raise. A profiling skill's job is to show what the deployment does, failures included, and this project cannot fix upstream code. Precedents: #12, #48, #49.
 Source: [owner Ruling on #46](https://github.com/jgong5/atom_profiling_skills/issues/46#issuecomment-7360367240).
+
+## Keep what users already see
+No change removes, as a side effect, a function, CLI command, check row, verdict branch, note, or detail on a timeline or card. Whatever loses its input gets a new input. A change for cost or speed that drops existing detail is a regression; a removal happens only when a requirement or Ruling names it. Precedent: #197, reverted by #198.
+Source: the [owner decision on #139](https://github.com/jgong5/atom_profiling_skills/issues/139) ("no existing function is removed") and the [owner Ruling on #115](https://github.com/jgong5/atom_profiling_skills/issues/115#issuecomment-7648138005).

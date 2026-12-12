@@ -297,8 +297,7 @@ each analysis needs.
 ## Cost
 
 The hook costs about 1.3 us a span on a VM (+2.3 us with thread CPU; about
-half on bare metal), at most once per pass, step, RPC, request or send, except
-the PP head's few per-lap spans (its row in the catalog's Cost table). The
+half on bare metal), at most once per pass, step, RPC, request or send. The
 collector, node sampler and scraper run at idle priority and record their
 own CPU in the run; the analysis is the heavy part (minutes and GB per run)
 and runs after the recording. The table is `<recipes>`, Cost.

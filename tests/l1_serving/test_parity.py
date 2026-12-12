@@ -213,8 +213,10 @@ STEP = 200 * MS  # a loop step every 200 ms over the profiling window
 LOOPS = {
     "pp_head_engine": [(1, "head.step", 0, 95, False, None), (1, "schedule", 1, 10, True, None),
                 (1, "batch.build", 2, 8, True, lambda k: {"tokens": 4000 + 100 * (k % 5), "reqs": 2}),
-                (1, "dispatch.rpc", 11, 60, True, None), (1, "poll", 61, 70, False, None),
-                (1, "collect", 71, 90, False, None), (1, "collect.recv", 72, 80, False, None)],
+                (1, "dispatch.rpc", 11, 60, True, lambda k: {"wait": 1}),
+                (1, "dispatch.rpc_enqueue", 12, 14, False, None), (1, "poll", 61, 70, False, None),
+                (1, "poll.recv_kv_status", 62, 66, False, None), (1, "collect", 71, 90, False, None),
+                (1, "collect.recv", 72, 80, False, None)],
     "pp_stage_engine": [(1, "stage.recv", 0, 30, True, None), (1, "stage.rpc", 31, 80, False, None),
                  (1, "stage.rpc.enqueue", 32, 34, False, None), (1, "stage.kv_status", 81, 90, False, None)],
     "model_worker": [(1, "rpc.recv", 0, 20, True, None), (1, "rpc.dequeue", 10, 19, False, None),
