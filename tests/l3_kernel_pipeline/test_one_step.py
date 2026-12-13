@@ -1,3 +1,4 @@
+import json
 import runpy
 from types import SimpleNamespace
 
@@ -93,6 +94,34 @@ def test_decode_prompts_are_corpus_slices(monkeypatch):
     assert [len(p) for p in prompts] == [3000, 3000] and prompts[0] != prompts[1]
     assert all(p == list(range(p[0], p[0] + 3000)) for p in prompts)
     assert (params.max_tokens, params.ignore_eos) == (16, True)
+
+
+def test_temperature_and_tokens_out(monkeypatch, tmp_path):
+    class TokenLLM(FakeLLM):
+        def generate(self, prompts, params):
+            self.calls.append((prompts, params))
+            return [{"token_ids": [i, len(p)]} for i, p in enumerate(prompts)]
+
+    class Args(l3_one_step.EngineArgs):
+        @classmethod
+        def from_cli_args(cls, a):
+            return SimpleNamespace(create_engine=TokenLLM)
+
+    monkeypatch.setattr(l3_one_step, "EngineArgs", Args)
+    out = tmp_path / "t.json"
+    FakeLLM.calls.clear()
+    l3_one_step.main(["--model", "m", "--bs", "3", "--input-length", "5", "--temperature", "0", "--tokens-out", str(out)])
+    [(_, params)] = FakeLLM.calls
+    assert params.temperature == 0
+    assert json.loads(out.read_text()) == [[0, 5], [1, 5], [2, 5]]
+
+    # Without the flags: ATOM's default temperature, and no token file.
+    FakeLLM.calls.clear()
+    out.unlink()
+    l3_one_step.main(["--model", "m", "--bs", "3", "--input-length", "5"])
+    [(_, params)] = FakeLLM.calls
+    assert params.temperature == l3_one_step.SamplingParams().temperature
+    assert not out.exists()
 
 
 def test_spawn_reimport_runs_nothing():
