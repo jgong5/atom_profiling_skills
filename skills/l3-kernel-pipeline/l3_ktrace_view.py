@@ -20,6 +20,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 from collections import Counter, defaultdict
 
 # Track names FlyDSL's build_timeline writes; a rename fails in native_waves, never silently.
@@ -275,7 +276,7 @@ def validate(view):
             mapping = json.load(fh)
         rec = load_records(os.path.join(os.path.dirname(os.path.abspath(view)), mapping["records"]))
         mapped = mapping["waves"]
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, EOFError, zlib.error, struct.error, ValueError, KeyError) as exc:
         return [f"{view}: cannot read the view, its map or its records: {exc}"], ""
     fail = []
     ids = Counter(t["uuid"] for t in trace["tracks"])

@@ -131,6 +131,28 @@ def test_regroup_refuses_what_it_cannot_place(change, message):
         view_mod.regroup(tl, rec)
 
 
+def _field(number, data):
+    """One length-delimited protobuf field (number < 16, data < 128 bytes)."""
+    return bytes([number << 3 | 2, len(data)]) + data
+
+
+# A packet whose event's payload annotation holds a 4-byte double: what a damaged file can decode to.
+SHORT_DOUBLE = _field(1, _field(11, _field(4, _field(10, b"payload") + bytes([5 << 3 | 5]) + bytes(4))))
+
+
+@pytest.mark.parametrize("damaged", [
+    gzip.compress(SHORT_DOUBLE * 50)[:-30],  # truncated: gzip ends before its end-of-stream marker
+    gzip.compress(SHORT_DOUBLE)[:10] + b"\xff" + gzip.compress(SHORT_DOUBLE)[11:],  # a deflate block of no valid type
+    gzip.compress(SHORT_DOUBLE),
+], ids=["truncated", "corrupt deflate", "short double"])
+def test_damaged_view_is_one_failure_line(tmp_path, capsys, damaged):
+    out = tmp_path / "rank1_view.pftrace.gz"
+    out.write_bytes(damaged)
+    assert view_mod.main(["--validate", str(out)]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1 and "cannot read the view, its map or its records" in lines[0], lines
+
+
 # Through FlyDSL's real build_timeline, encode_pftrace and write_trace.
 
 def step_records(flydsl_path):
