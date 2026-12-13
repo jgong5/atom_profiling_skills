@@ -1,3 +1,18 @@
+"""accept.py on good and broken run and overview directories.
+
+tests/tools/data/ktrace_rank0.pftrace.gz is a native KTRACE trace of two launches, written once by FlyDSL's
+write_trace (FlyDSL 61acf05) from synthetic records, so these tests decode it without FlyDSL:
+
+  PYTHONPATH=$ATOM_L3_FLYDSL python3 -c '
+  import os
+  from flydsl.compiler.backends._rocm_ktrace_trace import write_trace
+  hw = dict(queue_id=32, block=[0, 0, 0], wave_id=0, xcc_id=0, se=0, sh=0, cu=0, simd=0, wave=0, payload=0, event_id=1)
+  records = [dict(hw, dispatch_id=d, ts=1000 * d + 5 * pop, kind=1 + pop, slot=2 * d + pop)
+             for d in (1, 2) for pop in (0, 1)]
+  os.replace(write_trace(records, {"x.load": 1}, kernel="rank0", out_dir="."),
+             "tests/tools/data/ktrace_rank0.pftrace.gz")'
+"""
+
 import copy
 import gzip
 import json
@@ -14,7 +29,9 @@ ACCEPT = Path(__file__).resolve().parents[2] / "tools" / "accept.py"
 T0 = 1_764_662_400_000_000  # Unix-epoch microseconds
 TRACE = "inputs/inst/rank_{}/w_ts_20261202_081500_123.pt.trace.json.gz"
 STATS = "artifacts/rocprof/stats_ui_output_agent_0_dispatch_72.csv"
-KTRACE = "artifacts/ktrace_0.pftrace.gz"
+KTRACE = "artifacts/ktrace/rank0.pftrace.gz"
+VIEW = "artifacts/ktrace/rank0_view.pftrace.gz"
+NATIVE = gzip.decompress((Path(__file__).parent / "data" / "ktrace_rank0.pftrace.gz").read_bytes())
 EVENTS = [{"name": "process_name", "ph": "M", "pid": 1, "args": {"name": "AIPerf"}},
           {"name": "request", "ph": "X", "pid": 1, "tid": 1, "ts": T0, "dur": 900},
           {"name": "decode_itl", "ph": "C", "pid": 2, "ts": T0 + 5, "args": {"p90": 12.0}}]
@@ -75,7 +92,28 @@ L3 = {
 L3_STANDALONE = copy.deepcopy(L3)
 L3_STANDALONE["run"].update(venue="standalone", command="python3 tests/kernels/test_x.py",
                             consistency=None)
-L3_STANDALONE.update(pipeline={"ktrace": [KTRACE]}, viewers=viewer(KTRACE))
+L3_STANDALONE["run"]["perturbation"] = {
+    "runs": {r: {"kernels": {"x": {"median_us": 4.0, "dispatches": 2}}, "step_ms": None} for r in "SOAT"},
+    "kernels": {"x": {"build_switch_ratio": 1.0, "traced_ratio": 1.02, "annotated_ratio": 1.0}},
+    "build_switch_ratio": 1.0, "traced_ratio": 1.02, "annotated_ratio": 1.0, "over_signal": False}
+KTRACE_OBJ = {"mode": "probe", "build": {"path": "/flydsl", "version": "0.3"}, "trees": [], "kernels": ["x"],
+              "phases": [{"name": "x.load", "class": None, "source": "x.py:3", "payload": None}],
+              "group": "invocation",
+              "ranks": [{"rank": 0, "pid": 7, "ordinals": [0, 1], "launches": 2, "waves": 2, "records": 4,
+                         "trace": KTRACE, "view": None}]}
+L3_STANDALONE.update(pipeline={"ktrace": KTRACE_OBJ, "ktrace_summary": None}, viewers=viewer(KTRACE))
+# In situ panorama: no ATT or counters, each run's step_ms, views, phase classes and proposal fields.
+L3_KTRACE = copy.deepcopy(L3_STANDALONE)
+L3_KTRACE["run"].update(venue="in_situ", command="python3 l3_one_step.py",
+                        consistency={"x": {"verdict": "confirmed"}})
+for r in L3_KTRACE["run"]["perturbation"]["runs"].values():
+    r["step_ms"] = 11.0
+L3_KTRACE["pipeline"]["ktrace"].update(mode="panorama", phases=[dict(KTRACE_OBJ["phases"][0], **{"class": "memory"})])
+L3_KTRACE["pipeline"]["ktrace"]["ranks"][0]["view"] = VIEW
+L3_KTRACE["directions"] = [{"text": "fuse the load", "confidence": "low", "location": "x.py:3",
+                            "change": "one load", "mechanism": "fewer bytes", "prerequisites": [], "risks": [],
+                            "experiment": "A/B", "accept_reject": "x.load share drops", "status": "proposed"}]
+L3_KTRACE["viewers"] = viewer(KTRACE) + viewer(VIEW)
 
 # case: (layer, block, files, (the named artifact the deletion test removes, the keys naming it))
 CASES = {
@@ -85,8 +123,10 @@ CASES = {
            (TRACE.format(1), "ranks[1].trace")),
     "l3_in_situ": ("l3", L3, {STATS: "Instruction,Stall\ns_waitcnt,90\n"},
                    (STATS, "pipeline.att.stats_csv, viewers[0].path")),
-    "l3_standalone": ("l3", L3_STANDALONE, {KTRACE: b"trace"},
-                      (KTRACE, "pipeline.ktrace[0], viewers[0].path")),
+    "l3_standalone": ("l3", L3_STANDALONE, {KTRACE: NATIVE},
+                      (KTRACE, "pipeline.ktrace.ranks[0].trace, viewers[0].path")),
+    "l3_ktrace": ("l3", L3_KTRACE, {KTRACE: NATIVE, VIEW: NATIVE},
+                  (VIEW, "pipeline.ktrace.ranks[0].view, viewers[1].path")),
 }
 
 
@@ -187,9 +227,32 @@ BROKEN = [
     ("l3_in_situ", lambda run, b: b["run"].update(consistency=None), "run.consistency: null"),
     ("l3_in_situ", lambda run, b: b["pipeline"].pop("att"), "pipeline.att: missing"),
     ("l3_standalone", lambda run, b: b["run"].update(command=" "), "run.command: empty"),
-    ("l3_standalone", lambda run, b: (run / KTRACE).write_bytes(b"plain"), "does not gunzip"),
-    ("l3_standalone", lambda run, b: b["pipeline"].update(ktrace=["artifacts/k.json"]),
-     "is not a .pftrace.gz"),
+    ("l3_standalone", lambda run, b: (run / KTRACE).write_bytes(b"plain"), "does not decode"),
+    ("l3_standalone", rewrite(KTRACE, b"\x0a\x02\x08"), "does not decode"),
+    # A track descriptor whose name is a varint, not bytes.
+    ("l3_standalone", rewrite(KTRACE, b"\x0a\x05\xe2\x03\x02\x10\x01"), "does not decode"),
+    # A packet field that is a varint, not a message.
+    ("l3_standalone", rewrite(KTRACE, b"\x08\x01"), "does not decode"),
+    ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"]["ranks"][0].update(trace="artifacts/k.json"),
+     "pipeline.ktrace.ranks[0].trace: artifacts/k.json is not a .pftrace.gz"),
+    ("l3_standalone", lambda run, b: b["pipeline"].update(ktrace=[KTRACE]),
+     "pipeline.ktrace: a list, expected the object {mode,"),
+    ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"].update(mode="full"), "pipeline.ktrace.mode: 'full'"),
+    ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"].update(ranks=[]), "pipeline.ktrace.ranks: []"),
+    ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"]["ranks"][0].update(ordinals=[0]),
+     "pipeline.ktrace.ranks[0].launches: 2, expected the length of ordinals [0]"),
+    ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"]["ranks"][0].update(ordinals=[0, 1, 2], launches=3),
+     "pipeline.ktrace.ranks[0].trace: artifacts/ktrace/rank0.pftrace.gz holds 2 launch tracks, launches says 3"),
+    ("l3_standalone", lambda run, b: b["run"]["perturbation"].update(traced_ratio=None),
+     "run.perturbation.traced_ratio: None, expected a number"),
+    ("l3_ktrace", lambda run, b: b["run"]["perturbation"]["runs"]["T"].update(step_ms=None),
+     "run.perturbation.runs.T.step_ms: None, expected a number in situ"),
+    ("l3_ktrace", lambda run, b: b["run"].update(consistency=None), "run.consistency: null"),
+    ("l3_ktrace", lambda run, b: b["pipeline"]["ktrace"]["phases"][0].pop("class"),
+     "pipeline.ktrace.phases[0].class: None"),
+    ("l3_ktrace", lambda run, b: b["directions"][0].pop("risks"),
+     "directions[0]: missing risks; a panorama run's directions carry the proposal fields"),
+    ("l3_ktrace", lambda run, b: b["directions"][0].update(status="done"), "directions[0].status: 'done'"),
 ]
 
 

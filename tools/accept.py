@@ -22,20 +22,24 @@ import json
 import os
 import re
 import string
+import struct
 import sys
+import zlib
 from collections import Counter
 from fnmatch import fnmatch
 from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview"), str(ROOT / "skills" / "l1-serving")]
+sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview"), str(ROOT / "skills" / "l1-serving"),
+                str(ROOT / "skills" / "l3-kernel-pipeline")]
 from atomprof import findings_block, read_findings, redact_env  # noqa: E402
 from hostview.analyze import REPORT  # noqa: E402
 from hostview.coverage import STATUSES  # noqa: E402
 from hostview.runsrc import SkillRun  # noqa: E402
 from l1_timeline import panel_series  # noqa: E402
-from overview import LAYERS, STRINGS, host_summary, same_analysis  # noqa: E402
+from l3_ktrace_view import LAUNCH, read_pftrace  # noqa: E402
+from overview import LAYERS, STRINGS, host_summary, isnum, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
 RANK_DIR = re.compile(r"(pp\d+_)?(rank_\d+|dp\d+_tp\d+)")
@@ -245,28 +249,89 @@ def check_l2(run, b):
                 run.fail(f"{where}: not <redacted>: {', '.join(clear)}")
 
 
+# The proposal fields every direction of a panorama run carries, and the statuses it may have.
+PROPOSAL = ("location", "change", "mechanism", "prerequisites", "risks", "experiment", "accept_reject", "status")
+STATUS = ("proposed", "implemented", "validated")
+PHASE_CLASSES = ("compute", "memory", "wait", "sync", "mixed", "control")
+
+
+def check_ktrace(run, b, kt, in_situ):
+    """`pipeline.ktrace`: its mode, each rank's native trace and launches, the perturbation, and panorama's views,
+    phase classes and proposal fields."""
+    if not isinstance(kt, dict):
+        run.fail(f"pipeline.ktrace: a {type(kt).__name__}, expected the object "
+                 "{mode, build, trees, kernels, phases, ..., ranks: [{rank, ordinals, launches, trace, view}]}")
+        return
+    if kt.get("mode") not in ("probe", "panorama"):
+        run.fail(f"pipeline.ktrace.mode: {kt.get('mode')!r}, expected probe or panorama")
+    ranks = kt.get("ranks")
+    if not (isinstance(ranks, list) and ranks and all(isinstance(r, dict) for r in ranks)):
+        run.fail(f"pipeline.ktrace.ranks: {ranks!r}, expected a non-empty list of objects")
+        ranks = []
+    for i, r in enumerate(ranks):
+        where = f"pipeline.ktrace.ranks[{i}]"
+        launches, ordinals = r.get("launches"), r.get("ordinals")
+        if not (isinstance(launches, int) and isinstance(ordinals, list) and launches == len(ordinals)):
+            run.fail(f"{where}.launches: {launches!r}, expected the length of ordinals {ordinals!r}")
+        rel = r.get("trace")
+        if isinstance(rel, str) and not rel.endswith(".pftrace.gz"):
+            run.fail(f"{where}.trace: {rel} is not a .pftrace.gz")
+        elif path := run.file(rel, f"{where}.trace"):
+            try:
+                tracks = read_pftrace(path)["tracks"]
+            except (OSError, EOFError, zlib.error, struct.error, ValueError, TypeError, AttributeError) as e:
+                run.fail(f"{where}.trace: {rel} does not decode as a KTRACE trace: {e}")
+            else:
+                n = sum(bool(LAUNCH.fullmatch(t["name"])) for t in tracks)
+                if n != launches:
+                    run.fail(f"{where}.trace: {rel} holds {n} launch tracks, launches says {launches!r}")
+        if kt.get("mode") == "panorama":
+            run.file(r.get("view"), f"{where}.view")
+
+    p = b["run"]["perturbation"]
+    p = p if isinstance(p, dict) else {}
+    for key in ("traced_ratio", "build_switch_ratio"):
+        if not isnum(p.get(key)):
+            run.fail(f"run.perturbation.{key}: {p.get(key)!r}, expected a number")
+    if in_situ:
+        runs = p.get("runs")
+        if not (isinstance(runs, dict) and runs):
+            run.fail(f"run.perturbation.runs: {runs!r}, expected an object of runs")
+        else:
+            for name, r in runs.items():
+                step = r.get("step_ms") if isinstance(r, dict) else None
+                if not isnum(step):
+                    run.fail(f"run.perturbation.runs.{name}.step_ms: {step!r}, expected a number in situ")
+
+    if kt.get("mode") != "panorama":
+        return
+    phases = kt.get("phases")
+    if not isinstance(phases, list):
+        run.fail(f"pipeline.ktrace.phases: {phases!r}, expected a list")
+        phases = []
+    for i, ph in enumerate(phases):
+        c = ph.get("class") if isinstance(ph, dict) else None
+        if c not in PHASE_CLASSES:
+            run.fail(f"pipeline.ktrace.phases[{i}].class: {c!r}, expected one of {', '.join(PHASE_CLASSES)}")
+    for i, d in enumerate(b["directions"]):
+        gone = [k for k in PROPOSAL if k not in d]
+        if gone:
+            run.fail(f"directions[{i}]: missing {', '.join(gone)}; a panorama run's directions carry "
+                     "the proposal fields")
+        elif d["status"] not in STATUS:
+            run.fail(f"directions[{i}].status: {d['status']!r}, expected one of {', '.join(STATUS)}")
+
+
 def check_l3(run, b):
     venue, pipe = b["run"]["venue"], b["pipeline"]
-    if venue == "standalone":
-        if not b["run"]["command"].strip():
-            run.fail("run.command: empty; a standalone run needs its repro command")
-        ktrace = pipe.get("ktrace")
-        if ktrace and not isinstance(ktrace, list):
-            run.fail(f"pipeline.ktrace: {ktrace!r}, expected a list of .pftrace.gz paths")
-        elif ktrace:
-            for i, rel in enumerate(ktrace):
-                where = f"pipeline.ktrace[{i}]"
-                if isinstance(rel, str) and not rel.endswith(".pftrace.gz"):
-                    run.fail(f"{where}: {rel} is not a .pftrace.gz")
-                    continue
-                path = run.file(rel, where)
-                if path:
-                    try:
-                        with gzip.open(path) as f:
-                            while f.read(1 << 20):
-                                pass
-                    except (OSError, EOFError) as e:
-                        run.fail(f"{where}: {rel} does not gunzip: {e}")
+    ktrace = pipe.get("ktrace")
+    if venue == "standalone" and not b["run"]["command"].strip():
+        run.fail("run.command: empty; a standalone run needs its repro command")
+    if ktrace is not None:
+        check_ktrace(run, b, ktrace, venue != "standalone")
+    if venue != "standalone" and b["run"]["consistency"] is None:
+        run.fail(f"run.consistency: null; the {venue} venue needs the consistency result")
+    if venue == "standalone" or ktrace is not None:  # KTRACE and ATT never share a run
         return
     att = pipe.get("att")
     if not isinstance(att, dict):
@@ -280,8 +345,6 @@ def check_l3(run, b):
         run.fail("pipeline.att.hotspots: expected a non-empty list")
     if not (isinstance(pipe.get("counters"), dict) and pipe["counters"]):
         run.fail("pipeline.counters: expected a non-empty object")
-    if b["run"]["consistency"] is None:
-        run.fail(f"run.consistency: null; the {venue} venue needs the consistency result")
 
 
 CHECKS = {"l1": check_l1, "l2": check_l2, "l3": check_l3}
