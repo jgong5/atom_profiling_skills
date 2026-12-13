@@ -227,6 +227,10 @@ After T, a `ktrace_<pid>.error` in `artifacts/ktrace/raw/` decides:
 - A launch count `l3_att_summary.py ktrace` cannot match: rerun T with a
   larger buffer or fewer blocks. A partial trace is never used.
 
+A rerun first empties its `artifacts/rocprof_<run>/` and, for T,
+`artifacts/ktrace/raw/`: the step selection stops on an old `.error`, on
+two dumps for one rank, or on two rocpd dbs for rank 0's GPU.
+
 `pipeline.ktrace.blocks` is the `FLYDSL_KTRACE_BLOCKS` T ran with (`all`
 when unset), `buffer_bytes` its size, and `coverage` the recorded and total
 blocks per kernel that the step selection reads back from the records.
@@ -269,9 +273,9 @@ it, naming both.
   A/O. `over_signal` is true when a `traced_ratio` passes 1.05: findings
   then say the phase shares cannot rank hotspots. 5% is a signal, not a
   gate: coarsen and rerun, or base conclusions on O.
-- `run.consistency` holds, per kernel, O's median at its largest launch
-  against L2's group at that grid, band 0.5x-2x; outside it, or with no L2
-  group, the verdict is unconfirmed.
+- `run.consistency` holds, per kernel, O's median at the grid and block
+  holding most of the step's time against L2's group there, band
+  0.5x-2x; outside it, or with no L2 group, the verdict is unconfirmed.
 
 ## Panorama view
 
@@ -335,9 +339,10 @@ or its script) on one idle GPU from each extract's root: O from
 and its variables, the buffer sized from O as above. Pass the case and
 shape matching the handoff (`-k`, or a variable the test reads such as
 `ROCDSL_LAYERNORM_SHAPES=64,8192,bf16`). Then `l3_att_summary.py ktrace
-<run_dir> --kernel ...` without `--step-regime`, `--l2-named` and
-`--model`: it keeps every launch, and the perturbation covers them all
-with `step_ms` null. Correctness is the test's own pass in each run. Venue
+<run_dir> --kernel ...` without `--step-regime` and `--model`: it keeps
+every launch, and the perturbation covers them all with `step_ms` null.
+`run.consistency` is null without a handoff; with one, pass `--l2-named`
+built as in situ. Correctness is the test's own pass in each run. Venue
 `standalone`; `run.command` is T's command line.
 
 ## Findings
@@ -348,7 +353,7 @@ On top of `SKILL.md`'s block, a KTRACE run sets:
   `panorama`), `trees`, `phases` (`[{name, class, source, payload}]`, the
   phase table; `source` as `<file>:<line>` in the original), `blocks`,
   `buffer_bytes`, `correctness`, and each rank's `view` (null in probe).
-- `pipeline.ktrace_summary`, `run.perturbation`, `run.consistency` (in situ)
+- `pipeline.ktrace_summary`, `run.perturbation`, `run.consistency`
   from the step selection.
 - `run.tool_flags`: every run's command, the ktrace build, `<X>`.
 - `verdict` on the phases, the ratios and their limits; `evidence` names the
