@@ -231,6 +231,8 @@ BROKEN = [
     ("l3_standalone", rewrite(KTRACE, b"\x0a\x02\x08"), "does not decode"),
     # A track descriptor whose name is a varint, not bytes.
     ("l3_standalone", rewrite(KTRACE, b"\x0a\x05\xe2\x03\x02\x10\x01"), "does not decode"),
+    # A packet field that is a varint, not a message.
+    ("l3_standalone", rewrite(KTRACE, b"\x08\x01"), "does not decode"),
     ("l3_standalone", lambda run, b: b["pipeline"]["ktrace"]["ranks"][0].update(trace="artifacts/k.json"),
      "pipeline.ktrace.ranks[0].trace: artifacts/k.json is not a .pftrace.gz"),
     ("l3_standalone", lambda run, b: b["pipeline"].update(ktrace=[KTRACE]),
