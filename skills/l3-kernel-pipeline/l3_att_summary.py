@@ -14,6 +14,13 @@ summary <rocprof dir>: on the ATT and PMC run, summarise each
   block, also pick rank 0's traced dispatch of it and add its counters, the
   consistency with L2's per-call time and the perturbation. Writes JSON to
   --out.
+ktrace <run dir>: on a KTRACE run's rocprofv3 runs (artifacts/rocprof_<S|O|A|T>,
+  S absent when it is O) and run T's dumps (artifacts/ktrace/raw), pair each
+  traced process's KTRACE launches with its db's dispatches of the --kernel
+  names by start, keep the step's, and write per rank artifacts/ktrace/
+  rank<r>.pftrace.gz, rank<r>_summary.json and rank<r>.records.json.gz through
+  the FlyDSL the dumps name; then --out (default artifacts/l3_ktrace.json)
+  with pipeline.ktrace, run.perturbation and, given --l2-named, run.consistency.
 
 With --step-regime, the L2 step label `l3_one_step.py --from-label` ran,
 both modes consider only rank 0's dispatches of the name in the step L3
@@ -28,7 +35,11 @@ workgroups, as kineto and so L2's handoff give it; rocpd stores work-items.
 
 import argparse
 import csv
+import gzip
+import importlib
 import json
+import math
+import os
 import re
 import sqlite3
 import statistics
@@ -90,10 +101,14 @@ def rank0_db(rocprof_dir: Path, gpu: int) -> Path:
     return hits[0]
 
 
+def decode_marks(con, gpu) -> list:
+    return [s for (s,) in con.execute("SELECT start FROM kernels WHERE name = ? AND agent_type_index = ?"
+                                      " ORDER BY start", (DECODE_MARKER, gpu))]
+
+
 def step_dispatches(con, kernel, gpu, step):
     """dispatch_ids of `kernel` on `gpu` in the step L3 reads of a one-step run of label `step`."""
-    marks = [s for (s,) in con.execute("SELECT start FROM kernels WHERE name = ? AND agent_type_index = ?"
-                                       " ORDER BY start", (DECODE_MARKER, gpu))]
+    marks = decode_marks(con, gpu)
     rows = con.execute("SELECT dispatch_id, start FROM kernels WHERE name = ? AND agent_type_index = ?"
                        " ORDER BY start, dispatch_id", (kernel, gpu)).fetchall()
     if step.startswith("prefill"):
@@ -230,11 +245,186 @@ def summary(args) -> dict:
     return out
 
 
+def ratio(a, b):
+    return a / b if a is not None and b else None
+
+
+def db_gpu(con, db) -> int:
+    """The GPU (agent_type_index) a process's db ran its kernels on."""
+    gpus = [g for (g,) in con.execute("SELECT DISTINCT agent_type_index FROM kernels")]
+    if len(gpus) != 1:
+        fail(f"{db}: kernels on GPUs {gpus}, expected one")
+    return gpus[0]
+
+
+def flydsl_trace(path):
+    """FlyDSL's trace writer from the package directory `path`, whatever flydsl was imported before."""
+    for name in [m for m in sys.modules if m == "flydsl" or m.startswith("flydsl.")]:
+        del sys.modules[name]
+    sys.path.insert(0, path)
+    importlib.invalidate_caches()
+    return importlib.import_module("flydsl.compiler.backends._rocm_ktrace_trace")
+
+
+def step_ms(con, gpu, step, first):
+    """Mean span (ms) of the step's forwards on `gpu`, first dispatch's start to last dispatch's end."""
+    marks = decode_marks(con, gpu)
+    if step.startswith("prefill"):
+        # shortcut: no kernel marks a prefill forward's start, so the span starts at the step's first
+        # annotated dispatch and misses the forward's kernels before it; a per-forward marker if one appears.
+        windows = [(first, marks[0] if marks else 1 << 62)]
+    else:
+        windows = list(zip(marks, marks[1:]))
+    spans = [con.execute('SELECT MAX("end") - MIN(start) FROM kernels WHERE agent_type_index = ?'
+                         " AND start >= ? AND start < ?", (gpu, lo, hi)).fetchone()[0] for lo, hi in windows]
+    return statistics.mean(spans) / 1e6 if first is not None and None not in spans else None
+
+
+def run_times(db, kernels, gpu, step) -> dict:
+    """Median duration and count of each kernel's dispatches (the step's with `step`) on `gpu`, and step_ms."""
+    con = sqlite3.connect(db)
+    out, starts = {}, []
+    for k in kernels:
+        rows = con.execute("SELECT dispatch_id, start, duration FROM kernels WHERE name = ? AND agent_type_index = ?",
+                           (k, gpu)).fetchall()
+        if step:
+            ids = step_dispatches(con, k, gpu, step)
+            rows = [r for r in rows if r[0] in ids]
+        out[k] = {"median_us": statistics.median(r[2] for r in rows) / 1000 if rows else None,
+                  "dispatches": len(rows)}
+        starts += [r[1] for r in rows]
+    return {"kernels": out, "step_ms": step_ms(con, gpu, step, min(starts, default=None)) if step else None}
+
+
+def pair_launches(dump, rocprof_t, kernels, step) -> dict:
+    """One traced process: its db dispatches of `kernels` paired k-th to k-th with its KTRACE launches."""
+    pid = dump["pid"]
+    db = rocprof_t / f"run_{pid}_results.db"
+    if not db.exists():
+        fail(f"no {db} for ktrace_{pid}.json.gz")
+    con = sqlite3.connect(db)
+    gpu = db_gpu(con, db)
+    rows = con.execute(
+        f"SELECT dispatch_id, name, grid_x, grid_y, grid_z, workgroup_x, workgroup_y, workgroup_z FROM kernels"
+        f" WHERE agent_type_index = ? AND name IN ({','.join('?' * len(kernels))}) ORDER BY start, dispatch_id",
+        (gpu, *kernels)).fetchall()
+    if len(rows) != len(dump["launches"]):
+        fail(f"pid {pid}: {len(rows)} dispatches of {', '.join(kernels)} in {db.name}"
+             f" but {len(dump['launches'])} KTRACE launches")
+    ids = {k: step_dispatches(con, k, gpu, step) for k in kernels} if step else None
+    seen, kept = {}, []
+    for (dispatch_id, name, *work), launch in zip(rows, dump["launches"]):
+        seen[name] = seen.get(name, 0) + 1
+        if ids is None or dispatch_id in ids[name]:
+            kept.append({"queue_id": launch["queue_id"], "dispatch_id": launch["dispatch_id"], "kernel": name,
+                         "ordinal": seen[name],
+                         "workgroups": math.prod(math.ceil(g / w) for g, w in zip(work[:3], work[3:]))})
+    return {"pid": pid, "gpu": gpu, "launches": kept}
+
+
+def ktrace(args) -> dict:
+    run_dir = Path(args.rocprof_dir)
+    raw, out_dir = run_dir / "artifacts/ktrace/raw", run_dir / "artifacts/ktrace"
+    rocprof = {r: run_dir / f"artifacts/rocprof_{r}" for r in "SOAT"}
+    errors = sorted(raw.glob("ktrace_*.error"))
+    if errors:
+        fail("; ".join(f"{e}: {e.read_text().strip()}" for e in errors))
+    dumps = {}
+    for path in sorted(raw.glob("ktrace_*.json.gz")):
+        with gzip.open(path, "rt") as f:
+            dump = json.load(f)
+        if dump["device"] in dumps:
+            fail(f"two processes on rank {dump['device']}: pids {dumps[dump['device']]['pid']} and {dump['pid']}")
+        dumps[dump["device"]] = dump
+    if not dumps:
+        fail(f"no ktrace_<pid>.json.gz in {raw}")
+    ranks = {r: pair_launches(d, rocprof["T"], args.kernel, args.step_regime) for r, d in sorted(dumps.items())}
+
+    model = layers = None
+    if args.model:
+        model = Path(args.model).name
+        layers = json.loads((Path(args.model) / "config.json").read_text()).get("num_hidden_layers")
+    counts = [sum(l["kernel"] == k for l in p["launches"]) for p in ranks.values() for k in args.kernel]
+    group = "layer" if layers is not None and set(counts) == {layers} else "invocation"
+    coverage = {k: {"recorded_blocks": 0, "blocks": 0} for k in args.kernel}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    trace = None
+    rank_rows = []
+    for r, p in ranks.items():
+        dump = dumps[r]
+        if trace is None or dump["flydsl"]["path"] != trace_path:
+            trace_path = dump["flydsl"]["path"]
+            trace = flydsl_trace(trace_path)
+        launches = {(l["queue_id"], l["dispatch_id"]): l for l in p["launches"]}
+        records = [rec for rec in dump["records"] if (rec["queue_id"], rec["dispatch_id"]) in launches]
+        blocks = {}
+        for rec in records:
+            blocks.setdefault((rec["queue_id"], rec["dispatch_id"]), set()).add(tuple(rec["block"]))
+        index = {}
+        for key, l in launches.items():
+            index[l["kernel"]] = index.get(l["kernel"], 0) + 1
+            l["group_index"] = index[l["kernel"]]
+            coverage[l["kernel"]]["recorded_blocks"] += len(blocks.get(key, ()))
+            coverage[l["kernel"]]["blocks"] += l.pop("workgroups")
+        written = trace.write_trace(records, dump["names"], kernel=f"rank{r}", out_dir=str(out_dir))
+        os.replace(written, out_dir / f"rank{r}.pftrace.gz")
+        summary_ = trace.summarize(records, dump["names"])
+        (out_dir / f"rank{r}_summary.json").write_text(json.dumps(summary_, indent=1) + "\n")
+        with gzip.open(out_dir / f"rank{r}.records.json.gz", "wt") as f:
+            json.dump({"rank": r, "pid": p["pid"], "model": model, "layers": layers, "group": group,
+                       "flydsl": dump["flydsl"], "names": dump["names"], "records": records,
+                       "launches": p["launches"]}, f)
+        rank_rows.append({"rank": r, "pid": p["pid"], "ordinals": [l["ordinal"] for l in p["launches"]],
+                          "launches": len(p["launches"]), "waves": summary_["waves"],
+                          "records": summary_["records"], "trace": f"artifacts/ktrace/rank{r}.pftrace.gz",
+                          "view": None})
+
+    traced = min(ranks)
+    gpu = ranks[traced]["gpu"]
+    if not rocprof["S"].is_dir():
+        rocprof["S"] = rocprof["O"]
+    runs = {r: run_times(rank0_db(d, gpu), args.kernel, gpu, args.step_regime) for r, d in rocprof.items()}
+    medians = {r: [k["median_us"] for k in t["kernels"].values()] for r, t in runs.items()}
+    calls = {r: None if None in m else sum(m) for r, m in medians.items()}  # one call's time
+
+    def ratios(med):
+        return {"build_switch_ratio": ratio(med["O"], med["S"]), "traced_ratio": ratio(med["T"], med["O"]),
+                "annotated_ratio": ratio(med["A"], med["O"])}
+
+    kernel_ratios = {k: ratios({r: t["kernels"][k]["median_us"] for r, t in runs.items()}) for k in args.kernel}
+    perturbation = {"runs": runs, "kernels": kernel_ratios, **ratios(calls),
+                    "over_signal": any((v["traced_ratio"] or 0) > 1.05 for v in kernel_ratios.values())}
+    result = {"pipeline": {"ktrace": {"build": dumps[traced]["flydsl"], "kernels": args.kernel, "group": group,
+                                      "coverage": coverage, "ranks": rank_rows},
+                           "ktrace_summary": f"artifacts/ktrace/rank{traced}_summary.json"},
+              "run": {"perturbation": perturbation}}
+    if args.l2_named:
+        named = json.loads(Path(args.l2_named).read_text())["breakdown"]["named"]
+        con = sqlite3.connect(rank0_db(rocprof["O"], gpu))
+        result["run"]["consistency"] = {k: consistency(con, k, gpu, args.step_regime, named.get(k, []))
+                                        for k in args.kernel}
+    return result
+
+
+def consistency(con, kernel, gpu, step, l2_groups) -> dict:
+    """Run O's median at the grid and block holding most of the step's time against L2's group there."""
+    grid, block, _ = largest_launch(con, kernel, gpu, step)
+    median_us = statistics.median(r[2] for r in matching(con, kernel, grid, block, gpu, step)) / 1000
+    l2 = next((g for g in l2_groups if g["grid"] == grid and g["block"] == block), None)
+    l2_us = l2["per_call_ms"] * 1000 if l2 else None
+    r = ratio(median_us, l2_us)
+    in_band = None if r is None else BAND[0] <= r <= BAND[1]
+    return {"kernel": kernel, "grid": grid, "block": block, "median_us": median_us, "l2_per_call_us": l2_us,
+            "l2_grids": [g["grid"] for g in l2_groups], "ratio": r, "band": list(BAND), "in_band": in_band,
+            "verdict": "confirmed" if in_band else "unconfirmed"}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=("count", "summary"))
-    p.add_argument("rocprof_dir")
-    p.add_argument("--kernel", help="kernel name as rocpd's kernels view shows it")
+    p.add_argument("mode", choices=("count", "summary", "ktrace"))
+    p.add_argument("rocprof_dir", help="the rocprofv3 output directory; ktrace: the run directory")
+    p.add_argument("--kernel", action="append",
+                   help="kernel name as rocpd's kernels view shows it; ktrace: once per annotated name")
     p.add_argument("--grid", type=lambda s: [int(x) for x in s.split(",")],
                    help="x,y,z in workgroups; count without --grid and --block picks the launch")
     p.add_argument("--block", type=lambda s: [int(x) for x in s.split(",")], help="x,y,z")
@@ -242,8 +432,17 @@ def main(argv=None):
     p.add_argument("--step-regime", help="the step label l3_one_step.py --from-label ran; reads only that step")
     p.add_argument("--per-call-us", type=float, help="L2's per-call time of the kernel")
     p.add_argument("--wall-s", type=float, help="wall time of the traced run")
-    p.add_argument("--out", default="artifacts/l3_att_summary.json")
+    p.add_argument("--l2-named", help="ktrace: l2_steps.py --kernel output, for run.consistency")
+    p.add_argument("--model", help="ktrace: the model directory, for its name and num_hidden_layers")
+    p.add_argument("--out")
     args = p.parse_args(argv)
+    if args.mode == "ktrace":
+        if not args.kernel:
+            p.error("ktrace needs --kernel")
+        args.out = args.out or str(Path(args.rocprof_dir) / "artifacts/l3_ktrace.json")
+    else:
+        args.kernel = args.kernel[-1] if args.kernel else None
+        args.out = args.out or "artifacts/l3_att_summary.json"
     if (args.grid is None) != (args.block is None):
         p.error("--grid and --block go together")
     if args.mode == "count" and None in (args.kernel, args.att_gpu_index):
@@ -255,7 +454,7 @@ def main(argv=None):
         return
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(summary(args), indent=1) + "\n")
+    out.write_text(json.dumps((ktrace if args.mode == "ktrace" else summary)(args), indent=1) + "\n")
     print(out)
 
 

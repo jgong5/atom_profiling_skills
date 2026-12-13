@@ -168,3 +168,55 @@ def test_output_fits_the_l2_handoff_block(two_ranks):
                        ("l3_handoff", handoff)]:
         atomprof._check(value, atomprof.REQUIRED["l2"][key], key, problems)
     assert problems == []
+
+
+SAMPLER = "topk_per_row_argmax_fold0"
+
+
+def add_kernels(trace, kernels):
+    """Append (name, start offset us after the i-th GPU window's end, duration us, args)
+    kernels, one per step in window order; a None offset starts it before every window."""
+    data = json.loads(gzip.open(trace, "rt").read())
+    windows = sorted((e for e in data["traceEvents"] if e["cat"] == "gpu_user_annotation"),
+                     key=lambda e: e["ts"])
+    for i, (name, offset, dur, args) in enumerate(kernels):
+        ts = windows[0]["ts"] - 1000 if offset is None else windows[i]["ts"] + windows[i]["dur"] + offset
+        data["traceEvents"].append({"ph": "X", "cat": "kernel", "name": name, "pid": 0, "tid": 0,
+                                    "ts": ts, "dur": dur, "args": {"stream": 0, **args}})
+    with gzip.open(trace, "wt") as f:
+        json.dump(data, f)
+
+
+def test_named_kernel_after_a_window_counts_in_that_step_and_kind_filters_after(tmp_path):
+    second = "decode[bs=1 tok=1 p=0 d=1]"
+    trace = write_trace(tmp_path / "rank_0" / "t.pt.trace.json.gz",
+                        [step(LABELS[1], 1000, 1000), step(LABELS[0], 1000, 1000),
+                         step(second, 1000, 1000)])
+    plain = run(trace, "--breakdown", "rank_0", "--kind", "decode")
+    # One sampler call after each window, outside it; the prefill's must not
+    # land in the decode before it, nor the one before every window anywhere.
+    add_kernels(trace, [(SAMPLER, 1000, 100, {"grid": [2, 1, 1], "block": [1024, 1, 1]}),
+                        (SAMPLER, 1000, 900, {"grid": [512, 1, 1], "block": [1024, 1, 1]}),
+                        (SAMPLER, 1000, 200, {"grid": [4, 1, 1], "block": [1024, 1, 1]})])
+    add_kernels(trace, [(SAMPLER, None, 700, {"grid": [2, 1, 1], "block": [1024, 1, 1]})])
+    out = run(trace, "--breakdown", "rank_0", "--kind", "decode",
+              "--kernel", SAMPLER, "--kernel", "never_ran")
+    named = out["breakdown"].pop("named")
+    assert out == plain  # the window's kernels, and so everything else, are unchanged
+    assert named == {
+        SAMPLER: [{"name": SAMPLER, "grid": [4, 1, 1], "block": [1024, 1, 1], "registers": None,
+                   "shared_memory": None, "calls": 1, "step_regime": second, "total_ms": 0.2,
+                   "per_call_ms": 0.2, "time_share": round(200 / 4600, 4)},
+                  {"name": SAMPLER, "grid": [2, 1, 1], "block": [1024, 1, 1], "registers": None,
+                   "shared_memory": None, "calls": 1, "step_regime": LABELS[1], "total_ms": 0.1,
+                   "per_call_ms": 0.1, "time_share": round(100 / 4600, 4)}],
+        "never_ran": []}
+    prefill = run(trace, "--breakdown", "rank_0", "--kind", "prefill", "--kernel", SAMPLER)
+    assert [(g["grid"], g["calls"]) for g in prefill["breakdown"]["named"][SAMPLER]] == [([512, 1, 1], 1)]
+
+
+def test_named_needs_breakdown_and_is_absent_without_kernel(two_ranks):
+    out = subprocess.run([sys.executable, str(SCRIPT), *two_ranks, "--kernel", SAMPLER],
+                         capture_output=True, text=True)
+    assert out.returncode == 2 and "--kernel needs --breakdown" in out.stderr
+    assert "named" not in run(*two_ranks, "--breakdown", "rank_1")["breakdown"]

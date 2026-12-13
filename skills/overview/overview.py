@@ -5,7 +5,7 @@
 
 Reads each run's findings.md (its last json block and the prose before it),
 an L1 run's `inputs/report-data.json`, an L3 run's `inputs/l2_findings.md`
-and, for a standalone L3 run, the ktrace summary its block names. Writes
+and an L3 run's ktrace summary, which its block names. Writes
 `<out>/overview.html` and `<out>/inputs.json` (`{"lang", "runs"}`, each run
 relative to `<out>`). The page loads nothing: inline SVG with hover titles,
 colour through classes, links relative to `<out>`. It holds nothing that
@@ -13,7 +13,7 @@ depends on when, where or in which argument order it was made, so the same
 runs give the same bytes. A run with no findings.md, no parseable last
 block or a layer other than l1, l2, l3 stops the generator with one line
 per run on stderr and exit status 1. So does an L1 run's report-data.json
-or a standalone L3 run's ktrace summary that is present but does not read,
+or an L3 run's ktrace summary that is present but does not read,
 parse or hold a JSON object (an absent one shows as not recorded), and,
 with L1 and L3 but no L2 chosen, an L3 run's `inputs/l2_findings.md` with
 no parseable last block. Each line starts with the bad file's path, and
@@ -90,6 +90,10 @@ STRINGS = {
     "evidence": {"zh": "证据", "en": "Evidence"},
     "directions": {"zh": "优化方向", "en": "Directions"},
     "phase_totals": {"zh": "各阶段总耗时", "en": "Phase totals"},
+    "stage_overview": {"zh": "各阶段每波次平均耗时（按类别标注）", "en": "Mean per-wave time per phase, by class"},
+    "phase_sources": {"zh": "阶段与源码", "en": "Phases and their source"},
+    "proposals": {"zh": "优化提案", "en": "Proposals"},
+    "ktrace_ranks": {"zh": "各 rank 的追踪与视图", "en": "Traces and views per rank"},
     "viewers": {"zh": "查看器", "en": "Viewers"},
     "prose": {"zh": "发现原文", "en": "Findings prose"},
 }
@@ -419,23 +423,59 @@ def l2_parts(r):
             part("l3_handoff", "l3_handoff", show(b.get("l3_handoff")))]
 
 
+def summary_phases(r):
+    """The ktrace summary's phases, name to object; empty when it is absent or holds none."""
+    phases = r.report.get("phases") if r.report else None
+    return {k: p for k, p in phases.items() if isinstance(p, dict)} if isinstance(phases, dict) else {}
+
+
+def phase_totals(r):
+    bars = [(k, p["total_ns"], f"{json.dumps(p['total_ns'])} ns") for k, p in summary_phases(r).items()
+            if isnum(p.get("total_ns"))]
+    return part("phase_totals", "pipeline.ktrace_summary", bar_chart(bars))
+
+
+def ktrace_part(r):
+    """Mean per-wave time per phase with its class, phase totals, phase sources, perturbation,
+    proposals and every rank's native trace and view."""
+    b = r.block
+    phases = get(b, "pipeline.ktrace.phases")
+    cls = ({p["name"]: p.get("class") for p in phases if isinstance(p, dict) and isinstance(p.get("name"), str)}
+           if isinstance(phases, list) else {})
+    stage = [(f"{k} ({cls[k]})" if cls.get(k) else k, p["total_ns"] / p["count"],
+              f"{p['total_ns'] / p['count']:.1f} ns") for k, p in summary_phases(r).items()
+             if isnum(p.get("total_ns")) and isnum(p.get("count")) and p["count"] > 0]
+    ranks = get(b, "pipeline.ktrace.ranks")
+    rows = "".join(f"<tr><td>{fmt(x.get('rank'))}</td><td>{file_link(r.rel, x.get('trace'))}</td>"
+                   f"<td>{file_link(r.rel, x.get('view'))}</td></tr>"
+                   for x in (ranks if isinstance(ranks, list) else []) if isinstance(x, dict))
+    ranks = f"<table><tr><th>rank</th><th>trace</th><th>view</th></tr>{rows}</table>" if rows else show(ranks)
+    return ('<details open class="ktrace"><summary>KTRACE <code>pipeline.ktrace</code></summary>'
+            + part("stage_overview", "pipeline.ktrace_summary", bar_chart(stage)) + phase_totals(r)
+            + part("phase_sources", "pipeline.ktrace.phases", show(phases))
+            + part("perturbation", "run.perturbation", show(get(b, "run.perturbation")))
+            + part("proposals", "directions", show(b.get("directions")))
+            + part("ktrace_ranks", "pipeline.ktrace.ranks", ranks) + "</details>")
+
+
 def l3_parts(r):
     b = r.block
+    ktrace = get(b, "pipeline.ktrace")
     stall = get(b, "pipeline.att.stall_share")
     stall = [(k, v, f"{100 * v:.1f}%") for k, v in stall.items() if isnum(v)] if isinstance(stall, dict) else []
+    # With KTRACE, perturbation and directions show once, inside the KTRACE part.
     parts = [part("consistency", "run.consistency", show(get(b, "run.consistency"))),
-             part("perturbation", "run.perturbation", show(get(b, "run.perturbation"))),
+             *([] if ktrace else [part("perturbation", "run.perturbation", show(get(b, "run.perturbation")))]),
              part("stall_share", "pipeline.att.stall_share", bar_chart(stall)),
              part("hotspots", "pipeline.att.hotspots", show(get(b, "pipeline.att.hotspots"))),
              part("counters", "pipeline.counters", show(get(b, "pipeline.counters"))),
              part("roofline", "pipeline.roofline", show(get(b, "pipeline.roofline"))),
              part("evidence", "verdict.evidence", show(get(b, "verdict.evidence"))),
-             part("directions", "directions", show(b.get("directions")))]
-    if get(b, "run.venue") == "standalone":
-        phases = r.report.get("phases") if r.report else None
-        bars = [(k, p["total_ns"], f"{json.dumps(p['total_ns'])} ns") for k, p in (phases or {}).items()
-                if isinstance(p, dict) and isnum(p.get("total_ns"))]
-        parts.append(part("phase_totals", "pipeline.ktrace_summary", bar_chart(bars)))
+             *([] if ktrace else [part("directions", "directions", show(b.get("directions")))])]
+    if ktrace:
+        parts.append(ktrace_part(r))
+    elif get(b, "run.venue") == "standalone":
+        parts.append(phase_totals(r))
     return parts
 
 
@@ -499,11 +539,11 @@ def render(runs, lang, result, pairs, out):
 
 
 def side_file(d, block):
-    """The file `load` reads into Run.report: L1's report-data, a standalone L3's ktrace summary."""
+    """The file `load` reads into Run.report: L1's report-data, an L3's ktrace summary in any venue."""
     if block["layer"] == "l1":
         return d / "inputs" / "report-data.json"
     rel = get(block, "pipeline.ktrace_summary")
-    if block["layer"] == "l3" and get(block, "run.venue") == "standalone" and isinstance(rel, str):
+    if block["layer"] == "l3" and isinstance(rel, str):
         return d / rel
     return None
 
