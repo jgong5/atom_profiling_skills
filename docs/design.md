@@ -1713,7 +1713,7 @@ sequenceDiagram
   participant R as hostview record
   A->>U: hostview env prints the hook environment
   U->>S: restart servers with it
-  A->>R: record with [record] spans = true
+  A->>R: record, each server's launch snapshot shows the hook armed
   S->>R: hook drains spans and tracepoint notes (D60)
   R->>A: host.spans true, tp_state armed, records_lost 0
 ```
@@ -2446,10 +2446,14 @@ block summarises.
 
 #### Modes, dependencies, tests
 
-**D86. Spans on or off.** One axis, `[record] spans` (default false),
-recorded in `run.json` and as `host.spans`. austin is an `OBSERVERS` row
-whose `spans_only` field starts true: until measured, austin runs only
-in span mode. #83 A8's A/B decides it: alternating AIPerf runs of one
+**D86. Spans on or off.** No spec key: span mode is a server launched
+with the hook armed, by the environment `hostview env` prints. The
+recorder reads it per server from the launch snapshot that `run.json`
+names (`skills/l1-serving/hostview/record.py: Recorder._armed`) and names
+the armed servers in the collection intrusion; the findings carry
+`host.spans`, whether the hook's spans were measured. austin is an
+`OBSERVERS` row whose `spans_only` field starts true: until measured,
+austin runs only in span mode. #83 A8's A/B decides it: alternating AIPerf runs of one
 load with austin on and off, the request-rate change with its 95%
 interval, as PR #77's head bench reported the hook (+0.12% +/- 0.49).
 austin joins the default when the change is under 1% and the interval

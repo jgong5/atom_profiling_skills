@@ -1,9 +1,9 @@
 # Shared conventions
 
-Every layer skill (L1 serving with its host view, L2 forward step, L3
-kernel pipeline) follows these rules. `<repo>` is `<skill-dir>/../..`; the
-helpers named below live in `<repo>/shared/atomprof.py`, which scripts
-import by path.
+Every layer skill (L1 serving: client side from AIPerf, server side from
+its host view; L2 forward step; L3 kernel pipeline) follows these rules.
+`<repo>` is `<skill-dir>/../..`; the helpers named below live in
+`<repo>/shared/atomprof.py`, which scripts import by path.
 
 ## Run directory
 
