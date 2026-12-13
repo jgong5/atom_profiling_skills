@@ -3234,15 +3234,21 @@ row per target and density:
 
 Probe density is 3-8 coarse ranges on block 0; panorama every phase on all
 blocks. The default that follows: KTRACE stays off unless the agent
-chooses probe or the user asks for panorama (#205 Goal 3). The cost grows
-as the kernel shortens and the density rises: probe costs 1.01-1.02x on
-the two long aiter kernels (about 107 and 229 us), 1.07x per call in situ
-on the 26 us argmax and 1.10x on the 5 us layernorm; panorama 1.02-1.08x
-on the long kernels and 1.35x in situ. A traced run also recompiles what
-it traces, and a panorama spends its exit reading records: the MoE
-panorama's run T took 94 s against O's 13 s. So probe is cheap enough to be
-the agent's choice, and a panorama's phase shares on short kernels sit
-above the 5% signal. Basis:
+chooses probe or the user asks for panorama (#205 Goal 3). Within each
+density the cost follows the records a launch writes (`records` in
+`rank<r>_summary.json`) per microsecond of its untraced time. Probe: about
+0.1 and 0.2 per us on the 229 us MoE and 107 us PA kernels, 1.02x and
+1.01x; 2 per us on the 26 us argmax call, 1.07x; 5 per us on the 5 us
+layernorm, 1.10x. Panorama: about 3 per us on PA, 1.02x; 640 on MoE,
+1.08x; 4000 on the argmax call, 1.35x. A probe's records cost more each
+than a panorama's: layernorm's 5 per us cost 1.10x, MoE's 640 1.08x. A
+traced run also recompiles what it traces, and a panorama spends its exit
+reading records: the MoE panorama's run T took 94 s against O's 13 s. So
+probe is cheap enough to be the agent's choice on long kernels. On short
+ones the probe's `traced_ratio` passes the 5% signal, as the panorama's
+does on the argmax call; there the phase shares cannot rank hotspots, and
+the findings coarsen and rerun or rest on O, as `ktrace.md` says for
+`run.perturbation`. Basis:
 #205 A4; code: `test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE
 backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
 `op_tests/test_flydsl_hgemm.py`, whose `SUPPORTED_GFX` is gfx950 and
