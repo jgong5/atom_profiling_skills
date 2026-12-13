@@ -2985,20 +2985,23 @@ regions, so the size counts recorded waves. From O's db, for every
 annotated kernel and every launch of it in the traced rank's process,
 warmup included, since the capture never reads mid-run: recorded blocks
 per launch (1 in probe, which sets `FLYDSL_KTRACE_BLOCKS=0,0,0`; every
-workgroup in panorama; ceil(workgroups / 4) under `xcc:0` on gfx942) x
+workgroup in panorama; ceil(workgroups / X) under `xcc:0`, X the device's
+XCD count, `num_xcc` in its KFD topology node's `properties`, 4 on node-39) x
 ceil(workgroup threads / 64), summed. `FLYDSL_KTRACE_BUFFER_BYTES` = 8 KiB
 x that sum x 1.25, the margin for partitions that fill unevenly, at least
 64 MiB and at most 2 GiB, FlyDSL's limit. Panorama starts with every block;
 when that size exceeds 2 GiB it sets `FLYDSL_KTRACE_BLOCKS=xcc:0`, every
-fourth block, and `pipeline.ktrace.coverage` states the recorded blocks
+X-th block, and `pipeline.ktrace.coverage` states the recorded blocks
 read back from the records. When the size still exceeds 2 GiB at the
 mode's narrowest filter, probe's one block or panorama's `xcc:0`, the run
 stops before A and T and reports the bytes needed with each kernel's
 launches and waves, so the user can trace fewer kernels per run or take
 probe. An overflow `.error` names FlyDSL's `FLYDSL_KTRACE_BUFFER_BYTES>=`
 size: T reruns at that size when it is at most 2 GiB, else at the next
-filter or stops as above. A truncation `.error`, a wave past its event
-budget, is answered by coarser annotation, not a larger buffer. A launch
+filter or stops as above. A truncation `.error` naming a
+`FLYDSL_KTRACE_BUFFER_BYTES>=` size, a partition out of room, reruns at it
+like an overflow; one naming none, a wave past its event budget, is
+answered by coarser annotation, not a larger buffer. A launch
 count that D95 cannot match means rerun with a larger buffer or fewer
 blocks; a partial trace is never used. Basis: #205 decisions 2, 7; code
 (FlyDSL 61acf05): `ktrace_format.py` `RECORD_BYTES` 32 x `EVENTS_PER_WAVE`
@@ -3009,7 +3012,8 @@ layout` gives each partition an equal share; `utils/env.py:
 KtraceEnvManager.buffer_bytes` has `max_value=1 << 31`, which
 `EnvOption.__get__` enforces with a `ValueError`;
 `rocm_ktrace_buffer.py: read_records` raises on overflow with the size
-that holds the busiest partition, and on truncation; measured P4.
+that holds the busiest partition, and on truncation, naming that size
+only when a partition ran out of room; measured P4.
 Rejected: guarding annotations by `block_idx % s`, which changes the
 kernel's control flow; sizing from every block of every launch in probe,
 which a MoE stage's warmup grid can push past FlyDSL's limit though probe

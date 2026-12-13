@@ -21,6 +21,11 @@ Paths inside the findings block are relative to `<run_dir>`.
 L1's host view keeps its recording under `<run_dir>/host/`, described in
 L1's `recipes.md` (The recording).
 
+An L3 KTRACE run also keeps `git archive` snapshots of the trees it
+annotates under `inputs/src/<tree>/` (as archived) and
+`inputs/src_annotated/<tree>/` (annotated), and its traces under
+`artifacts/ktrace/`; L3's `ktrace.md` lists them.
+
 ## Findings and the handoff block
 
 `findings.md` is Markdown in the user's language. It ends with a fenced
@@ -146,3 +151,9 @@ and lists it in `viewers` with `open_with` Perfetto UI
 (<https://ui.perfetto.dev>). With its host view, L1's one timeline is the
 host view's Perfetto trace, `artifacts/l1_timeline.pftrace.gz`, with `ts`
 in Unix-epoch nanoseconds.
+
+L3's KTRACE traces are the other exception: FlyDSL writes each rank's
+`artifacts/ktrace/rank<r>.pftrace.gz` (and, in a panorama,
+`rank<r>_view.pftrace.gz`), gzipped Perfetto protobuf in nanoseconds from
+that rank's earliest record, not Unix epoch, so ranks are compared by
+duration only.
