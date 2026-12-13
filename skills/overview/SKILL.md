@@ -40,9 +40,9 @@ The generator reads, per run, only:
   `l2_handoff.baseline_forward_ms`;
 - L3: `inputs/l2_findings.md`, the copy of the L2 findings the run started
   from, compared byte for byte with each chosen L2 run's `findings.md`
-  (an in-service run copies none, so its pair reads not checked); a
-  standalone run's phase totals from the file `pipeline.ktrace_summary`
-  names.
+  (an in-service run copies none, so its pair reads not checked); the
+  phase totals and counts from the file `pipeline.ktrace_summary` names,
+  in any venue.
 
 ## The page
 
@@ -53,8 +53,12 @@ Then one folded section per run: L1's TTFT split, ITL against batch size,
 throughput, failures, anomalies and a time series with the anomaly windows
 shaded; L2's per-rank steps, category shares, top kernels, inflation and L3
 handoff; L3's consistency, stall shares, hotspots, counters, roofline,
-verdict evidence and directions. Every run's findings prose, verbatim and
-folded, and its viewers as relative links.
+verdict evidence and directions. An L3 run with `pipeline.ktrace` gets a
+KTRACE part instead of the separate perturbation and directions: the mean
+per-wave time of each phase labelled with its class, the phase totals, the
+phase-to-source table, the perturbation, the directions as a proposals
+table, and every rank's native trace and view as links. Every run's
+findings prose, verbatim and folded, and its viewers as relative links.
 
 ## Commands
 

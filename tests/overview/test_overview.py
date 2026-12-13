@@ -262,6 +262,64 @@ def test_a_missing_side_input_is_not_recorded(overview_runs, tmp_path):
         assert f'<code>{source}</code></h3><span data-t="not_recorded">' in html
 
 
+def ktrace(l3, venue):
+    """Give the L3 run a two-rank panorama KTRACE block in `venue`, with its summary, traces and views."""
+    (l3 / "artifacts" / "ktrace").mkdir(parents=True)
+    summary = {"phases": {"load_sum": {"count": 4, "total_ns": 38520.0},
+                          "normalize_store": {"count": 8, "total_ns": 745840.0}}}
+    (l3 / "artifacts" / "ktrace" / "rank0_summary.json").write_text(json.dumps(summary))
+    ranks = [{"rank": r, "pid": 100 + r, "ordinals": [3], "launches": 1, "waves": 4,
+              "trace": f"artifacts/ktrace/rank{r}.pftrace.gz", "view": f"artifacts/ktrace/rank{r}_view.pftrace.gz"}
+             for r in (0, 1)]
+    for x in ranks:
+        for key in ("trace", "view"):
+            (l3 / x[key]).write_bytes(b"")
+    phases = [{"name": "load_sum", "class": "memory", "source": "kernels/rmsnorm.py:load_sum", "payload": "row"},
+              {"name": "normalize_store", "class": "compute", "source": "kernels/rmsnorm.py:store",
+               "payload": "row"}]
+    direction = {"text": "vectorize the store", "confidence": "medium", "location": "kernels/rmsnorm.py:store",
+                 "change": "dwordx4 stores", "status": "proposed"}
+    rewrite(l3, lambda b: (
+        b["run"].update(venue=venue, perturbation={"traced_ratio": 1.37, "build_switch_ratio": 1.01}),
+        b["pipeline"].update(ktrace={"mode": "panorama", "phases": phases, "ranks": ranks},
+                             ktrace_summary="artifacts/ktrace/rank0_summary.json"),
+        b.update(directions=[direction])))
+
+
+@pytest.mark.parametrize("venue", ["in_situ", "standalone"])
+def test_a_ktrace_l3_has_the_ktrace_part_with_every_rank_link(overview_runs, tmp_path, venue):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    import accept
+
+    l3 = overview_runs["l3"][0]
+    ktrace(l3, venue)
+    out = tmp_path / "o"
+    generate(out, [l3])
+    assert accept.check_overview(out) == []
+    html = (out / "overview.html").read_text()
+    part = re.findall(r'<details open class="ktrace">.*?</details>', html)
+    assert len(part) == 1
+    part = part[0]
+    # mean per-wave time: 745840 ns over 8 waves, labelled with the phase's class
+    assert "<title>normalize_store (compute): 93230.0 ns</title>" in part
+    assert "<title>normalize_store: 745840.0 ns</title>" in part
+    assert "<td>kernels/rmsnorm.py:store</td>" in part and "<td>1.37</td>" in part
+    assert "<td>dwordx4 stores</td>" in part and "<td>proposed</td>" in part
+    links = [unquote(h) for h in re.findall(r'href="([^"]*)"', part)]
+    assert links == [f"../atomprof_runs/l3-a/artifacts/ktrace/rank{r}{s}.pftrace.gz"
+                     for r in (0, 1) for s in ("", "_view")]
+    assert all((out / h).is_file() for h in links)
+    # perturbation and directions show once, inside the part
+    assert html.count('data-t="perturbation"') == 1 and 'data-t="directions"' not in html
+
+
+def test_an_l3_without_ktrace_has_no_ktrace_part(overview_runs, tmp_path):
+    generate(tmp_path / "o", pick(overview_runs, "l3"))
+    html = (tmp_path / "o" / "overview.html").read_text()
+    assert 'class="ktrace"' not in html
+    assert html.count('data-t="perturbation"') == html.count('data-t="directions"') == 1
+
+
 def test_import_loads_no_atom_module():
     code = ("import sys; import overview; "
             "print(sorted(m for m in sys.modules if m.split('.')[0] in ('atom', 'aiperf_to_chrome_trace')))")
