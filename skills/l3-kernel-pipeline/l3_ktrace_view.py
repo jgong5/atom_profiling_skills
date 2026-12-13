@@ -274,6 +274,7 @@ def validate(view):
         with open(map_path(view)) as fh:
             mapping = json.load(fh)
         rec = load_records(os.path.join(os.path.dirname(os.path.abspath(view)), mapping["records"]))
+        mapped = mapping["waves"]
     except (OSError, ValueError, KeyError) as exc:
         return [f"{view}: cannot read the view, its map or its records: {exc}"], ""
     fail = []
@@ -324,7 +325,7 @@ def validate(view):
         want[w["launch"], w["block"], w["wave"]]["instant", ins["ts"], ins["name"], _norm(ins["payload"])] += 1
 
     covered, have = set(), defaultdict(Counter)
-    for w in mapping["waves"]:
+    for w in mapped:
         path, u = [], w["track"]
         while u in tracks and len(path) <= len(tracks):
             path.insert(0, tracks[u]["name"])
