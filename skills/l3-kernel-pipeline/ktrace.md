@@ -126,8 +126,9 @@ git -C <path> archive HEAD | tar -x -C <run_dir>/inputs/src_annotated/<tree>
 For aiter, copy the tree's built modules, `cp <path>/aiter/jit/*.so
 <run_dir>/inputs/aiter_jit/`, and set `AITER_JIT_DIR=<run_dir>/inputs/aiter_jit`
 on every run, so neither extract builds into a shared tree. After the
-annotations, `diff -ruN inputs/src/<tree> inputs/src_annotated/<tree> >
-artifacts/ktrace/<tree>.diff`; it stays in the run directory.
+annotations, `diff -ruN -x __pycache__ inputs/src/<tree>
+inputs/src_annotated/<tree> > artifacts/ktrace/<tree>.diff`; it stays in the
+run directory. `-x __pycache__` drops the `.pyc` files the runs write there.
 
 `pipeline.ktrace.trees` lists every aiter, ATOM and FlyDSL tree the runs
 import, the server's flydsl and the ktrace build included, as `{package,
