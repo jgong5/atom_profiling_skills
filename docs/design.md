@@ -2797,7 +2797,8 @@ flowchart TD
   S --> O
   B -->|"yes, S is O"| O["run O: original source, ktrace build, rocprofv3 kernel trace, greedy, tokens out"]
   O -->|"original kernel fails"| STOP
-  O --> SZ["buffer size from the annotated kernels' waves and launches in O"]
+  O --> SZ["buffer size from the recorded blocks' waves over O's launches"]
+  SZ -->|"over 2 GiB"| STOP
   SZ --> AN["3-8 coarse ranges in the annotation copy, diff saved"]
   AN --> A["run A: annotated, overlay off"]
   A --> T["run T: annotated, overlay on, FLYDSL_KTRACE_BLOCKS=0,0,0"]
@@ -2824,8 +2825,14 @@ flowchart TD
 flowchart TD
   U["user asks for a panorama"] --> PH["phase table: every functional phase, class, payload, source line"]
   PH --> AN["annotate the snapshot; event budget per wave checked"]
-  AN --> RUNS["runs O, A, T as T1, all blocks; xcc:0 when over 2 GiB"]
+  AN --> O["run O as T1"]
+  O --> FIT{"all blocks fit in 2 GiB?"}
+  FIT -->|"yes"| RUNS["runs A, T as T1, all blocks"]
+  FIT -->|"no"| X0{"xcc:0 fits in 2 GiB?"}
+  X0 -->|"yes"| RUNS0["runs A, T as T1, xcc:0, coverage recorded"]
+  X0 -->|"no"| STOP["stop: bytes needed per kernel; fewer kernels or probe"]
   RUNS --> SEL["l3_att_summary.py ktrace"]
+  RUNS0 --> SEL
   SEL --> V["l3_ktrace_view.py per rank: Root, Rank, Layer or Invocation, Stage Breakdown, kernel, Block, WaveNN, StackedRanges"]
   V --> VAL["l3_ktrace_view.py --validate"]
   VAL --> PR["directions with the proposal fields"]
@@ -2973,20 +2980,40 @@ worker after `ATOM_SHUTDOWN_TIMEOUT_S` (default 5 s, D24); measured: the earlier
 separate counting run, an engine start for numbers O gives; no in-situ
 correctness check, which fails decision 9.
 
-**D94. Buffer and coverage.** From O's db: for every annotated kernel,
-waves per launch (workgroups x ceil(workgroup threads / 64)) summed over
-all its launches in the traced rank's process, warmup included, since the
-capture never reads mid-run. `FLYDSL_KTRACE_BUFFER_BYTES` = 8 KiB x that sum
-x 1.25, at least 64 MiB. Probe sets `FLYDSL_KTRACE_BLOCKS=0,0,0`. Panorama
-records all blocks; above 2 GiB it sets `FLYDSL_KTRACE_BLOCKS=xcc:0`, every
-fourth block on gfx942, and `pipeline.ktrace.coverage` states the recorded
-blocks read back from the records. An `.error` file or a launch count that
-D95 cannot match means rerun with a larger buffer or fewer blocks; a partial
-trace is never used. Basis: #205 decisions 2, 7; code: `ktrace_format.py`
-`RECORD_BYTES` 32 x `EVENTS_PER_WAVE` 256 = 8 KiB per wave;
-`rocm_ktrace_buffer.py: read_records` raises on overflow and truncation;
-measured P4. Rejected: guarding annotations by `block_idx % s`, which
-changes the kernel's control flow.
+**D94. Buffer and coverage.** Only a recorded block's waves claim buffer
+regions, so the size counts recorded waves. From O's db, for every
+annotated kernel and every launch of it in the traced rank's process,
+warmup included, since the capture never reads mid-run: recorded blocks
+per launch (1 in probe, which sets `FLYDSL_KTRACE_BLOCKS=0,0,0`; every
+workgroup in panorama; ceil(workgroups / 4) under `xcc:0` on gfx942) x
+ceil(workgroup threads / 64), summed. `FLYDSL_KTRACE_BUFFER_BYTES` = 8 KiB
+x that sum x 1.25, the margin for partitions that fill unevenly, at least
+64 MiB and at most 2 GiB, FlyDSL's limit. Panorama starts with every block;
+when that size exceeds 2 GiB it sets `FLYDSL_KTRACE_BLOCKS=xcc:0`, every
+fourth block, and `pipeline.ktrace.coverage` states the recorded blocks
+read back from the records. When the size still exceeds 2 GiB at the
+mode's narrowest filter, probe's one block or panorama's `xcc:0`, the run
+stops before A and T and reports the bytes needed with each kernel's
+launches and waves, so the user can trace fewer kernels per run or take
+probe. An overflow `.error` names FlyDSL's `FLYDSL_KTRACE_BUFFER_BYTES>=`
+size: T reruns at that size when it is at most 2 GiB, else at the next
+filter or stops as above. A truncation `.error`, a wave past its event
+budget, is answered by coarser annotation, not a larger buffer. A launch
+count that D95 cannot match means rerun with a larger buffer or fewer
+blocks; a partial trace is never used. Basis: #205 decisions 2, 7; code
+(FlyDSL 61acf05): `ktrace_format.py` `RECORD_BYTES` 32 x `EVENTS_PER_WAVE`
+256 = 8 KiB per wave; `FlyKtraceToROCDL.cpp: emitPrologue` claims a region
+only where the block filter records; `partitionOf` spreads waves over up
+to 256 partitions by block, wave and dispatch id, and `ktrace_format.py:
+layout` gives each partition an equal share; `utils/env.py:
+KtraceEnvManager.buffer_bytes` has `max_value=1 << 31`, which
+`EnvOption.__get__` enforces with a `ValueError`;
+`rocm_ktrace_buffer.py: read_records` raises on overflow with the size
+that holds the busiest partition, and on truncation; measured P4.
+Rejected: guarding annotations by `block_idx % s`, which changes the
+kernel's control flow; sizing from every block of every launch in probe,
+which a MoE stage's warmup grid can push past FlyDSL's limit though probe
+records one block.
 
 **D95. Step selection.** `l3_att_summary.py ktrace` takes the runs'
 directories, `--kernel` once per annotated kernel name, `--l2-named
@@ -3024,7 +3051,8 @@ kind> --kernel <name>`, a new repeatable flag, saved as
 `artifacts/l2_named.json`: `breakdown.named` lists, per name, every (grid,
 block) group with `top_kernels`' fields. A named kernel
 belongs to the step whose GPU window start is the last at or before its
-own start. `run.consistency` then holds
+own start, over every step label in the trace; the `--kind` filter applies
+after, so a prefill's sampler kernels never count in the decode before it. `run.consistency` then holds
 D28's check per traced kernel: O's median over the step's dispatches at the
 grid D25a's null-grid rule picks, against L2's group of that name and grid,
 within 0.5x-2x. A kernel L2 has no group for, at that grid or at all, shows
@@ -3142,7 +3170,7 @@ mode, ranks or trees A1 and A3 read.
 tracks, and `launches` equals the length of `ordinals`;
 `run.perturbation` has numeric `traced_ratio` and `build_switch_ratio`, and
 in situ each run's `step_ms`. Panorama adds: each rank's `view` exists;
-every phase has a class; every direction carries the eight fields with a
+every phase has a class; every direction carries the proposal fields listed in D100 with a
 valid `status`. An in-situ KTRACE run needs no ATT or counters, since
 KTRACE and ATT never share a run, and still needs `run.consistency`. A list
 `pipeline.ktrace` fails with one line naming the object form, so
