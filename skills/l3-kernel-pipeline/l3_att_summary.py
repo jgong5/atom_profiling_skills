@@ -36,7 +36,6 @@ workgroups, as kineto and so L2's handoff give it; rocpd stores work-items.
 import argparse
 import csv
 import gzip
-import importlib
 import json
 import math
 import os
@@ -45,6 +44,8 @@ import sqlite3
 import statistics
 import sys
 from pathlib import Path
+
+from l3_ktrace_view import load_flydsl
 
 TOP = 10
 BAND = (0.5, 2.0)
@@ -257,15 +258,6 @@ def db_gpu(con, db) -> int:
     return gpus[0]
 
 
-def flydsl_trace(path):
-    """FlyDSL's trace writer from the package directory `path`, whatever flydsl was imported before."""
-    for name in [m for m in sys.modules if m == "flydsl" or m.startswith("flydsl.")]:
-        del sys.modules[name]
-    sys.path.insert(0, path)
-    importlib.invalidate_caches()
-    return importlib.import_module("flydsl.compiler.backends._rocm_ktrace_trace")
-
-
 def step_ms(con, gpu, step, first):
     """Mean span (ms) of the step's forwards on `gpu`, first dispatch's start to last dispatch's end."""
     marks = decode_marks(con, gpu)
@@ -354,7 +346,7 @@ def ktrace(args) -> dict:
         dump = dumps[r]
         if trace is None or dump["flydsl"]["path"] != trace_path:
             trace_path = dump["flydsl"]["path"]
-            trace = flydsl_trace(trace_path)
+            trace = load_flydsl(trace_path)
         launches = {(l["queue_id"], l["dispatch_id"]): l for l in p["launches"]}
         records = [rec for rec in dump["records"] if (rec["queue_id"], rec["dispatch_id"]) in launches]
         blocks = {}

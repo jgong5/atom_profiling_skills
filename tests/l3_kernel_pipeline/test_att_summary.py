@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import l3_att_summary
+import l3_ktrace_view
 
 SCHEMA = Path("/opt/rocm/share/rocprofiler-sdk-rocpd")
 UUID = "_00000000_0000_0000_0000_000000000000"
@@ -397,10 +398,27 @@ def test_ktrace_error_file_fails_naming_it(tmp_path, stubs):
 
 
 def test_ktrace_loads_the_named_flydsl_over_one_already_imported(tmp_path, stubs):
-    assert l3_att_summary.flydsl_trace(stubs["a"]).TAG == "a"
+    assert l3_att_summary.load_flydsl(stubs["a"]).TAG == "a"
     run = ktrace_run(tmp_path, stubs["b"])
     ktrace_main(run, "--step-regime", DECODE)
     assert json.loads((run / "artifacts" / "ktrace" / "rank0_summary.json").read_text())["stub"] == "b"
+
+
+def test_ktrace_records_make_a_valid_view_with_the_real_flydsl(tmp_path, flydsl_path):
+    # ktrace and the view load the real build in one process: a second import of it would abort.
+    l3_ktrace_view.load_flydsl(flydsl_path)
+    run = ktrace_run(tmp_path, flydsl_path)
+    for dump_path in (run / "artifacts" / "ktrace" / "raw").glob("ktrace_*.json.gz"):
+        dump = read_gz(dump_path)
+        for rec in dump["records"]:  # the fields a real dump adds and FlyDSL's timeline reads
+            rec.update(hw_id=0, wave_id=0, xcc_id=0, se=0, sh=0, cu=1, simd=0, payload=0, payload_type=None,
+                       start_slot=0xFFFFFFFF)
+        with gzip.open(dump_path, "wt") as f:
+            json.dump(dump, f)
+    ktrace_main(run, "--step-regime", DECODE)
+    records, view = run / "artifacts" / "ktrace" / "rank0.records.json.gz", tmp_path / "rank0_view.pftrace.gz"
+    assert l3_ktrace_view.main([str(records), "--out", str(view)]) == 0
+    assert l3_ktrace_view.main(["--validate", str(view)]) == 0
 
 
 def test_ktrace_two_processes_on_one_rank_fail(tmp_path, stubs):
