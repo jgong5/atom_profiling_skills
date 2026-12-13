@@ -3228,16 +3228,29 @@ row per target and density:
 | Target | Venue | Probe | Panorama |
 |---|---|---|---|
 | aiter `topk_per_row_argmax` (gpt-oss-120b sampler) | in situ, #205 A1 and A2 | 1.07x per call on rank 1: `fold0` 1.11x, `fold1` 0.98x; rank 0 0.99x (2f71815) | 1.36x and 1.35x per call on ranks 1 and 2: `fold0` 1.43x and 1.42x, `fold1` 1.13x and 1.15x; rank 0 1.43x (2f71815) |
-| aiter `op_tests/test_flydsl_moe_gfx942.py`, one case | standalone | K8 | K8 |
-| aiter `op_tests/test_flydsl_pa_decode.py`, one case | standalone | K8 | K8 |
-| FlyDSL `layernorm_kernel_0` (PR #33, old wrapper) | standalone | 1.12x, 1.10x on a rerun | not measured |
+| aiter `op_tests/test_flydsl_moe_gfx942.py`, one case | standalone | 1.02x (5d1a560) | 1.08x (5d1a560) |
+| aiter `op_tests/test_flydsl_pa_decode.py`, one case | standalone | 1.01x (5d1a560) | 1.02x (5d1a560) |
+| FlyDSL `layernorm_kernel_0` | standalone, #205 B2 | PR #33's old wrapper 1.12x, 1.10x on a rerun; the capture API 1.10x (5d1a560) | not measured |
 
 Probe density is 3-8 coarse ranges on block 0; panorama every phase on all
-blocks. K7 and K8 replace their cells with figures and the commit they ran
-at, and K8 states the default that follows: KTRACE stays off unless the
-agent chooses probe or the user asks for panorama (#205 Goal 3). Basis:
-#205 A4; code: `test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE
-backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
+blocks. The default that follows: KTRACE stays off unless the agent
+chooses probe or the user asks for panorama (#205 Goal 3). Within each
+density the cost follows the records a launch writes (`records` in
+`rank<r>_summary.json`) per microsecond of its untraced time. Probe: about
+0.1 and 0.2 per us on the 229 us MoE and 107 us PA kernels, 1.02x and
+1.01x; 2 per us on the 26 us argmax call, 1.07x; 5 per us on the 5 us
+layernorm, 1.10x. Panorama: about 3 per us on PA, 1.02x; 640 on MoE,
+1.08x; 4000 on the argmax call, 1.35x. A probe's records cost more each
+than a panorama's: layernorm's 5 per us cost 1.10x, MoE's 640 1.08x. A
+traced run also recompiles what it traces, and a panorama spends its exit
+reading records: the MoE panorama's run T took 94 s against O's 13 s. So
+probe is cheap enough to be the agent's choice where it writes under 1
+record per us. `traced_ratio` passes the 5% signal from 2 probe records
+per us, on the argmax call and layernorm, and from 640 panorama records
+per us, on MoE and the argmax call. There the phase shares cannot rank
+hotspots, and the findings coarsen and rerun or rest on O, as `ktrace.md`
+says for `run.perturbation`. Basis: #205 A4; code:
+`test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
 `op_tests/test_flydsl_hgemm.py`, whose `SUPPORTED_GFX` is gfx950 and
 gfx1250. A chosen case that fails on the ktrace build is replaced by
 another gfx942 FlyDSL op_test, named in K8's PR.
@@ -3259,6 +3272,22 @@ both O and T: there the probe costs 1.07x per call, above the 5% signal,
 and the panorama slows `fold1` too. `annotated_ratio` stayed within
 0.85-1.01x on the ranks the cells give. The panorama export ran within
 65 s of the workers' shutdown, against the 600 s `ATOM_SHUTDOWN_TIMEOUT_S`.
+
+The standalone rows (K8, #218): node-39, one GPU, aiter 03f9f3757f and
+FlyDSL 61acf05 (build 0.5.1, so S is O), runs O, A and T per density as
+D103 says. MoE: the shipped row `test_moe(2048, 4096, 192, 192, 8,
+'per_tensor', 'silu', '64_128_256_True:1x4_64x256:128')`, called alone
+because the script's `main` runs every row; its Gate/Up kernel
+`moe_2stage_gateup_prefill_1x4_0`, 1344 workgroups, 14 launches per run.
+The probe traced 4 ranges; the panorama 10 phases, one per K-loop trip
+included, on the 16086 blocks that ran, 32 events per wave. PA:
+`test_pa_decode[fp8-torch.bfloat16-per-tensor-plain-v-head1024]`, the
+longest gfx942 FP8 case, `pa_decode_tile_kernel_kvfp8_qbf16_d1024_bs128_gqa4_mtp1_vplain`,
+6 workgroups, one launch per run, so its ratios hold to about 1%: O took
+107.0 and 106.1 us in the two runs. The probe traced 3 ranges; the
+panorama 7 phases, one per KV tile included, on the 5 blocks with work.
+`annotated_ratio` stayed within 0.99-1.01x. Layernorm: the routed test with
+`ROCDSL_LAYERNORM_SHAPES=64,8192,bf16`, 113 launches, 3 ranges on block 0.
 
 **D106. B1 on gfx942.** K9 first runs one O-style run (no overlay) of
 gpt-oss-120b with `ATOM_USE_TRITON_MOE=0` and `ATOM_USE_TRITON_GEMM=1` on
