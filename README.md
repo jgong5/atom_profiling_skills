@@ -8,7 +8,7 @@ is what the next layer reads.
 
 | Skill | Layer | Answers |
 |---|---|---|
-| `atom-serving-profile` (`skills/l1-serving`) | L1 serving | Where serving time goes: TTFT split, ITL against batch size, anomaly windows, whether the forward pass dominates. Its host view records what the host side does over the load: per-process CPU, phase spans, GC, GPU clocks, P->D sends; a bottleneck card, run-vs-run compare and a verdict on whether the run is bound by GPU compute alone. |
+| `atom-serving-profile` (`skills/l1-serving`) | L1 serving | Where serving time goes, from both ends: the client side from AIPerf's records, the server side from its host view. Together: TTFT split, ITL against batch size, anomaly windows, whether the forward pass dominates, a bottleneck card, run-vs-run compare and a verdict on whether the run is bound by GPU compute alone. The host view's default mode records out of process: ATOM's `/metrics`, per-process CPU, GC, GPU clocks, P->D sends; its span mode, opt-in, adds phase spans and engine tracepoints. |
 | `atom-step-profile` (`skills/l2-forward-step`) | L2 forward step | What one forward step does across ranks: stragglers, compute versus collective, top kernels. |
 | `atom-kernel-pipeline` (`skills/l3-kernel-pipeline`) | L3 kernel pipeline | Why one kernel is slow: rocprofv3 ATT and PMC, KTRACE or the mono timeline, and a bottleneck verdict. |
 | `atom-profiling-overview` (`skills/overview`) | Overview | The whole picture on one self-contained page: each layer's verdict, whether the runs belong to one analysis, charts, findings prose and viewer links. |

@@ -1,11 +1,27 @@
 ---
 name: atom-serving-profile
-description: "Explain where serving time goes in an ATOM deployment on AMD GPUs (L1): TTFT split, ITL against batch size, throughput, anomaly windows and whether the forward pass dominates, from AIPerf records and ATOM's /metrics, with an epoch-aligned Perfetto timeline. Its host view records what the host side does over the AIPerf phase: per-process CPU, phase spans and engine tracepoints in span mode, GC, GPU clocks, node telemetry, the P->D hand-off, the Mooncake Store; with a bottleneck card, a verdict on whether the run is bound by GPU compute alone, run-vs-run compare and point analyses. Use when asked why an ATOM server is slow, where latency goes, to profile serving end to end, or for dispatch, PP stage, pd-send, GIL, GC or slow-node questions. Observes only; starts no service."
+description: "Explain where serving time goes in an ATOM deployment on AMD GPUs (L1): TTFT split, ITL against batch size, throughput, anomaly windows and whether the forward pass dominates, from both ends of serving with an epoch-aligned Perfetto timeline: the client side from AIPerf's records, the server side from its host view. The host view's default mode records out of process over the AIPerf phase: ATOM's /metrics, per-process CPU, GC, GPU clocks, node telemetry, the P->D hand-off, the Mooncake Store; its span mode, opt-in, adds phase spans and engine tracepoints. With a bottleneck card, a verdict on whether the run is bound by GPU compute alone, run-vs-run compare and point analyses. Use when asked why an ATOM server is slow, where latency goes, to profile serving end to end, or for dispatch, PP stage, pd-send, GIL, GC or slow-node questions. Observes only; starts no service."
 ---
 
 # atom-serving-profile
 
 Layer 1 of the ATOM profiling skills: serving-level analysis that reads what a running deployment already emits and hands the forward-step layer a window to profile.
+
+L1 reads serving from both ends and joins them in one timeline and one
+findings file:
+
+- **client side**: AIPerf's records, each request's TTFT, ITL and end;
+- **server side**: the host view, which records the serving engine over
+  the AIPerf phase in one of two modes:
+  - **default mode**: out of process only, no server restart: the node
+    sampler, the `/metrics` scraper, per-process and per-thread CPU;
+  - **span mode** (opt-in, `[record] spans = true`): adds the in-process
+    hook's phase spans and ATOM's engine tracepoints, and austin stack
+    samples when configured; the user restarts the servers with the
+    environment `hostview env` prints.
+
+A past run has no host view: its server side is only the report-data and
+server logs the user has.
 
 `<skill-dir>` is this skill's own directory: `${CLAUDE_PLUGIN_ROOT}/skills/l1-serving`
 if that exists, otherwise the directory this file was read from. Read
