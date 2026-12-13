@@ -9,6 +9,7 @@ and so the decode MoE time follow the token content; other prompts are random
 token ids. Run it with `--enforce-eager` and the served instance's TP.
 """
 import importlib.util
+import json
 import random
 import re
 from pathlib import Path
@@ -75,6 +76,8 @@ def main(argv=None):
     p.add_argument("--input-length", type=int, default=None, help="default 1024")
     p.add_argument("--output-length", type=int, default=1)
     p.add_argument("--from-label", help="an L2 step label; sets the prompts and output length")
+    p.add_argument("--temperature", type=float, help="sampling temperature (0 is greedy); default ATOM's")
+    p.add_argument("--tokens-out", help="write each output's token ids, in prompt order, to this JSON file")
     a = p.parse_args(argv)
     if a.from_label:
         lengths, out_len = step_plan(a.from_label, a.input_length)
@@ -91,8 +94,13 @@ def main(argv=None):
         vocab = llm.tokenizer.vocab_size
         prompts = [[rng.randrange(vocab) for _ in range(n)] for n in lengths]
     print(f"l3_one_step: {len(lengths)} prompts of {lengths} tokens, output length {out_len}", flush=True)
-    out = llm.generate(prompts, SamplingParams(max_tokens=out_len, ignore_eos=True))
+    # Only a given temperature is passed, so a run without one samples at ATOM's default.
+    temp = {} if a.temperature is None else {"temperature": a.temperature}
+    out = llm.generate(prompts, SamplingParams(max_tokens=out_len, ignore_eos=True, **temp))
     print("l3_one_step: done,", len(out), "outputs", flush=True)
+    if a.tokens_out:
+        # generate() returns the outputs in prompt order.
+        Path(a.tokens_out).write_text(json.dumps([o["token_ids"] for o in out]))
 
 
 # The guard matters: the engine spawns workers, which re-import this file.
