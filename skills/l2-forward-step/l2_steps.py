@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rank x step table and one rank's breakdown over per-rank kineto traces.
 
-    l2_steps.py <trace>... [--breakdown RANK] [--kind KIND]
+    l2_steps.py <trace>... [--breakdown RANK [--kind KIND] [--kernel NAME]...]
 
 Each trace is one rank's `*.pt.trace.json(.gz)`; the rank is named after the
 trace's directory (`rank_0`, `dp1_tp0`, ...). A step is a `user_annotation`
@@ -20,9 +20,15 @@ ATOM's `tools/parse_trace.py`. Prints one JSON object:
 - with `--breakdown RANK`, `breakdown` and `kernel_verdict` over that rank's
   steps of kind KIND (a label prefix such as `decode`; default every
   non-dummy step).
+- with `--kernel NAME` (repeatable), `breakdown.named`: per name, its
+  (grid, block) groups with `top_kernels`' fields. A named kernel counts in
+  the step whose GPU window start is the last at or before its own start, over
+  every step label, inside the window or not; KIND then keeps that rank's
+  steps as above. A name that never ran in a kept step has an empty list.
 """
 
 import argparse
+import bisect
 import importlib.util
 import json
 import re
@@ -89,9 +95,18 @@ def load_rank(path):
         collective = parse_trace.union_duration(coll)
         busy = parse_trace.union_duration(comp + coll)
         steps.append({"label": label["name"], "kind": summary.parse_label(label["name"])["type"],
-                      "window_us": end - start, "kernels": in_window, "compute_us": compute,
+                      "start_us": start, "window_us": end - start, "kernels": in_window,
+                      "span_kernels": [], "compute_us": compute,
                       "collective_us": collective, "overlap_us": compute + collective - busy,
                       "gap_us": max(end - start - busy, 0.0)})
+    # A step's span runs from its window start to the next step's, so kernels
+    # launched after the window (the sampler's) still belong to a step.
+    by_start = sorted(steps, key=lambda s: s["start_us"])
+    starts = [s["start_us"] for s in by_start]
+    for k in kernels:
+        i = bisect.bisect_right(starts, float(k["ts"])) - 1
+        if i >= 0:
+            by_start[i]["span_kernels"].append(k)
     input_dims = any(e.get("cat") == "cpu_op" and "Input Dims" in (e.get("args") or {})
                      for e in events)
     return steps, input_dims
@@ -120,7 +135,28 @@ def rank_table(ranks):
             for rank, steps in ranks.items()]
 
 
-def breakdown(rank, steps, kind=None):
+def _add_call(groups, k, step):
+    """Count kernel `k` of `step` into its (name, grid, block) group."""
+    args = k.get("args") or {}
+    key = (k["name"], tuple(args.get("grid", ())), tuple(args.get("block", ())))
+    g = groups.setdefault(key, {
+        # ROCm kineto records no registers or shared memory, and no grid
+        # or block on graph replays; each stays null where missing.
+        "name": k["name"], "grid": args.get("grid"), "block": args.get("block"),
+        "registers": args.get("registers per thread"),
+        "shared_memory": args.get("shared memory"),
+        "calls": 0, "total_us": 0.0, "step_regime": step["label"]})
+    g["calls"] += 1
+    g["total_us"] += k["dur"]
+
+
+def _rows(groups, window):
+    return [{**{k: v for k, v in g.items() if k != "total_us"},
+             "total_ms": _ms(g["total_us"]), "per_call_ms": _ms(g["total_us"] / g["calls"]),
+             "time_share": round(g["total_us"] / window, 4)} for g in groups]
+
+
+def breakdown(rank, steps, kind=None, names=()):
     """`breakdown` and `kernel_verdict` over the steps of one rank."""
     steps = [s for s in steps if s["kind"] == kind] if kind else \
         [s for s in steps if not s["kind"].startswith("dummy_")]
@@ -130,23 +166,10 @@ def breakdown(rank, steps, kind=None):
     categories, groups = defaultdict(float), {}
     for step in steps:
         for k in step["kernels"]:
-            args = k.get("args") or {}
             categories[category(k["name"])] += k["dur"]
-            key = (k["name"], tuple(args.get("grid", ())), tuple(args.get("block", ())))
-            g = groups.setdefault(key, {
-                # ROCm kineto records no registers or shared memory, and no grid
-                # or block on graph replays; each stays null where missing.
-                "name": k["name"], "grid": args.get("grid"), "block": args.get("block"),
-                "registers": args.get("registers per thread"),
-                "shared_memory": args.get("shared memory"),
-                "calls": 0, "total_us": 0.0, "step_regime": step["label"]})
-            g["calls"] += 1
-            g["total_us"] += k["dur"]
+            _add_call(groups, k, step)
     kernel_us = sum(categories.values())
     top = sorted(groups.values(), key=lambda g: -g["total_us"])
-    top_kernels = [{**{k: v for k, v in g.items() if k != "total_us"},
-                    "total_ms": _ms(g["total_us"]), "per_call_ms": _ms(g["total_us"] / g["calls"]),
-                    "time_share": round(g["total_us"] / window, 4)} for g in top[:TOP]]
     kinds = {s["kind"] for s in steps}
     graphs = {k for k in kinds if "eager" not in k and "prefill" not in k}
     gap_share = sum(s["gap_us"] for s in steps) / window
@@ -156,12 +179,21 @@ def breakdown(rank, steps, kind=None):
         verdict = "few kernels"
     else:
         verdict = "spread"
-    return {"rank": rank, "steps": len(steps),
-            "categories": {c: _ms(us) for c, us in sorted(categories.items(), key=lambda x: -x[1])},
-            "top_kernels": top_kernels,
-            "overlap_ms": _ms(sum(s["overlap_us"] for s in steps)),
-            "graph_mode": "graph" if graphs == kinds else "eager" if not graphs else "mixed",
-            "launch_gap_share": round(gap_share, 4)}, verdict
+    out = {"rank": rank, "steps": len(steps),
+           "categories": {c: _ms(us) for c, us in sorted(categories.items(), key=lambda x: -x[1])},
+           "top_kernels": _rows(top[:TOP], window),
+           "overlap_ms": _ms(sum(s["overlap_us"] for s in steps)),
+           "graph_mode": "graph" if graphs == kinds else "eager" if not graphs else "mixed",
+           "launch_gap_share": round(gap_share, 4)}
+    if names:
+        named = {name: {} for name in names}
+        for step in steps:
+            for k in step["span_kernels"]:
+                if k["name"] in named:
+                    _add_call(named[k["name"]], k, step)
+        out["named"] = {name: _rows(sorted(g.values(), key=lambda g: -g["total_us"]), window)
+                        for name, g in named.items()}
+    return out, verdict
 
 
 def main(argv=None):
@@ -169,7 +201,11 @@ def main(argv=None):
     p.add_argument("traces", nargs="+", help="one kineto trace per rank, in its rank directory")
     p.add_argument("--breakdown", metavar="RANK", help="rank directory name to break down")
     p.add_argument("--kind", help="label kind to break down, e.g. decode or eager_decode")
+    p.add_argument("--kernel", action="append", default=[], metavar="NAME",
+                   help="kernel name to time per (grid, block) under breakdown.named; repeatable")
     a = p.parse_args(argv)
+    if a.kernel and a.breakdown is None:
+        p.error("--kernel needs --breakdown")
     ranks, traces, input_dims = {}, {}, False
     for trace in a.traces:
         rank = Path(trace).parent.name
@@ -185,7 +221,8 @@ def main(argv=None):
     if a.breakdown is not None:
         if a.breakdown not in ranks:
             p.error(f"--breakdown {a.breakdown}: not one of {sorted(ranks)}")
-        out["breakdown"], out["kernel_verdict"] = breakdown(a.breakdown, ranks[a.breakdown], a.kind)
+        out["breakdown"], out["kernel_verdict"] = breakdown(a.breakdown, ranks[a.breakdown], a.kind,
+                                                        a.kernel)
     print(json.dumps(out, indent=1))
 
 
