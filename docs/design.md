@@ -3300,6 +3300,12 @@ on gfx942 asserts `ATOM_USE_TRITON_GEMM or ATOM_USE_TRITON_MOE`).
 Rejected: deciding from the routing code alone, when whether the stage
 kernels build and dispatch is a run-time fact.
 
+Result (K9, #219): B1 moved to #5 (5f7a5be). The counting run, TP1 on a
+`prefill[bs=1 tok=512 ctx=512]` label, aborted in warmup: aiter took its
+a4w4 FlyDSL fallback, and the activation quant that feeds stage 1 has
+no fp4x2 output in this build. Neither stage dispatched;
+[the evidence on #205](https://github.com/jgong5/atom_profiling_skills/issues/205#issuecomment-7673659036).
+
 **D107. Tests and gate.** `tests/l3_kernel_pipeline/`: the overlay in a
 subprocess with a stub `flydsl.expr.ktrace` package on the path (capture
 entered, files written at exit, an exception leaves the process running,
