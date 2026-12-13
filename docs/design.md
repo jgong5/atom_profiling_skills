@@ -3227,7 +3227,7 @@ row per target and density:
 
 | Target | Venue | Probe | Panorama |
 |---|---|---|---|
-| aiter `topk_per_row_argmax` (gpt-oss-120b sampler) | in situ, #205 A1 and A2 | 0.99x per call: `fold0` 1.09x, `fold1` 0.70x (2f71815) | 1.43x per call: `fold0` 1.34x, `fold1` 1.85x (2f71815) |
+| aiter `topk_per_row_argmax` (gpt-oss-120b sampler) | in situ, #205 A1 and A2 | 1.07x per call on rank 1: `fold0` 1.11x, `fold1` 0.98x; rank 0 0.99x (2f71815) | 1.36x and 1.35x per call on ranks 1 and 2: `fold0` 1.43x and 1.42x, `fold1` 1.13x and 1.15x; rank 0 1.43x (2f71815) |
 | aiter `op_tests/test_flydsl_moe_gfx942.py`, one case | standalone | K8 | K8 |
 | aiter `op_tests/test_flydsl_pa_decode.py`, one case | standalone | K8 | K8 |
 | FlyDSL `layernorm_kernel_0` (PR #33, old wrapper) | standalone | 1.12x, 1.10x on a rerun | not measured |
@@ -3243,16 +3243,22 @@ gfx1250. A chosen case that fails on the ktrace build is replaced by
 another gfx942 FlyDSL op_test, named in K8's PR.
 
 The in-situ row (K7, #217): gpt-oss-120b TP4 `--enforce-eager` on node-39,
-`decode[bs=32 tok=32 d=32]`, the 15 decode calls of rank 0. Each call is
-two kernels: `fold0` scans the row in 32x32 workgroups (about 20 us
+`decode[bs=32 tok=32 d=32]`, the step's 15 decode calls on each rank. Each
+call is two kernels: `fold0` scans the row in 32x32 workgroups (about 20 us
 untraced), `fold1` folds the partials in 32 (4-7 us). The probe traced
 block 0 with 7 ranges per kernel pair; the panorama traced every block of
-the step's launches, 15840 per rank, with 9 phases, 24 events per wave. "Per call" is the
-ratio of the summed medians. `fold1`'s untraced median was 6.88 us in one
-run O and 4.16 us in the other, so its ratios sit within run-to-run spread;
-`fold0`'s 1.09x and 1.34x are the figures to read. `annotated_ratio` stayed
-within 0.85-1.01x. The panorama export ran within 65 s of the workers'
-shutdown, against the 600 s `ATOM_SHUTDOWN_TIMEOUT_S`.
+the step's launches, 15840 per rank, with 9 phases, 24 events per wave.
+"Per call" is the ratio of the summed medians, taken per rank from each
+run's rocpd dbs the way `run.perturbation` takes rank 0's. `fold1` is
+bimodal per rank: in each run O and A one rank's median sits at 3.5-4.2 us
+and three at 6.6-6.9 us, and which rank is fast changes between runs. Rank
+0 was fast in the probe's T and the panorama's O, so its ratios in
+`run.perturbation` (`fold1` 0.70x and 1.85x, per call 0.99x and 1.43x)
+compare the two modes. The cells lead with ranks whose `fold1` was slow in
+both O and T: there the probe costs 1.07x per call, above the 5% signal,
+and the panorama slows `fold1` too. `annotated_ratio` stayed within
+0.85-1.01x on the ranks the cells give. The panorama export ran within
+65 s of the workers' shutdown, against the 600 s `ATOM_SHUTDOWN_TIMEOUT_S`.
 
 **D106. B1 on gfx942.** K9 first runs one O-style run (no overlay) of
 gpt-oss-120b with `ATOM_USE_TRITON_MOE=0` and `ATOM_USE_TRITON_GEMM=1` on
