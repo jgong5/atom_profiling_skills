@@ -1,5 +1,7 @@
+import gzip
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -207,3 +209,206 @@ def test_summary_without_kernel_summarises_every_csv(tmp_path):
     s = json.loads(out.read_text())
     assert set(s) == {"rocprof_dir", "att"}
     assert [a["stall_share"] for a in s["att"]][1] == {"salu": 1.0}
+
+
+# KTRACE mode. Two kernels per call, as aiter's argmax launches a fold0 and a fold1.
+F0, F1 = "topk_per_row_argmax_fold0", "topk_per_row_argmax_fold1"
+F0_GRID, F1_GRID = [64, 1, 1], [32, 1, 1]
+DECODE = "decode[bs=4 tok=4 d=4]"
+STUB = '''
+import gzip, json, os
+
+def write_trace(records, names, *, kernel="kernel", out_dir=None):
+    path = os.path.join(out_dir, f"{kernel}_ktrace.pftrace.gz")
+    with gzip.open(path, "wt") as f:
+        json.dump({"stub": TAG, "records": records}, f)
+    return path
+
+def summarize(records, names):
+    waves = {(r["queue_id"], r["dispatch_id"], r["wave"]) for r in records}
+    return {"stub": TAG, "waves": len(waves), "records": len(records), "phases": {}}
+'''
+
+
+@pytest.fixture
+def stubs(tmp_path, monkeypatch):
+    """Two stub flydsl packages, as `ktrace_<pid>.json.gz` names them; sys.modules and sys.path restored."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    saved = {k: v for k, v in sys.modules.items() if k == "flydsl" or k.startswith("flydsl.")}
+    dirs = {}
+    for tag in ("a", "b"):
+        pkg = tmp_path / f"stub_{tag}" / "flydsl" / "compiler" / "backends"
+        pkg.mkdir(parents=True)
+        for d in (pkg, pkg.parent, pkg.parent.parent):
+            (d / "__init__.py").write_text("")
+        (pkg / "_rocm_ktrace_trace.py").write_text(f"TAG = {tag!r}\n" + STUB)
+        dirs[tag] = str(tmp_path / f"stub_{tag}")
+    yield dirs
+    for k in [k for k in sys.modules if k == "flydsl" or k.startswith("flydsl.")]:
+        del sys.modules[k]
+    sys.modules.update(saved)
+
+
+def argmax_run(path, gpu, us, decodes=3):
+    """One process's db: warmup and prefill forwards, then `decodes` decode forwards behind the marker.
+
+    `us` is (fold0, fold1) in the step's decodes; every other forward runs 900 us, so a median off
+    the step shows. Returns the dispatches of the annotated names in start order."""
+    rows, d = [], iter(range(1000, 2000))
+    for fwd in ["warmup", "prefill"] + [f"decode{i}" for i in range(decodes)]:
+        if fwd.startswith("decode"):
+            rows.append((next(d), 9, MARK, [1, 1, 1], 1.0))
+        step = fwd.startswith("decode") and int(fwd[-1]) < decodes - 1
+        rows += [(next(d), 7, F0, F0_GRID, us[0] if step else 900.0),
+                 (next(d), 8, F1, F1_GRID, us[1] if step else 900.0)]
+    make_db(path, gpu, rows)
+    return [r for r in rows if r[2] != MARK]
+
+
+def ktrace_dump(raw, pid, device, flydsl, n):
+    """ktrace_<pid>.json.gz with n launches, each one wave of block 0 with a push and a pop."""
+    launches = [{"queue_id": 0x7f00, "dispatch_id": 500 + i, "waves": 1, "records": 2, "phases": {},
+                 "launch_id": i} for i in range(1, n + 1)]
+    records = [{"queue_id": 0x7f00, "dispatch_id": 500 + i, "block": [0, 0, 0], "wave": 0, "kind": kind,
+                "event_id": 1, "slot": 0, "ts": 1000 * i + kind}
+               for i in range(1, n + 1) for kind in (1, 2)]
+    with gzip.open(raw / f"ktrace_{pid}.json.gz", "wt") as f:
+        json.dump({"pid": pid, "device": device, "flydsl": {"path": flydsl, "version": "0.5.1"},
+                   "names": {"argmax.reduce": 1}, "launches": launches, "records": records}, f)
+
+
+def ktrace_run(tmp_path, flydsl, runs=None, layers=2, **kw):
+    """A KTRACE run directory: rank 0 on GPU 3 and rank 1 on GPU 5 in every run; T's dumps name `flydsl`.
+
+    `runs` maps each run to rank 0's step (fold0, fold1) durations; rank 1 runs 100 times slower."""
+    runs = runs or {"S": (8.0, 20.0), "O": (10.0, 20.0), "A": (11.0, 20.0), "T": (10.4, 24.0)}
+    art = tmp_path / "run" / "artifacts"
+    raw = art / "ktrace" / "raw"
+    raw.mkdir(parents=True)
+    for run, us in runs.items():
+        (art / f"rocprof_{run}").mkdir()
+        for rank, gpu in ((0, 3), (1, 5)):
+            pid = 200 + rank if run == "T" else 300 + rank
+            n = len(argmax_run(art / f"rocprof_{run}" / f"run_{pid}_results.db", gpu,
+                               [u * (100 if rank else 1) for u in us], **kw))
+            if run == "T":
+                ktrace_dump(raw, pid, rank, flydsl, n)
+    model = tmp_path / "gpt-oss-120b"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": layers}))
+    (art / "l2_named.json").write_text(json.dumps({"breakdown": {"named": {
+        F0: [{"name": F0, "grid": F0_GRID, "block": BLOCK, "per_call_ms": 0.01}],
+        F1: [{"name": F1, "grid": [7, 1, 1], "block": BLOCK, "per_call_ms": 0.02}]}}}))
+    return tmp_path / "run"
+
+
+def ktrace_main(run, *extra):
+    l3_att_summary.main(["ktrace", str(run), "--kernel", F0, "--kernel", F1, "--model",
+                         str(run.parent / "gpt-oss-120b"), *extra])
+    return json.loads((run / "artifacts" / "l3_ktrace.json").read_text())
+
+
+def read_gz(path):
+    with gzip.open(path, "rt") as f:
+        return json.load(f)
+
+
+def test_ktrace_keeps_the_step_per_rank_with_ratios_per_kernel_and_summed(tmp_path, stubs):
+    run = ktrace_run(tmp_path, stubs["b"])
+    out = ktrace_main(run, "--step-regime", DECODE, "--l2-named", str(run / "artifacts" / "l2_named.json"))
+    k = out["pipeline"]["ktrace"]
+    # 10 launches per process: warmup, prefill and three decodes of fold0 and fold1; the step is the
+    # first two decodes, the 3rd and 4th of each name.
+    assert k["ranks"] == [{"rank": r, "pid": 200 + r, "ordinals": [3, 3, 4, 4], "launches": 4, "waves": 4,
+                           "records": 8, "trace": f"artifacts/ktrace/rank{r}.pftrace.gz", "view": None}
+                          for r in (0, 1)]
+    assert (k["group"], k["kernels"], k["build"]) == ("layer", [F0, F1], {"path": stubs["b"], "version": "0.5.1"})
+    assert k["coverage"] == {F0: {"recorded_blocks": 4, "blocks": 256}, F1: {"recorded_blocks": 4, "blocks": 128}}
+    assert out["pipeline"]["ktrace_summary"] == "artifacts/ktrace/rank0_summary.json"
+    rec = read_gz(run / "artifacts" / "ktrace" / "rank1.records.json.gz")
+    assert {x: rec[x] for x in ("rank", "pid", "model", "layers", "group")} == {
+        "rank": 1, "pid": 201, "model": "gpt-oss-120b", "layers": 2, "group": "layer"}
+    assert rec["launches"] == [
+        {"queue_id": 0x7f00, "dispatch_id": 500 + i, "kernel": name, "ordinal": o, "group_index": g}
+        for i, name, o, g in ((5, F0, 3, 1), (6, F1, 3, 1), (7, F0, 4, 2), (8, F1, 4, 2))]
+    assert sorted({r["dispatch_id"] for r in rec["records"]}) == [505, 506, 507, 508]
+    assert read_gz(run / "artifacts" / "ktrace" / "rank0.pftrace.gz")["stub"] == "b"
+    assert json.loads((run / "artifacts" / "ktrace" / "rank0_summary.json").read_text())["records"] == 8
+
+    p = out["run"]["perturbation"]
+    assert p["runs"]["T"]["kernels"] == {F0: {"median_us": 10.4, "dispatches": 2},
+                                         F1: {"median_us": 24.0, "dispatches": 2}}
+    # A decode forward: the marker, then fold0 and fold1 10 ms apart; fold1 ends its span.
+    assert p["runs"]["O"]["step_ms"] == pytest.approx(20.02)
+    assert p["kernels"][F0] == pytest.approx({"build_switch_ratio": 1.25, "traced_ratio": 1.04,
+                                              "annotated_ratio": 1.1})
+    assert p["kernels"][F1] == pytest.approx({"build_switch_ratio": 1.0, "traced_ratio": 1.2,
+                                              "annotated_ratio": 1.0})
+    assert (p["build_switch_ratio"], p["traced_ratio"], p["annotated_ratio"]) == pytest.approx(
+        (30 / 28, 34.4 / 30, 31 / 30))
+    assert p["over_signal"] is True
+
+    c = out["run"]["consistency"]
+    assert (c[F0]["median_us"], c[F0]["l2_per_call_us"], c[F0]["ratio"], c[F0]["verdict"]) == (
+        10.0, 10.0, 1.0, "confirmed")
+    assert (c[F1]["grid"], c[F1]["l2_per_call_us"], c[F1]["l2_grids"], c[F1]["verdict"]) == (
+        F1_GRID, None, [[7, 1, 1]], "unconfirmed")
+
+
+def test_ktrace_without_a_step_keeps_every_launch_as_invocations(tmp_path, stubs):
+    runs = {"O": (10.0, 20.0), "A": (10.0, 20.0), "T": (10.0, 20.0)}  # S is O
+    out = ktrace_main(ktrace_run(tmp_path, stubs["a"], runs=runs, layers=36))
+    k, p = out["pipeline"]["ktrace"], out["run"]["perturbation"]
+    assert k["ranks"][0]["ordinals"] == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    assert k["group"] == "invocation"
+    assert {r: t["step_ms"] for r, t in p["runs"].items()} == {"S": None, "O": None, "A": None, "T": None}
+    assert p["runs"]["S"] == p["runs"]["O"] and p["build_switch_ratio"] == 1.0
+    assert p["runs"]["O"]["kernels"][F0] == {"median_us": 900.0, "dispatches": 5}
+    assert p["over_signal"] is False and "consistency" not in out["run"]
+
+
+def test_ktrace_prefill_step_follows_the_warmup(tmp_path, stubs):
+    runs = {"O": (10.0, 20.0), "A": (10.0, 20.0), "T": (10.0, 20.0)}
+    # Output length 1: no decode; the forwards are the warmup's and the prefill's.
+    run = ktrace_run(tmp_path, stubs["a"], runs=runs, decodes=0)
+    out = ktrace_main(run, "--step-regime", "prefill[bs=4 tok=512 ctx=[128, 128, 128, 128]]")
+    assert out["pipeline"]["ktrace"]["ranks"][0]["ordinals"] == [2, 2]
+    # The prefill's fold0 starts at 30 ms and its fold1 runs from 40 ms for 900 us.
+    assert out["run"]["perturbation"]["runs"]["O"]["step_ms"] == pytest.approx(10.9)
+
+
+def test_ktrace_unequal_counts_fail_naming_both(tmp_path, stubs):
+    run = ktrace_run(tmp_path, stubs["a"])
+    raw = run / "artifacts" / "ktrace" / "raw"
+    dump = read_gz(raw / "ktrace_201.json.gz")
+    dump["launches"].pop()
+    with gzip.open(raw / "ktrace_201.json.gz", "wt") as f:
+        json.dump(dump, f)
+    with pytest.raises(SystemExit, match="pid 201: 10 dispatches of .* but 9 KTRACE launches"):
+        ktrace_main(run, "--step-regime", DECODE)
+
+
+def test_ktrace_error_file_fails_naming_it(tmp_path, stubs):
+    run = ktrace_run(tmp_path, stubs["a"])
+    (run / "artifacts" / "ktrace" / "raw" / "ktrace_202.error").write_text(
+        "RuntimeError: ktrace buffer overflow; FLYDSL_KTRACE_BUFFER_BYTES>=134217728\n")
+    with pytest.raises(SystemExit, match=r"ktrace_202\.error: RuntimeError: ktrace buffer overflow"):
+        ktrace_main(run, "--step-regime", DECODE)
+
+
+def test_ktrace_loads_the_named_flydsl_over_one_already_imported(tmp_path, stubs):
+    assert l3_att_summary.flydsl_trace(stubs["a"]).TAG == "a"
+    run = ktrace_run(tmp_path, stubs["b"])
+    ktrace_main(run, "--step-regime", DECODE)
+    assert json.loads((run / "artifacts" / "ktrace" / "rank0_summary.json").read_text())["stub"] == "b"
+
+
+def test_ktrace_two_processes_on_one_rank_fail(tmp_path, stubs):
+    run = ktrace_run(tmp_path, stubs["a"])
+    raw = run / "artifacts" / "ktrace" / "raw"
+    dump = read_gz(raw / "ktrace_201.json.gz")
+    dump["device"] = 0
+    with gzip.open(raw / "ktrace_201.json.gz", "wt") as f:
+        json.dump(dump, f)
+    with pytest.raises(SystemExit, match="two processes on rank 0: pids 200 and 201"):
+        ktrace_main(run, "--step-regime", DECODE)
