@@ -242,9 +242,10 @@ buffer sizing, step selection, the view, findings and proposals.
   with the panorama view and executable proposals. Never escalate a probe
   to it.
 
-It runs in situ by default, the in-situ venue's one-step under its own
-runs, and never in the same run as ATT. Its standalone form serves fast
-iteration and A/B of a proposal.
+In situ is the default: the in-situ venue's steps 2-4 (GPUs, environment,
+one-step command), then `ktrace.md`'s runs in place of the counting and ATT
+runs, in a run directory of its own, since KTRACE and ATT never share a
+run. Its standalone form serves fast iteration and A/B of a proposal.
 
 ## Standalone venue
 

@@ -141,14 +141,14 @@ must be equal.
 `<P>` is `PYTHONPATH` in `artifacts/l3.env` (`SKILL.md`, In-situ venue,
 steps 2-4: GPUs, environment, `<one_step>`), with every `FLYDSL_KTRACE_*`
 dropped from that file. `<src>` and `<ann>` are the roots of the
-`inputs/src/` and `inputs/src_annotated/` extracts, `:`-joined.
+`inputs/src/` and `inputs/src_annotated/` extracts, `:`-joined. Commands
+run from `<run_dir>` unless they name another directory.
 
 **The ktrace build.** `env -i $(cat artifacts/l3.env) python3 -c "import
 flydsl.expr.ktrace"`: when it succeeds, the server's flydsl is the ktrace
 build, `<B>` is empty and run S is run O. When it fails, ask the user for a
-ktrace-capable build and whether to switch (on node-39,
-`/workspace/dsl_study/FlyDSL/build-fly/python_packages`); `<B>` is its
-`python_packages` directory followed by `:`. Without the user's yes, stop
+ktrace-capable build (a FlyDSL checkout's `build-fly/python_packages`)
+and whether to switch; `<B>` is that directory followed by `:`. Without the user's yes, stop
 and report.
 
 | Run | `PYTHONPATH` after `--` | Purpose |
@@ -176,8 +176,9 @@ KTRACE run; findings name its log.
 
 Order: S (when needed), O, size the buffer from O, annotate, A, T. When
 the original kernel fails on the ktrace build (run O), stop and report: the
-kernel is never adapted. When a traced kernel does not dispatch at temperature 0, drop
-`--temperature 0` from every run and record `not comparable`.
+kernel is never adapted. When a traced kernel does not dispatch at
+temperature 0, drop `--temperature 0` from every run and record `not
+comparable`.
 
 **Correctness.** Every run's `tokens_<run>.json` equals O's. On a mismatch
 run O once more (`tokens_O2.json`): when O disagrees with itself the result
@@ -193,7 +194,7 @@ record slots of 32 bytes). Count, from O's db for rank 0 (the one whose
 `kernels.agent_type_index` is `g0`), every launch of every annotated kernel,
 warmup included, since the capture keeps everything from process start.
 `<X>` is the device's XCD count, `num_xcc` in its
-`/sys/class/kfd/kfd/topology/nodes/<n>/properties` (4 on node-39's MI308X);
+`/sys/class/kfd/kfd/topology/nodes/<n>/properties` (4 on MI308X);
 under `xcc:0` FlyDSL records every `<X>`-th block.
 
 ```sql
@@ -241,7 +242,7 @@ python3 <repo>/skills/l2-forward-step/l2_steps.py <l2>/<each ranks[].trace> \
   --kernel '<name>' [--kernel '<name>' ...] > artifacts/l2_named.json
 ```
 
-Then, once per run directory:
+Then, after T:
 
 ```
 python3 <skill-dir>/l3_att_summary.py ktrace <run_dir> --kernel '<name>' [--kernel '<name>' ...] \
@@ -251,7 +252,7 @@ python3 <skill-dir>/l3_att_summary.py ktrace <run_dir> --kernel '<name>' [--kern
 
 `--kernel` names every annotated kernel as rocpd's `kernels.name` shows it.
 It pairs each traced process's KTRACE launches with its db's dispatches by
-start, k-th with k-th, keeps the step's (the step `SKILL.md` describes), and
+start, k-th with k-th, keeps the step's (`SKILL.md`, In-situ venue, step 4), and
 writes per traced rank `artifacts/ktrace/rank<r>.pftrace.gz` (the step's
 native trace), `rank<r>_summary.json` and `rank<r>.records.json.gz`. Its
 output holds `pipeline.ktrace` (`build`, `kernels`, `group`, `coverage`,
@@ -349,7 +350,7 @@ On top of `SKILL.md`'s block, a KTRACE run sets:
   `buffer_bytes`, `correctness`, and each rank's `view` (null in probe).
 - `pipeline.ktrace_summary`, `run.perturbation`, `run.consistency` (in situ)
   from the step selection.
-- `run.tool_flags`: the four runs' commands, the ktrace build, `<X>`.
+- `run.tool_flags`: every run's command, the ktrace build, `<X>`.
 - `verdict` on the phases, the ratios and their limits; `evidence` names the
   phase, rank, launch ordinal, block and wave, payload and source line.
 - `directions`: `{text, confidence}`, and in panorama every proposal field
