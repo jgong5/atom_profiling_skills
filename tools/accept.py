@@ -39,7 +39,7 @@ from hostview.coverage import STATUSES  # noqa: E402
 from hostview.runsrc import SkillRun  # noqa: E402
 from l1_timeline import panel_series  # noqa: E402
 from l3_ktrace_view import LAUNCH, read_pftrace  # noqa: E402
-from overview import LAYERS, STRINGS, host_summary, same_analysis  # noqa: E402
+from overview import LAYERS, STRINGS, host_summary, isnum, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
 RANK_DIR = re.compile(r"(pp\d+_)?(rank_\d+|dp\d+_tp\d+)")
@@ -255,10 +255,6 @@ STATUS = ("proposed", "implemented", "validated")
 PHASE_CLASSES = ("compute", "memory", "wait", "sync", "mixed", "control")
 
 
-def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
 def check_ktrace(run, b, kt, in_situ):
     """`pipeline.ktrace`: its mode, each rank's native trace and launches, the perturbation, and panorama's views,
     phase classes and proposal fields."""
@@ -283,7 +279,7 @@ def check_ktrace(run, b, kt, in_situ):
         elif path := run.file(rel, f"{where}.trace"):
             try:
                 tracks = read_pftrace(path)["tracks"]
-            except (OSError, EOFError, zlib.error, struct.error, ValueError, TypeError) as e:
+            except (OSError, EOFError, zlib.error, struct.error, ValueError, TypeError, AttributeError) as e:
                 run.fail(f"{where}.trace: {rel} does not decode as a KTRACE trace: {e}")
             else:
                 n = sum(bool(LAUNCH.fullmatch(t["name"])) for t in tracks)
@@ -295,7 +291,7 @@ def check_ktrace(run, b, kt, in_situ):
     p = b["run"]["perturbation"]
     p = p if isinstance(p, dict) else {}
     for key in ("traced_ratio", "build_switch_ratio"):
-        if not is_num(p.get(key)):
+        if not isnum(p.get(key)):
             run.fail(f"run.perturbation.{key}: {p.get(key)!r}, expected a number")
     if in_situ:
         runs = p.get("runs")
@@ -304,7 +300,7 @@ def check_ktrace(run, b, kt, in_situ):
         else:
             for name, r in runs.items():
                 step = r.get("step_ms") if isinstance(r, dict) else None
-                if not is_num(step):
+                if not isnum(step):
                     run.fail(f"run.perturbation.runs.{name}.step_ms: {step!r}, expected a number in situ")
 
     if kt.get("mode") != "panorama":
