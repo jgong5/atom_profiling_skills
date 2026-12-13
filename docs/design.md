@@ -3249,8 +3249,8 @@ record per us. `traced_ratio` passes the 5% signal from 2 probe records
 per us, on the argmax call and layernorm, and from 640 panorama records
 per us, on MoE and the argmax call. There the phase shares cannot rank
 hotspots, and the findings coarsen and rerun or rest on O, as `ktrace.md`
-says for `run.perturbation`. Basis: #205 A4; code: `test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE
-backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
+says for `run.perturbation`. Basis: #205 A4; code:
+`test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
 `op_tests/test_flydsl_hgemm.py`, whose `SUPPORTED_GFX` is gfx950 and
 gfx1250. A chosen case that fails on the ktrace build is replaced by
 another gfx942 FlyDSL op_test, named in K8's PR.
