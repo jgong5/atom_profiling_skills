@@ -13,7 +13,10 @@ to four skills live in
 items A1-A4 there, written #61 A1 and so on below. The system profile's
 move into L1 as its host view lives in
 [#83](https://github.com/jgong5/atom_profiling_skills/issues/83) and is
-designed in its own section, L1 host view, at the end. The principles
+designed in its own section, L1 host view, near the end. KTRACE as an
+optional L3 tool for every FlyDSL kernel ATOM runs lives in
+[#205](https://github.com/jgong5/atom_profiling_skills/issues/205) and is
+designed in the last section, L3 KTRACE. The principles
 in force are the agent-team default list plus [principles.md](principles.md).
 
 Code facts below were checked at ATOM `adc8f9d8e4` (`/workspace/ATOM`, what
@@ -101,6 +104,9 @@ flowchart TD
 ```
 
 ### S4. L3 auxiliary: standalone FlyDSL repro with KTRACE (A6)
+
+Superseded for KTRACE by L3 KTRACE (#205), scenarios T1-T5; the snapshot
+and routing steps below stay.
 
 ```mermaid
 flowchart TD
@@ -968,13 +974,13 @@ sources and the check; code: FlyDSL `tests/kernels/test_layernorm.py` imports
 `kernels.norm.layernorm_kernel`. Rejected: a Python routing module, for a
 judgement only the agent makes.
 
-**D30. KTRACE on a standalone FlyDSL kernel.** Extract
-`git -C <FlyDSL checkout> archive HEAD` into `inputs/flydsl_src/`, add coarse
-`ktrace.range` phases to the kernel there, and run the routed test from that
-tree with `PYTHONPATH=<checkout>/build-fly/python_packages:<tree>`,
-`FLYDSL_KTRACE_ENABLE=1`, `FLYDSL_KTRACE_BLOCKS=0,0,0`,
-`FLYDSL_KTRACE_DUMP_DIR=<run_dir>/artifacts` and one free GPU. The skill asks
-for the checkout when the importable `flydsl` lacks `flydsl.expr.ktrace`.
+**D30. KTRACE on a standalone FlyDSL kernel.** Rewritten by L3 KTRACE
+(#205) below: KTRACE runs on every FlyDSL kernel ATOM runs, in situ by
+default, through a `ktrace.capture` overlay; the standalone venue is D103.
+What stays from this entry: the routed test runs from a `git archive`
+snapshot of the tree that defines the kernel, on one free GPU, with a
+ktrace-capable build first on `PYTHONPATH`, and the skill asks for that
+build when the importable `flydsl` lacks `flydsl.expr.ktrace`.
 Basis: code: FlyDSL `docs/ktrace_guide.md` records events only at
 `ktrace.range` or `mark` annotations, allows one traced device per process,
 and lists the `FLYDSL_KTRACE_*` settings; no module under FlyDSL `kernels/`
@@ -1229,7 +1235,8 @@ the generator, a second parser of one format.
 **D43. What the page reads.** Each run's block, and its prose: findings.md
 up to the last json fence. L1's `inputs/report-data.json`. A summary file
 only through a path the block names and only for what the block lacks,
-which today is L3 standalone's `pipeline.ktrace_summary` (phase totals).
+which today is L3 standalone's `pipeline.ktrace_summary` (phase totals;
+read for any venue since D102).
 L3's `inputs/l2_findings.md`, for D45. Nothing else. Basis: #61 Goal 2
 limits content to what the runs wrote; code: the findings steps of
 `skills/l1-serving/SKILL.md`, `skills/l2-forward-step/SKILL.md` and
@@ -1438,7 +1445,7 @@ every `server_env` value under a name `redact_env()` matches equal to `<redacted
 in-service need the stats CSV of the picked dispatch, non-empty hotspots and counters and a
 consistency result,
 standalone needs a repro command and, when `ktrace` is set, a `.pftrace.gz`
-that gunzips; every layer needs viewers whose paths exist. It prints one line
+that gunzips (amended by D101: any venue's `ktrace` object); every layer needs viewers whose paths exist. It prints one line
 per failed check and exits 1. Basis: A3-A6 list what the findings hold.
 Rejected: key presence only, which passes a findings file naming a timeline
 that does not exist. Amended for the L1 host view (D82): `l1` with `host`
@@ -2733,3 +2740,521 @@ directories, and the structural changes D58-D64, D69-D70 and D75-D79.
 | design input: gpuclk merge, schedstat read | D86 |
 | design input: past run | H3; D81 |
 | design input: compare, `l2_handoff` | H9; D83, D84 |
+
+## L3 KTRACE (#205)
+
+[#205](https://github.com/jgong5/atom_profiling_skills/issues/205) makes
+FlyDSL KTRACE an optional, default-off L3 tool for every FlyDSL kernel ATOM
+runs, traced inside a real engine step: a probe mode the agent may use and a
+panorama mode the user asks for. Its goals, the owner's decisions 1-14 and
+acceptance items A1-A6, B1-B2 live there, written #205 A1 and so on below;
+the decisions bind this section and are cited, not restated. The reference
+skill in #205's first comment is the source rewritten into `ktrace.md`. This
+section replaces D30 (rewritten above) and amends D33, D43 and D46 where they
+point here; D22-D28 and D29 are reused as they stand.
+
+Code facts were checked at origin/main f9c4119, FlyDSL `61acf05`
+(`/workspace/dsl_study/FlyDSL`, `python/flydsl/expr/ktrace.py`,
+`python/flydsl/compiler/backends/_rocm_ktrace_trace.py`), ATOM `adc8f9d8e4`
+and aiter `03f9f3757f` (`/workspace/aiter`). "Measured" marks four probes run
+on node-39 GPU 0 while writing this section, with a throwaway overlay of the
+shape D91 fixes:
+
+- P1: a `git archive` snapshot of `/workspace/aiter` with
+  `AITER_JIT_DIR` on a copy of the tree's built `aiter/jit/*.so` ran
+  `topk_select(k=1)` correctly with no JIT build.
+- P2: the same with the overlay entering `ktrace.capture` and an annotated
+  copy of `topk_per_row_argmax`: 10 launches for 5 calls (slice and fold
+  kernel per call), the records JSON-serialisable.
+- P3: gpt-oss-120b TP1 `--enforce-eager` one-step (bs 4, input 128,
+  output 4) under `rocprofv3 --kernel-trace` with the overlay on the whole
+  command's path: all four Python processes, rocprofv3's own CLI among
+  them, entered the capture, the model runner exported 12 launches and the
+  others none, the runner's rocpd db held 12 argmax
+  dispatches in the same order, exit 0 in 75.8 s, and
+  `git -C /workspace/aiter status --porcelain` was unchanged.
+- P4: all blocks of a 64-row argmax launch (1024 blocks, 4096 waves): each
+  record's `xcc_id` equals the block's linear id mod 4.
+
+### Scenarios
+
+#### T1. Probe in situ (#205 Goal 1, decision 2; A1, A3)
+
+```mermaid
+flowchart TD
+  H["L2 handoff: FlyDSL kernel, step label, TP, server env"] --> W["routing table: tree that defines it: aiter, ATOM or FlyDSL"]
+  W --> SN["git archive HEAD of a clean tree into inputs/src, aiter JIT copy, status recorded"]
+  SN --> O["run O: original source, rocprofv3 kernel trace, greedy, tokens out"]
+  O --> SZ["buffer size from the annotated kernels' waves and launches in O"]
+  SZ --> AN["3-8 coarse ranges in the snapshot copy, diff saved"]
+  AN --> A["run A: annotated, overlay off"]
+  A --> T["run T: annotated, overlay on, FLYDSL_KTRACE_BLOCKS=0,0,0"]
+  T --> OV{"overflow or count mismatch?"}
+  OV -->|"yes"| SZ
+  OV -->|"no"| SEL["l3_att_summary.py ktrace: launches matched by ordinal, step only"]
+  SEL --> NT["per rank: native step trace, summary, step records"]
+  SEL --> PT["run.perturbation, consistency, correctness"]
+  NT --> RD["agent reads summary and launches"]
+  PT --> VD["verdict, directions"]
+  RD --> VD
+  VD --> ACC["accept.py l3; trees' status unchanged"]
+```
+
+#### T2. Panorama in situ (#205 Goal 2, decisions 2, 11; A2)
+
+```mermaid
+flowchart TD
+  U["user asks for a panorama"] --> PH["phase table: every functional phase, class, payload, source line"]
+  PH --> AN["annotate the snapshot; event budget per wave checked"]
+  AN --> RUNS["runs O, A, T as T1, all blocks; xcc:0 when over 2 GiB"]
+  RUNS --> SEL["l3_att_summary.py ktrace"]
+  SEL --> V["l3_ktrace_view.py per rank: Root, Rank, Layer or Invocation, Stage Breakdown, kernel, Block, WaveNN, StackedRanges"]
+  V --> VAL["l3_ktrace_view.py --validate"]
+  VAL --> PR["directions with the proposal fields"]
+  PR --> ACC["accept.py l3"]
+```
+
+#### T3. Cost measured (#205 Goal 3; A4)
+
+```text
+in situ, topk_per_row_argmax:  T1 run -> traced_ratio at probe density
+                               T2 run -> traced_ratio at panorama density
+standalone, two aiter op_tests: O, A, T per density (T5) -> traced_ratio
+beside PR #33 layernorm 1.12x / 1.10x -> D105 table and the default (off)
+```
+
+#### T4. Verdict and proposals in the overview (#205 Goal 4, decision 13; A5)
+
+```mermaid
+flowchart LR
+  F["findings: pipeline.ktrace, ktrace_summary, run.perturbation, directions"] --> OVW["overview.py"]
+  OVW --> SEC["KTRACE section: stage overview, phase-to-source, perturbation, proposals, trace links"]
+```
+
+#### T5. Standalone (#205 decision 4; A4 standalone, B2)
+
+```mermaid
+flowchart LR
+  K["kernel and its routed test"] --> SN["snapshot of the defining tree"]
+  SN --> R["runs O, A, T of the test under rocprofv3 kernel trace, overlay on T"]
+  R --> P["perturbation over all launches; the test's own pass is correctness"]
+  P --> ACC["accept.py l3"]
+```
+
+#### T6. MoE, best effort (#205 B1)
+
+```mermaid
+flowchart LR
+  C["counting run: ATOM_USE_TRITON_MOE=0, ATOM_USE_TRITON_GEMM=1, prefill of at least 256 tokens"] --> Q{"flydsl_moe_stage1/2 in rank 0's step?"}
+  Q -->|"yes"| P["T1 on those kernels"]
+  Q -->|"no, or the engine fails"| M["comment on #205 with the evidence, move B1 to #5"]
+```
+
+#### T7. Gate (#205 A6)
+
+`tools/gate.py` runs `tests/l3_kernel_pipeline/test_ktrace_view.py` with the
+rest; its regrouping tests always run, and those that encode with FlyDSL run
+when `ATOM_L3_FLYDSL` names a ktrace-capable build (D107).
+
+### Decisions
+
+Each names its basis and its strongest rejected alternative.
+
+#### Module boundaries and the hook
+
+**D91. The capture overlay.** `skills/l3-kernel-pipeline/ktrace_overlay/`
+holds only `sitecustomize.py`. The skill prepends it to `PYTHONPATH` of the
+traced command alone, after rocprofv3's `--`, so the rocprofv3 CLI and the
+untraced runs never load it. In each process it imports
+`flydsl.expr.ktrace` and enters `ktrace.capture(f"ktrace_{pid}")` with no
+`blocks` or `out_dir`, so FlyDSL's own `FLYDSL_KTRACE_BLOCKS`,
+`FLYDSL_KTRACE_BUFFER_BYTES` and `FLYDSL_KTRACE_DUMP_DIR` govern it; with no
+dump directory set it prints one line and does not capture. An atexit
+handler under try/except exits the capture, calls `export()` and writes
+`ktrace_<pid>.json.gz`: pid, `torch.cuda.current_device()`, the `flydsl`
+package path and version, the name table, `launches()` and the raw records;
+on any exception, overflow included, it writes `ktrace_<pid>.error` with the
+message instead. A process with no records writes nothing. Then, as
+`skills/l1-serving/runtime/sitecustomize.py` does, it runs the next
+`sitecustomize` on `sys.path` after its own directory that has not run,
+keeping its own copy of those lines. Basis: #205 decision 5; code:
+`Capture.__enter__` adds a blocks hint only when given;
+`CompilationContext.compile_hints` is `threading.local`, and
+`atom/model_engine/async_proc.py: AsyncIOProc.__init__` builds the runner
+and runs `busy_loop` on the spawned process's main thread, the thread
+sitecustomize runs on, so every compile in a worker sees the hint;
+`Capture` keeps records only in `_records` and `_names`, which D95 and D98
+need; `atom/model_engine/model_runner.py` sets the device to the local rank;
+measured P2, P3. Reading `_records` and `_names` is a stopgap on private
+attributes: D107's FlyDSL test fails when they change. Rejected: an overlay
+always on the server's path with variables of its own, which repeats
+FlyDSL's settings and loads flydsl into rocprofv3's own Python; decoding the
+native export back into records, which loses the `kind`, `slot` and
+`start_slot` fields `build_timeline` pairs on; importing L1's chaining code,
+which ties L3 to a runtime installed on remote hosts.
+
+**D92. Tree snapshots.** The kernel is annotated in a snapshot of the tree
+that defines it, `git -C <tree> archive HEAD | tar -x -C
+<run_dir>/inputs/src/<aiter|atom|flydsl>`, taken only when `git -C <tree>
+status --porcelain --untracked-files=no` is empty; otherwise the skill asks.
+The tree is the one the server imports (`server_env` `PYTHONPATH`, else the
+import's `__file__`). For aiter, `AITER_JIT_DIR=<run_dir>/inputs/aiter_jit`
+holds a copy of `<tree>/aiter/jit/*.so`. Each snapshot goes first on
+`PYTHONPATH` for runs A and T and, unannotated, for S and O, so all runs
+import the same code. `pipeline.ktrace.trees` records each tree's path, HEAD and
+`status --porcelain` before the first run and after the last (#205 A3), and
+`artifacts/ktrace/<tree>.diff` holds the annotation diff, never the repo
+(#205 decision 14). Basis: #205 decision 3; rules.md (a tree is a worktree
+or a `git archive` snapshot); code: `aiter/jit/core.py: get_user_jit_dir`
+builds into the package's own `jit/` when writable, which in a bare snapshot
+is every module; measured P1, P3, the snapshot 243 MB and the module copy
+38 MB per run. Rejected: `AITER_JIT_DIR=<tree>/aiter/jit`,
+which builds any missing module into the shared tree.
+
+**D93. The runs.** Every KTRACE run is one D22 one-step under `rocprofv3
+--kernel-trace -d . -o run_%pid%` in `artifacts/rocprof_<run>/`, with D23's
+environment minus every `FLYDSL_KTRACE_*`, on the same GPUs:
+
+| Run | Source | flydsl | Overlay | Purpose |
+|---|---|---|---|---|
+| S | original | the server's | no | only when the server's lacks `flydsl.expr.ktrace`, after asking to switch; else S is O |
+| O | original | ktrace build | no | baseline, consistency (D28 against L2), buffer size (D94) |
+| A | annotated | ktrace build | no | annotation cost with tracing off |
+| T | annotated | ktrace build | yes | the trace |
+
+`l3_one_step.py` gains `--temperature` (the KTRACE runs pass 0) and
+`--tokens-out <json>`; correctness is every run's output token ids equal to
+O's. On a mismatch O runs once more: when O disagrees with itself the
+result is `not comparable`; when O agrees with itself and S, A or T
+differs, or the original kernel fails on the ktrace build, the run stops and
+says so, never adapting the kernel (#205 decision 9). A handoff kernel that
+does not dispatch at temperature 0 runs at the default and records
+`not comparable`. Basis: #205 decisions 7, 9; code:
+`atom/model_ops/sampler.py: Sampler.forward` returns `topk_select(logits,
+1)` for an all-greedy batch, and `SamplingParams.temperature` defaults to
+1.0, which samples; measured: the earlier in-situ run's
+`artifacts/l3.env` (worktree 23) has the FlyDSL checkout's build on
+`PYTHONPATH`, which is ktrace-capable, so S is O on node-39. Rejected: a
+separate counting run, an engine start for numbers O gives; no in-situ
+correctness check, which fails decision 9.
+
+**D94. Buffer and coverage.** From O's db: for every annotated kernel,
+waves per launch (workgroups x ceil(workgroup threads / 64)) summed over
+all its launches in the traced rank's process, warmup included, since the
+capture never reads mid-run. `FLYDSL_KTRACE_BUFFER_BYTES` = 8 KiB x that sum
+x 1.25, at least 64 MiB. Probe sets `FLYDSL_KTRACE_BLOCKS=0,0,0`. Panorama
+records all blocks; above 2 GiB it sets `FLYDSL_KTRACE_BLOCKS=xcc:0`, every
+fourth block on gfx942, and `pipeline.ktrace.coverage` states the recorded
+blocks read back from the records. An `.error` file or a launch count that
+D95 cannot match means rerun with a larger buffer or fewer blocks; a partial
+trace is never used. Basis: #205 decisions 2, 7; code: `ktrace_format.py`
+`RECORD_BYTES` 32 x `EVENTS_PER_WAVE` 256 = 8 KiB per wave;
+`rocm_ktrace_buffer.py: read_records` raises on overflow and truncation;
+measured P4. Rejected: guarding annotations by `block_idx % s`, which
+changes the kernel's control flow.
+
+**D95. Step selection.** `l3_att_summary.py ktrace` takes the four runs'
+directories, `--kernel` once per annotated kernel name, `--step-regime`,
+the L2 per-call time, the model path and `--out
+artifacts/l3_ktrace.json`. For each `ktrace_<pid>.json.gz` of run T it opens
+`run_<pid>_results.db`, lists that db's dispatches of the annotated names
+by start, and pairs the k-th with the k-th KTRACE launch; unequal counts
+stop it with both counts. The step's launches are those whose dispatch is in
+`step_dispatches` (D25a) for its name. Per rank r, with the flydsl path the
+records file names on `sys.path`, it writes `artifacts/ktrace/rank<r>.pftrace.gz`
+through FlyDSL's `write_trace` on the step's records only,
+`rank<r>_summary.json` through `summarize`, and `rank<r>.records.json.gz`
+(step records, name table, each launch's kernel name and group, rank,
+model name, layer count, flydsl path) for D98. The overlay's own exports
+move to `artifacts/ktrace/raw/`. Basis: #205 decision 7, A1; principle High
+cohesion: the step rule, the rank dbs and the ATT perturbation already live
+in `l3_att_summary.py`; code: `Capture.launches` carries the AQL queue and
+packet ids and no kernel name, while rocpd's `dispatch_id` is rocprofiler's;
+`Capture.export` is `write_trace` on the snapshot; measured P3 (12 = 12,
+in order). Rejected: a `step` command in `l3_ktrace_view.py`, which probe
+would then use (#205 decision 11); clearing the capture at the step's
+start, which needs a hook in ATOM's loop (#205 decision 5); matching by
+dispatch id, two id spaces.
+
+**D96. Perturbation.** `run.perturbation`: `runs`, keyed S, O, A, T, each
+`{median_us, dispatches, step_ms}` per annotated kernel in the step on the
+traced rank (rank 0 when it traced); `build_switch_ratio` O/S,
+`traced_ratio` T/O and `annotated_ratio` A/O of the handoff's kernel; and
+`over_signal`, true when `traced_ratio` exceeds 1.05, which makes findings
+say the phase shares cannot rank hotspots. `step_ms` is the mean, over the
+steps L3 reads, of a step's span from its first dispatch's start to its last
+dispatch's end on that rank. Standalone: the same over all the kernel's
+launches, `step_ms` null. Basis: #205 decision 10; reference section 10
+(`traced_median / original_median`). Rejected: T/A as the ratio, which hides
+a cost the annotations add with tracing off; A/O shows it on its own.
+
+**D97. Layer or invocation.** Group k holds the k-th step launch of each
+annotated kernel. It is `<model> Layer k` only when every annotated kernel's
+step launch count equals `num_hidden_layers` in the model's `config.json`,
+else `Invocation k`; `pipeline.ktrace.group` says which. Basis: #205
+decision 8; measured P3: the k=1 argmax is a slice and a fold kernel per
+call. Rejected: one group per launch, which splits a call's two kernels.
+
+**D98. Panorama view.** `l3_ktrace_view.py <rank<r>.records.json.gz> --out
+<rank<r>_view.pftrace.gz>` imports `build_timeline` and `encode_pftrace`
+from the flydsl path the records file names. It runs `build_timeline` per
+launch and re-parents each `Wave<n>` track under Root / `Rank r` / group
+(D97) / `<kernel>` / `Block x` or `Block(x,y,z)` / `WaveNN` /
+`StackedRanges`, moving every slice and instant unchanged, token-range
+lanes included. Under each group a `Stage Breakdown` track holds one derived
+slice per phase name, minimum start to maximum end of that name's complete
+ranges in the group, ordered by name-table id (first annotation order), with
+the contributing range count as payload; a phase with only marks or
+unclosed ranges gets no envelope. Sibling order is numeric through each
+track's order. Beside it `rank<r>_view.map.json` records the records path,
+rank, group rule and each wave track's hardware location and dispatch ids.
+The native trace stays. Basis: #205 decision 11; reference sections 6.1-6.3;
+code: `build_timeline` names tracks `WG(x, y, z)` and `Wave<n>`, sets one
+origin at the earliest record given, and `encode_pftrace` writes a track's
+`order` as `sibling_order_rank`. Parsing those names is a stopgap D107's
+FlyDSL test guards. Rejected: an encoder of our own (#205 decision 11);
+hardware location in track names, which the reference keeps as metadata.
+
+**D99. Validation.** `l3_ktrace_view.py --validate <view>` reads the file
+with a standard-library decoder of the fields `encode_pftrace` writes, finds
+the records through the map beside it, and checks reference section 6.4:
+unique track ids; every parent resolves; each `WaveNN` sits under the
+rank, group, kernel and block the map names; begins and ends balance per
+track; no negative duration; per-track time order; every slice and instant
+of `build_timeline` on those records present with its time, name and
+payload; every derived envelope equal to its contributors' bounds and
+counted apart from recorded events. It prints one line per failure and
+exits 1. Basis: #205 decision 11, A2; principle KISS. Rejected:
+trace_processor, the L1 host view's opt-in install (D88), which would make
+A2 depend on it.
+
+#### Findings, checker, overview, docs
+
+**D100. Run directory and findings.** A KTRACE run adds:
+
+```text
+inputs/src/<tree>/            annotated git archive snapshot (D92)
+inputs/aiter_jit/             copy of the tree's built aiter/jit/*.so
+artifacts/rocprof_<S|O|A|T>/  run_<pid>_results.db per process (D93)
+artifacts/tokens_<run>.json   output token ids (D93)
+artifacts/ktrace/<tree>.diff  annotation diff
+artifacts/ktrace/raw/         overlay output: ktrace_<pid>_ktrace.pftrace.gz, ktrace_<pid>.json.gz
+artifacts/ktrace/rank<r>.pftrace.gz, rank<r>_summary.json, rank<r>.records.json.gz
+artifacts/ktrace/rank<r>_view.pftrace.gz, rank<r>_view.map.json   (panorama)
+artifacts/l3_ktrace.json      D95's output
+```
+
+`pipeline.ktrace` becomes an object in every venue: `mode` (probe,
+panorama), `build` {path, version}, `trees` (D92), `kernels`, `phases`
+[{name, class, source, payload}] with `class` one of compute, memory, wait,
+sync, mixed, control, `blocks`, `buffer_bytes`, `coverage`, `group`,
+`correctness`, and `ranks` [{rank, pid, ordinals, launches, waves, records,
+trace, view}]. `pipeline.ktrace_summary` stays, naming the traced rank's
+summary. `run.perturbation` is D96's. `directions` entries keep `text` and
+`confidence` and may carry `location`, `change`, `mechanism`,
+`prerequisites`, `risks`, `experiment`, `accept_reject` and `status`
+(proposed, implemented, validated). `viewers` lists each native trace and
+view with Perfetto UI. `REQUIRED` does not change. Basis: #205 decisions 10,
+12, 13, A1, A3; principle Keep what users already see (`ktrace_summary` and
+the overview's bars from it stay); code: `atomprof._check` passes extra
+keys. Rejected: `pipeline.ktrace` as a list of paths, which cannot carry the
+mode, ranks or trees A1 and A3 read.
+
+**D101. `accept.py l3`.** With `pipeline.ktrace` set, in any venue:
+`mode` is probe or panorama; every rank's `trace` exists, ends
+`.pftrace.gz`, decodes with D99's reader and holds `launches` launch
+tracks, and `launches` equals the length of `ordinals`;
+`run.perturbation` has numeric `traced_ratio` and `build_switch_ratio`, and
+in situ each run's `step_ms`. Panorama adds: each rank's `view` exists;
+every phase has a class; every direction carries the eight fields with a
+valid `status`. An in-situ KTRACE run needs no ATT or counters, since
+KTRACE and ATT never share a run, and still needs `run.consistency`. A list
+`pipeline.ktrace` fails with one line naming the object form, so
+`tests/tools/test_accept.py`'s standalone fixture changes with this
+requirement. Basis: #205 A1, A2, decision 12, Non-goals; D33's gunzip row
+keeps an input. Rejected: running `--validate` inside accept, a second home
+for A2's check.
+
+**D102. Overview.** An L3 run with `pipeline.ktrace` gets a KTRACE part:
+the stage overview, bars of mean per-wave time per phase (`total_ns /
+count` from `pipeline.ktrace_summary`) labelled with the phase's class; the
+phase-to-source table from `pipeline.ktrace.phases`; `run.perturbation`; a
+proposals table from `directions`; and links to every rank's native trace
+and view. The standalone phase-totals bars move into that part unchanged,
+and `side_file` reads `pipeline.ktrace_summary` in any venue. Basis: #205
+decision 13, A5; D43. Rejected: reading the view or records, a second
+reader of files no block contract fixes.
+
+**D103. Standalone venue.** The routed test (D29) runs from the snapshot's
+root with the overlay on run T, as O, A and T under `rocprofv3
+--kernel-trace`; no step selection, so the overlay's export is the native
+trace and D96 uses every launch. The test's own pass against its reference
+is correctness. aiter and ATOM kernels get a standalone entry through their
+snapshot; the FlyDSL-checkout row keeps its procedure with the capture API
+in place of the `collect` wrapper. Standalone serves fast iteration and A/B
+of proposals; acceptance is in situ. Basis: #205 decisions 4, 6, B2.
+Rejected: keeping the `collect` wrapper, which decision 6 replaces.
+
+**D104. Skill documents.** `skills/l3-kernel-pipeline/ktrace.md` is new,
+read on demand: the modes and what each records (probe's reasons to use
+it, never required, and panorama only on request), snapshots (D92), the
+phase table and annotation rules (names `function.phase[.role]`, numeric
+identity in payloads, 3-8 coarse ranges then 1-2 refined, the 255-event
+wave budget counted over loop trips, no new waits or barriers), the runs
+(D93-D96), the view (D98-D99), reading `summary()`, `launches()` and both
+traces (`recipes.md`'s KTRACE section moved here), the findings fields
+(D100) and the proposal fields with their acceptance rules (reference
+sections 11-12, rewritten), and the reference's troubleshooting table.
+`SKILL.md` keeps when to use KTRACE and which mode and points to
+`ktrace.md`; its routing table marks KTRACE yes for kernels under aiter
+`aiter/ops/flydsl/` and for a new row, ATOM's FlyDSL kernels under
+`atom/mono` and `atom/models/*/mono/kernels`. Basis: #205 decisions 1, 3,
+12. Rejected: the reference verbatim, which carries another repo's paths and
+none of the run directory or findings conventions.
+
+#### Cost, B1, tests
+
+**D105. KTRACE cost.** `traced_ratio` (D96) of each measured target, one
+row per target and density:
+
+| Target | Venue | Probe | Panorama |
+|---|---|---|---|
+| aiter `topk_per_row_argmax` (gpt-oss-120b sampler) | in situ, #205 A1 and A2 | K7 | K7 |
+| aiter `op_tests/test_flydsl_moe_gfx942.py`, one case | standalone | K8 | K8 |
+| aiter `op_tests/test_flydsl_pa_decode.py`, one case | standalone | K8 | K8 |
+| FlyDSL `layernorm_kernel_0` (PR #33, old wrapper) | standalone | 1.12x, 1.10x on a rerun | not measured |
+
+Probe density is 3-8 coarse ranges on block 0; panorama every phase on all
+blocks. K7 and K8 replace their cells with figures and the commit they ran
+at, and K8 states the default that follows: KTRACE stays off unless the
+agent chooses probe or the user asks for panorama (#205 Goal 3). Basis:
+#205 A4; code: `test_flydsl_moe_gfx942.py` targets the gfx942 whole-MoE
+backend and `test_flydsl_pa_decode.py` runs on gfx942. Rejected:
+`op_tests/test_flydsl_hgemm.py`, whose `SUPPORTED_GFX` is gfx950 and
+gfx1250. A chosen case that fails on the ktrace build is replaced by
+another gfx942 FlyDSL op_test, named in K8's PR.
+
+**D106. B1 on gfx942.** K9 first runs one O-style run (no overlay) of
+gpt-oss-120b with `ATOM_USE_TRITON_MOE=0` and `ATOM_USE_TRITON_GEMM=1` on
+a prefill label of at least 256 tokens. When rank 0's db holds
+`flydsl_moe_stage1` or `stage2` dispatches in the step, K9 runs T1 on them
+and `accept.py l3`; otherwise it comments on #205 with the engine log or the
+MoE kernels that ran, and moves B1 to #5. Basis: #205 B1 and its design
+input (no native FP4 MFMA on gfx942, unchecked on GPU); D23 (gpt-oss MXFP4
+on gfx942 asserts `ATOM_USE_TRITON_GEMM or ATOM_USE_TRITON_MOE`).
+Rejected: deciding from the routing code alone, when whether the stage
+kernels build and dispatch is a run-time fact.
+
+**D107. Tests and gate.** `tests/l3_kernel_pipeline/`: the overlay in a
+subprocess with a stub `flydsl.expr.ktrace` package on the path (capture
+entered, files written at exit, an exception leaves the process running,
+no dump directory means no capture, the next `sitecustomize` runs once);
+`l3_att_summary.py ktrace` on synthetic rocpd dbs and records (ordinal
+pairing, unequal counts, step only, ratios); the view's regrouping and
+envelopes on synthetic timeline dicts; and, through FlyDSL's real
+`build_timeline`, `encode_pftrace` and `write_trace`, the view and
+`--validate` end to end on synthetic records, a broken view failing. The
+FlyDSL tests import from `ATOM_L3_FLYDSL`, a ktrace-capable
+`python_packages` directory, and skip without it, as the trace-processor
+tests do with `ATOM_SYSPROF_TP_BIN`; on node-39 the local overlay file's
+export line gains
+`ATOM_L3_FLYDSL=/workspace/dsl_study/FlyDSL/build-fly/python_packages`.
+No test needs a GPU. Basis: #205 A6; D34; code:
+`tests/l1_serving/conftest.py` skips the same way, and the gate's
+`/opt/venv` flydsl 0.3.1 has no `flydsl.expr.ktrace`. Rejected: tests
+hard-coding the checkout path, false on any other machine.
+
+### Simpler alternative
+
+Keep D30's standalone procedure and only swap `ktrace.collect` for
+`ktrace.capture` inside a test wrapper: no overlay, no step selection, no
+view. It fails #205 Goal 1 and decision 4 (in situ is the acceptance venue),
+A1 and A2 (in-situ runs), decision 11 (the panorama layout) and decision 5
+(the hook). An overlay without step selection, exporting every launch of
+the process, fails A1's "the step's launches only".
+
+### Low confidence
+
+None. The decisions that turned on a number rest on P1-P4. Whether
+gpt-oss-120b's greedy output repeats run to run is not measured; D93's
+rule gives a result either way.
+
+### Dependencies
+
+No spike and no sync issue: this repository forks no upstream, and every
+interface used exists at the commits above. One owner action, outside the
+repository: the node-39 export line in `.claude/agent-team.local.md` gains
+`ATOM_L3_FLYDSL` (D107). Without it the FlyDSL tests skip and the gate
+still passes; A6 holds through the regrouping tests, which always run, and
+fully once the variable is set. K7-K9 use idle GPUs on node-39, which the
+local overlay file allows.
+
+### Summary
+
+**Deliverable.** KTRACE in L3 as #205 decides: the capture overlay, a
+`ktrace` mode of `l3_att_summary.py`, `l3_ktrace_view.py`, the findings
+fields, `accept.py l3` and overview changes, `ktrace.md` with the
+`SKILL.md`, `recipes.md` and routing-table changes, and the D105 figures.
+
+**Scope and non-goals.** #205's. This design adds two `l3_one_step.py`
+flags (D93) for decision 9's in-situ correctness. Fixes the live runs find
+are tasks of their own.
+
+**Change per file.**
+
+| File | Content | Task |
+|---|---|---|
+| `skills/l3-kernel-pipeline/ktrace_overlay/sitecustomize.py`, `tests/l3_kernel_pipeline/test_ktrace_overlay.py` | D91 | K1 |
+| `skills/l3-kernel-pipeline/l3_one_step.py`, `l3_att_summary.py`, `tests/l3_kernel_pipeline/test_one_step.py`, `test_att_summary.py` | D93's flags, D95, D96, D97's group | K2 |
+| `skills/l3-kernel-pipeline/l3_ktrace_view.py`, `tests/l3_kernel_pipeline/test_ktrace_view.py`, `conftest.py` | D98, D99, D107 | K3 |
+| `tools/accept.py`, `tests/tools/test_accept.py` | D101 | K4 |
+| `skills/overview/overview.py`, `skills/overview/SKILL.md`, `tests/overview/test_overview.py` | D102 | K5 |
+| `skills/l3-kernel-pipeline/ktrace.md` (new), `SKILL.md`, `recipes.md`, `shared/conventions.md` | D92-D94, D100, D103, D104 | K6 |
+| `docs/design.md` D105 in-situ cells | #205 A1-A3, A5, A4 in situ | K7 |
+| `docs/design.md` D105 standalone cells and default | #205 A4, B2 | K8 |
+| none, or a comment on #205 and #5 | #205 B1, D106 | K9 |
+
+**Tasks.** One PR each; estimates are weighted lines (rules.md).
+
+| Task | Depends on | Named result | Code | Tests |
+|---|---|---|---|---|
+| K1 capture overlay | none | `pytest tests/l3_kernel_pipeline -q -k overlay` passes, the stub capture entered in a child process and its files written at exit | 70 | 130 |
+| K2 one-step flags, step selection, perturbation | none | `pytest tests/l3_kernel_pipeline -q -k "ktrace or one_step"` passes; unequal counts fail naming both | 200 | 200 |
+| K3 panorama view and validator | none | with `ATOM_L3_FLYDSL` set, `pytest tests/l3_kernel_pipeline -q -k ktrace_view` passes with no skip; a broken view fails `--validate` | 280 | 220 |
+| K4 checker | K3 | `pytest tests/tools -q -k l3` passes; a panorama fixture missing a proposal field fails | 90 | 120 |
+| K5 overview KTRACE part | none | `pytest tests/overview -q` passes; the fixture page has the KTRACE part with every rank's trace link | 90 | 80 |
+| K6 skill documents | K1, K2, K3, K4, K5 | `grep -rn "ktrace.collect" skills/l3-kernel-pipeline` prints nothing; `claude plugin validate .` passes | 380 | 0 |
+| K7 live probe and panorama | K6 | #205 A1, A2, A3, A5 on gpt-oss-120b `topk_per_row_argmax`; D105's in-situ cells filled | 30 | 0 |
+| K8 standalone cost and B2 | K6 | #205 B2; D105's standalone cells and the default filled | 30 | 0 |
+| K9 MoE best effort | K6 | #205 B1 met, or B1 moved to #5 with D106's evidence | 0 | 0 |
+
+**Acceptance trace.**
+
+| Item | Design part |
+|---|---|
+| #205 Goal 1 any FlyDSL kernel ATOM runs, trees untouched | T1; D91, D92, D104; K1, K6, K7 |
+| #205 Goal 2 panorama a human can verify | T2; D97-D99; K3, K7 |
+| #205 Goal 3 cost on gfx942, default off | T3; D105; K7, K8 |
+| #205 Goal 4 verdict and proposals in the overview | T4; D100, D102; K5, K7 |
+| decision 1 `ktrace.md`, `recipes.md` moved, `SKILL.md` trimmed | D104; K6 |
+| decision 2 probe and panorama | T1, T2; D94, D104 |
+| decision 3 snapshots, routing column | D92, D104 |
+| decision 4 in situ default, standalone for iteration | D93, D103 |
+| decision 5 sitecustomize overlay, one file per rank | D91, D95 |
+| decision 6 `ktrace.capture` only | D91, D103, D104 |
+| decision 7 kernel trace, ordinal, buffer, overflow | D93-D95 |
+| decision 8 Layer or Invocation | D97 |
+| decision 9 one ktrace build, build-switch run, stop on failure | D93 |
+| decision 10 perturbation and the 5% signal | D96 |
+| decision 11 view, validation, synthetic tests | D98, D99, D107 |
+| decision 12 proposal fields | D100, D101 |
+| decision 13 overview part | D102 |
+| decision 14 diffs are run artifacts | D92, D100 |
+| A1 probe in situ | T1; D95, D96, D101; K7 |
+| A2 panorama in situ | T2; D98, D99, D101; K7 |
+| A3 trees untouched | D92; K7 |
+| A4 cost measured | T3; D105; K7, K8 |
+| A5 overview | T4; D102; K5, K7 |
+| A6 gate | T7; D107; K1-K5 |
+| B1 MoE | T6; D106; K9 |
+| B2 FlyDSL-checkout row | T5; D103; K8 |
