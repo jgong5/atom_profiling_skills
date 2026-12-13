@@ -384,7 +384,7 @@ would decide. Each `directions` entry carries:
 | `risks` | development cost; register, LDS or spill pressure; occupancy; precision, bounds, aliasing; other shapes regressing |
 | `experiment` | baseline and candidate on the same workload, one factor changed, target and boundary shapes, phases to trace again |
 | `accept_reject` | accept only on the original reference and tolerances and a full-kernel gain beyond measured noise, untraced; reject when only a range shrinks or another shape regresses |
-| `status` | `proposed`, `implemented` or `validated`, with results or what is missing |
+| `status` | the bare word `proposed`, `implemented` or `validated`; results or what is missing go in `experiment` or `text` |
 
 Promise no speedup percentage: phase shares from an instrumented trace do
 not predict end-to-end gains. A proposal implemented as an A/B runs in the
