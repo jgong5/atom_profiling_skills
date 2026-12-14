@@ -541,6 +541,43 @@ def _s4_verdict(verdict, tp_rows: list[dict]):
     return v
 
 
+def test_the_closed_loop_reading_needs_the_producer_s_spare_and_a_small_queue():
+    """The closed loop's reading: Z or decode leading reads demand / latency bound only with the producer's spare over
+    its full threshold and its queue at most loop_queue_share of R + Z; a larger queue share is admission (the loop
+    bound with it gone); a full producer, an unmeasured spare or queue, TTFT leading or no producer (aggregated) say
+    so."""
+    from hostview import verdict
+
+    def read(dominant="decode", spare=0.3, producer=True, nodes=("P-a", "D0-b"), queue=0.05) -> str:
+        v = verdict.Verdict(run="", point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
+        v.little = {"dominant": dominant, "decode_share": 0.6, "z_share": 0.3, "ttft_share": 0.1, "queue_share": queue,
+                    "req_s": 1.0, "bound_req_s": None if queue is None else 1 / (1 - queue)}
+        v.producer, v.nodes = ({"binding_stage": 0} if producer else {}), list(nodes)
+        v.fill, v.ceiling = {"producer_spare": spare}, {"source": "not measured: no producer ceiling (M-CEIL)"}
+        v.why["producer"] = "not measured: no stage intervals"
+        v.little["reading"] = verdict._little_read(v)
+        return verdict._little_why(v)
+
+    lead = "; closed loop X = N / (R + Z): decode leads (60.0% of R + Z)"
+    assert read() == lead + (": demand / latency bound, not an admission bottleneck: the producer has spare 0.300 "
+                             "(> 0.1 of its full rate) and its queue is 5.0% of R + Z (<= 0.1)")
+    assert read(queue=0.25) == lead + (": not demand alone: admission (the producer queue) is 25.0% of R + Z (> 0.1); "
+                                       "the loop bound with it gone +33.3%")
+    assert read(queue=None) == lead + (": demand / latency vs admission not told: the producer queue is not measured "
+                                       "(no atom:request_queue_time_seconds of the prefill server)")
+    assert read(spare=0.05, queue=0.25) == lead + (": the producer is full (spare 0.050 <= 0.1): the loop's lead term "
+                                                   "does not cap it")
+    assert read(spare=0.05) == lead + (": the producer is full (spare 0.050 <= 0.1): the loop's lead term does not "
+                                       "cap it")
+    assert read(spare=None) == lead + (": demand / latency vs admission not told: the producer's spare is not measured "
+                                       "(not measured: no producer ceiling (M-CEIL))")
+    assert read(dominant="TTFT") == ("; closed loop X = N / (R + Z): TTFT leads (10.0% of R + Z): the way to the first "
+                                     "token sets the cycle (the TTFT split says which part)")
+    assert read(producer=False) == lead + (": demand / latency vs admission not told: the producer is not measured "
+                                           "(not measured: no stage intervals)")
+    assert read(producer=False, nodes=("S0-a",)) == lead
+
+
 def _tp_stage(stage, paired, queue, write, ready=0.5) -> dict:
     return {"node": "P-a", "stage": stage, "sends": paired, "paired": paired, "failed": 0, "queue_p50_ms": queue,
             "queue_p90_ms": queue, "queue_mean_ms": queue, "write_p50_ms": write, "write_p90_ms": write,

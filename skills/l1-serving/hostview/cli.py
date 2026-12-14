@@ -9,6 +9,10 @@ runs, judge a phase, serve it.
                                                  recording's pre-check finds another host's), print the analysis
                                                  dependency rows; runs nothing remote
   env --node N [--spans-root DIR] [--roles R]    the hook env for servers the user starts (span mode)
+  env --check PID                                whether a running server's env loads the hook (this pid namespace):
+                                                 exit 1 with the pre-check's refusal when its PYTHONPATH lacks the
+                                                 runtime dir, 2 when not told (environ unreadable, or another
+                                                 sitecustomize before the runtime dir)
   plan SPEC [--json]                             what a recording starts, from the spec alone; exit 3 until confirmed
   record RUN_DIR --spec SPEC [--aiperf-dir D] [--wait-s S] [--growth-s S] --confirm
                                                  RUN_DIR/host over the user's AIPerf profiling phase: the runtime
@@ -270,7 +274,37 @@ def cmd_analyze(a) -> int:
     return 0 if r["status"] == "ok" else 2 if r["status"].startswith("not run") else 1
 
 
+def _env_check(pid: int) -> int:
+    """A running server's hook env, read by the agent's snapshot in this pid namespace: 0 when it loads the hook, 1
+    refused (the pre-check's words), 2 not read or not told (another sitecustomize first)."""
+    from hostview.record import hook_refusal
+
+    name = f"pid {pid}"
+    try:
+        hook = Where("local", [], sys.executable, str(RUNTIME.parent)).call("snapshot", {"pid": pid},
+                                                                             timeout=120).get("hook") or {}
+    except (AgentError, ValueError) as e:
+        print(f"{name}: not checked: {e}", file=sys.stderr)
+        return 2
+    if hook.get("path_error"):
+        print(hook_refusal(name, hook["path_error"]), file=sys.stderr)
+        return 1
+    if hook.get("armed") is None:
+        print(f"{name}: not told: {hook.get('why')}", file=sys.stderr)
+        return 2
+    if not hook["armed"]:
+        print(f"refused: {name} has no hook env: {hook.get('why')}", file=sys.stderr)
+        return 1
+    print(f"{name}: hook armed ({hook.get('why')}); runtime dir {hook.get('runtime_dir')}")
+    return 0
+
+
 def cmd_env(a) -> int:
+    if a.check is not None:
+        return _env_check(a.check)
+    if not a.node:
+        print("--node is required (or --check PID)", file=sys.stderr)
+        return 2
     if not specmod.NAME.fullmatch(a.node):
         print(f"--node {a.node!r}: letters, digits and _.@%+- only", file=sys.stderr)
         return 2
@@ -430,8 +464,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--out", required=True)
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_init)
-    p = sub.add_parser("env", help="the hook env for servers the user starts (span mode)")
-    p.add_argument("--node", required=True)
+    p = sub.add_parser("env", help="the hook env for servers the user starts (span mode); --check PID: whether a "
+                                   "running server's env loads the hook")
+    p.add_argument("--node", help="the node the servers run on (required without --check)")
+    p.add_argument("--check", type=int, metavar="PID", help="check the env of the running server PID instead")
     p.add_argument("--spans-root")
     p.add_argument("--roles")
     p.set_defaults(fn=cmd_env)

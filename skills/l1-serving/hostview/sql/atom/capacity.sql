@@ -15,7 +15,9 @@
 -- C / that cycle, and the knee N* = A's req/s x that cycle (decode unchanged;
 -- capacity.py also lets the decode slow with its batch). C below N*: the
 -- loop's demand caps the producer; above it: the producer caps, a higher C
--- only queues.
+-- only queues. Its decomposition X = N / (R + Z) (R = TTFT + decode) names
+-- the term that sets the cycle (atom_cap_little; the card's closed-loop
+-- section and the verdict's readout).
 
 INCLUDE PERFETTO MODULE atom.verdict;
 INCLUDE PERFETTO MODULE atom.stages;
@@ -157,6 +159,76 @@ SELECT conc, finished_per_s, inflight, lat AS latency_s, ttft AS ttft_s, z AS z_
   iif(z >= 0 AND lat - pq + z > 0, finished_per_s / share * (lat - pq + z), NULL) AS knee,
   iif(z >= 0 AND lat - pq + z > 0, finished_per_s / (conc / (lat - pq + z)), NULL) AS measured_over_bound
 FROM x;
+
+-- One row whatever is absent: the closed loop's Little decomposition X = N / (R + Z) of atom_cap_loop. N = the
+-- point's client concurrency, R = TTFT + decode (the client's mean latency; decode = latency - TTFT), Z = (N - in
+-- service) / X, a request's time out of service (think and client gaps); each term's share of the cycle R + Z, the
+-- term that dominates, and the producer queue's share with atom_cap_loop's bound with that queue gone. An absent input
+-- leaves its terms NULL and status names it, never a 0.
+CREATE PERFETTO TABLE atom_cap_little(
+  conc DOUBLE, req_s DOUBLE, little_req_s DOUBLE, inflight DOUBLE, latency_s DOUBLE, ttft_s DOUBLE, decode_s DOUBLE,
+  z_s DOUBLE, think_per_req_s DOUBLE, follow_ups LONG, cycle_s DOUBLE, ttft_share DOUBLE, decode_share DOUBLE,
+  z_share DOUBLE, dominant STRING, producer_queue_s DOUBLE, queue_share DOUBLE, bound_req_s DOUBLE, status STRING
+) AS
+WITH i AS (
+  SELECT EXISTS (SELECT 1 FROM atom_window) AS win,
+    (SELECT CAST(EXTRACT_ARG(arg_set_id, 'debug.conc') AS DOUBLE) FROM slice WHERE name = 'profiling window' LIMIT 1)
+      AS n,
+    (SELECT finished_per_s FROM atom_agentx_summary) AS x
+),
+l AS (
+  SELECT i.*, c.*, c.latency_s - c.ttft_s AS dec_s, iif(c.z_s >= 0, c.z_s, NULL) AS z,
+    iif(c.z_s >= 0, c.cycle_s, NULL) AS cyc
+  FROM i LEFT JOIN atom_cap_loop c ON 1
+)
+SELECT conc, finished_per_s AS req_s, iif(cyc > 0, conc / cyc, NULL) AS little_req_s, inflight, latency_s, ttft_s,
+  iif(dec_s >= 0, dec_s, NULL) AS decode_s, z AS z_s, think_per_req_s, follow_ups, cyc AS cycle_s,
+  ttft_s / cyc AS ttft_share, iif(dec_s >= 0, dec_s / cyc, NULL) AS decode_share, z / cyc AS z_share,
+  iif(ttft_s IS NULL OR dec_s IS NULL OR dec_s < 0 OR z IS NULL OR coalesce(cyc, 0) <= 0, NULL,
+      CASE WHEN z >= max(ttft_s, dec_s) THEN 'Z' WHEN dec_s >= ttft_s THEN 'decode' ELSE 'TTFT' END) AS dominant,
+  producer_queue_s, producer_queue_s / cyc AS queue_share, bound_req_s,
+  nullif(trim(
+    iif(win, '', '; no profiling window in the trace')
+    || iif(win AND coalesce(n, 0) <= 0, '; N not measured: the profiling window carries no client concurrency '
+         || '(conc)', '')
+    || iif(win AND coalesce(x, 0) <= 0, '; X not measured: ' || coalesce(
+         (SELECT status FROM atom_coverage WHERE family = 'records' AND NOT measured LIMIT 1),
+         'no successful client request finished in the window'), '')
+    || iif(conc IS NOT NULL AND ttft_s IS NULL, '; TTFT not measured: no successful request that finished in the '
+         || 'window carries a TTFT (R stays unsplit)', '')
+    || iif(dec_s < 0, printf('; decode not measured: the mean TTFT %.2f s is over the mean latency %.2f s', ttft_s,
+         latency_s), '')
+    || iif(conc IS NOT NULL AND inflight IS NULL, '; Z not measured: no client ''requests in flight'' track '
+         || '(Z = (N - in service) / X)', '')
+    || iif(z_s < 0, printf('; Z not measured: more requests in service (%.0f) than N (%.0f): requests overlap in a '
+         || 'conversation, the client is not a closed loop of N', inflight, conc), ''),
+  '; '), '') AS status
+FROM l;
+
+-- The card's closed-loop section (ord 110-111): X = N / (R + Z), the R + Z split, its leading term and the producer
+-- queue's share. No reading: demand / latency bound or admission needs the producer's spare against its full rate,
+-- which only the verdict has (A at F = 1 overstates it).
+CREATE PERFETTO TABLE atom_cap_little_card(ord LONG, section STRING, item STRING, value STRING, note STRING) AS
+SELECT 110 AS ord, 'closed loop X = N / (R + Z)' AS section, 'X = N / (R + Z)' AS item,
+  iif(little_req_s IS NULL, 'not measured', printf('%.3f req/s = %.0f / (%.2f + %.2f s)', little_req_s, conc, latency_s,
+    z_s)) AS value,
+  iif(little_req_s IS NULL, status, printf('measured X %.3f req/s; N the client concurrency, R the client''s mean '
+    || 'latency (TTFT %s + decode %s), Z = (N - %.1f in service) / X: out of service (%s)', req_s,
+    iif(ttft_s IS NULL, 'not measured', printf('%.2f s', ttft_s)),
+    iif(decode_s IS NULL, 'not measured', printf('%.2f s', decode_s)), inflight,
+    iif(coalesce(follow_ups, 0) = 0, 'no follow-up turns: think not measured', printf('think %.2f s a request',
+      think_per_req_s))) || coalesce('; ' || status, '')) AS note
+FROM atom_cap_little
+UNION ALL
+SELECT 111, 'closed loop X = N / (R + Z)', 'R + Z split',
+  iif(dominant IS NULL, 'not measured', printf('%s leads: TTFT %.1f%% · decode %.1f%% · Z %.1f%% of R + Z = %.2f s',
+    dominant, 100 * ttft_share, 100 * decode_share, 100 * z_share, cycle_s)),
+  iif(dominant IS NULL, coalesce(status, 'not measured'), iif(producer_queue_s IS NULL,
+    'producer queue not measured (no atom:request_queue_time_seconds of the prefill server)',
+    printf('producer queue %.2f s = %.1f%% of R + Z; with it gone the loop bound is %s', producer_queue_s,
+      100 * queue_share, iif(bound_req_s IS NULL, 'not measured', printf('%.3f req/s (%+.1f%%)', bound_req_s,
+        100 * (bound_req_s / req_s - 1))))) || '; demand / latency bound or admission: the verdict''s closed-loop line')
+FROM atom_cap_little;
 
 -- The card's rows (ord 1800..1819): A and measured / A, the binding stage's 30 s fit, the closed loop.
 CREATE PERFETTO TABLE atom_capacity_card(ord LONG, section STRING, item STRING, value STRING, note STRING) AS
