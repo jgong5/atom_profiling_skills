@@ -66,3 +66,11 @@ Consequently, the following outputs need an explicit topology check before use i
 For the P DEP2 and D DEP4 experiment, use `metrics-summary` for complete-label metric windows, `storeput` for per-worker save operations and `storeload` for receive/load completion groups. Preserve the original scrape and logs. Treat general PP verdicts as reference material and explicitly mark the above derived quantities unavailable until their population and topology assumptions have been checked.
 
 L1 host spans, native client histograms and device kernel traces each have their own coverage requirements. A measured metric series does not establish coverage for either of the other sources.
+
+## Automatic report guard for DP deployments
+
+The automated card and verdict now check archived launch arguments for multiple DP ranks or DP attention with more than one TP rank. For these topologies, the legacy PP-derived rows are marked `not judged`. The verdict skips producer capacity, decode fill, D6 comparison and gain calculations. It retains client errors and direct KFD validity evidence. Store capacity based on the smallest rank pool and stranded-object judgments based on uneven rank hits are withheld until their DP interpretation is verified.
+
+The L1 breakdown keeps independently scoped AIPerf throughput and failure counts. Report-panel latency, TTFT split, per-instance means, anomaly windows, forward-bound verdict and ITL-to-batch comparison are withheld. It makes no automatic L2 target recommendation. The capacity and automatic comparison commands also withhold their derived output. A `topology_guard` field records the launch evidence and reason when the guard applies. Single-DP reports keep their previous behavior.
+
+This guard does not change the recorded data or make the trace importer DP-aware. Direct SQL queries print a warning and retain their requested output. Queries of the legacy PP tables still require the population checks described above. Use complete-label summaries, per-worker operation logs and per-GPU telemetry for DEP analysis. A historical trace without usable launch arguments may lack enough evidence to activate this guard.

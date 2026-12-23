@@ -46,7 +46,7 @@ from hostview import coverage as cov
 from hostview import criteria as cr
 from hostview.query import _rows, _tp, thresholds
 
-VERDICT_VERSION = 6  # the page's rules: bump when a criterion or the role rule changes
+VERDICT_VERSION = 7  # guard derived reports when one server contains multiple attention DP ranks
 
 TH = thresholds()  # every cut-off below and in the criteria (sql/atom/thresholds.sql: atom_threshold)
 CEILING_FULL_S = TH["ceiling_full_feed_s"]  # full-feed seconds the run's own ceiling needs; else the stage fit, else none (M-CEIL)
@@ -188,6 +188,7 @@ class Verdict:
     why: dict = field(default_factory=dict)  # area (producer, decode, gates, ttft, ...) -> why it is not measured
     avoidable: dict = field(default_factory=dict)  # P8's inputs (atom.sessions)
     thresholds: dict = field(default_factory=dict)  # thresholds a run may override, with their source
+    topology_guard: dict = field(default_factory=dict)
 
     @property
     def prefill_node(self) -> str | None:
@@ -2811,6 +2812,19 @@ def build(trace: str, ceiling: float | None = None, register: str | None = None,
         pj = _point(tp, v)
         _read_launch(tp, v)
         v.tool = {"tool": "atom.sysprof", "contract": CONTRACT, "verdict_version": VERDICT_VERSION, "source_digest": source_digest()}
+        from hostview.topology import guard_from_launch
+
+        v.topology_guard = guard_from_launch(v.launch)
+        if v.topology_guard:
+            # Read only topology-independent evidence. Never execute PP capacity or D6 calculations.
+            _health(tp, v)
+            _client_errors(v, pj, v.criteria.append)
+            _validity(v)
+            _complete(v)
+            _apply_topology_guard(v)
+            _order(v)
+            _health_notes(v)
+            return v
         _store(tp, v)
         _producer(tp, v)
         _avoidable(tp, v)
@@ -2883,6 +2897,31 @@ def build(trace: str, ceiling: float | None = None, register: str | None = None,
     return v
 
 
+def _apply_topology_guard(v: Verdict) -> None:
+    """Preserve client failures and direct validity evidence without a derived role."""
+    why = v.topology_guard["reason"]
+    v.binding_role = ""
+    v.binding_why = why
+    v.unjudged = why
+    v.unjudged_parts = [why]
+    v.gpu_bound = "invalid" if v.invalid else "undetermined"
+    v.first_fail = None
+    v.failing, v.ranked, v.structural, v.losses = [], [], [], []
+    v.ceiling = {"tok_s": None, "source": "not judged", "reason": why}
+    v.why.update({area: why for area in ("producer", "decode", "capacity", "pacing", "gains")})
+    v.notes.insert(0, why)
+    for criterion in v.criteria:
+        if criterion.id in {"V1", "S7"}:
+            continue
+        criterion.value = None
+        criterion.passed = None
+        criterion.confidence = "n/a"
+        criterion.note = "not judged because " + why
+        criterion.gain_tok_s_gpu = None
+        criterion.gain_basis = ""
+        criterion.lever = ""
+
+
 def _fmt(x) -> str:
     if x is None:
         return "-"
@@ -2892,6 +2931,8 @@ def _fmt(x) -> str:
 
 
 def render_md(v: Verdict) -> str:
+    if v.topology_guard:
+        return _render_topology_guard(v)
     wall = sorted((x for x in v.losses if x.measure == "wall" and x.role == v.binding_role), key=lambda x: -x.share)
     toks = sorted((x for x in v.losses if x.measure == "tok/s"), key=lambda x: -x.share)
     steady = [x for x in wall if not x.bucket.startswith("demand")]
@@ -3019,6 +3060,17 @@ def render_md(v: Verdict) -> str:
     return "\n".join(out) + "\n"
 
 
+def _render_topology_guard(v: Verdict) -> str:
+    out = ["# Derived serving verdict is not judged", "", v.topology_guard["reason"], "",
+           "Client failures and KFD validity evidence remain available below. "
+           "Raw trace data and complete-label metric summaries are preserved.", ""]
+    if v.invalid:
+        out += ["## Independent validity finding", "", v.invalid, ""]
+    out += ["| id | scope | value | status | note |", "|---|---|---|---|---|"]
+    out += [f"| {c.id} | {c.scope} | {_fmt(c.value)} | {_status(c)} | {c.note} |" for c in v.criteria]
+    return "\n".join(out) + "\n"
+
+
 def _f1(x) -> str:
     return "-" if x is None else f"{x:.1f}"
 
@@ -3106,7 +3158,8 @@ def main_verdict(args) -> int:
           "decode_index": v.decode_index, "decode_peers": v.decode_peers, "decode_ref_why": v.decode_ref_why,
           "notes": v.notes, "invalid": v.invalid, "unjudged": v.unjudged, "health": v.health,
           "fill": v.fill, "ceiling": v.ceiling, "account": v.account, "flags": v.flags, "store": v.store, "hold": v.hold,
-          "pacing": v.pace, "capacity": v.capacity, "storeload": v.storeload, "head": v.head, "tool": v.tool}
+          "pacing": v.pace, "capacity": v.capacity, "storeload": v.storeload, "head": v.head, "tool": v.tool,
+          "topology_guard": v.topology_guard}
     if v.tp:  # only with tp notes: a page without them stays as it was
         js["tp"] = v.tp
     for c in js["criteria"]:

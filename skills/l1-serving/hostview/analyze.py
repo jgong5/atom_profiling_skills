@@ -157,13 +157,16 @@ def host_block(src, trace: Path) -> dict:
     spans = any(c["family"] == "hook" and c["measured"] for c in cov)
     vj = read_json(artifacts(src.root) / "verdict.json") or {}
     tp_state, lost = _drains(src) if spans else (None, None)
-    return {"spans": spans, "clocks": _clocks(src.manifest.get("hosts") or []), "trace": TRACE,
+    block = {"spans": spans, "clocks": _clocks(src.manifest.get("hosts") or []), "trace": TRACE,
             "card": f"{HOST}/card.md",
             "verdict": {"path": f"{HOST}/verdict.md", "gpu_bound": vj.get("gpu_bound"),
                         "binding_role": vj.get("binding_role"),
                         "failing": [c["id"] for c in vj.get("failing_ranked") or []]},
             "roles": _armed_roles(src), "tp_state": tp_state, "records_lost": lost, "missing": missing,
-            "l2_target": l2_target(src, vj)}
+            "l2_target": None if vj.get("topology_guard") else l2_target(src, vj)}
+    if vj.get("topology_guard"):
+        block["topology_guard"] = vj["topology_guard"]
+    return block
 
 
 def _clocks(hosts: list[dict]) -> list[dict]:

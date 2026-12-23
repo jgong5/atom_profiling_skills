@@ -52,6 +52,9 @@ def cmd_card(args) -> int:
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
         rows = _rows(tp, "SELECT * FROM atom_card ORDER BY ord, section = 'finding'")  # findings after a tie
+        from hostview.topology import guard_from_trace, guarded_card_rows
+
+        rows = guarded_card_rows(rows, guard_from_trace(tp))
     finally:
         tp.close()
     if args.json:
@@ -72,6 +75,11 @@ def cmd_card(args) -> int:
 def cmd_query(args) -> int:
     tp = _tp(args.trace)
     try:
+        from hostview.topology import guard_from_trace
+
+        guard = guard_from_trace(tp)
+        if guard:
+            print("Warning. " + guard["reason"] + " Raw SQL output remains unmodified.", file=sys.stderr)
         for m in args.include:
             tp.query(f"INCLUDE PERFETTO MODULE {m}")
         rows = _rows(tp, args.sql)

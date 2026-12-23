@@ -268,7 +268,7 @@ def roles(panels):
     return "prefill", "decode", True
 
 
-def breakdown(report, span=None, chunked=False):
+def breakdown(report, span=None, chunked=False, topology_guard=None):
     """TTFT split, ITL against batch size, forward verdict and per-instance means.
 
     Means average the report points inside `span` (`means_window`); ITL
@@ -297,11 +297,15 @@ def breakdown(report, span=None, chunked=False):
               "ttft_forward_share": ratio(split["prefill_forward"], ttft),
               "ttft_queue_share": ratio(split["prefill_queue"], ttft)}
     missing = [k for k, v in shares.items() if v is None]
-    if missing:
+    if missing and not topology_guard:
         raise ValueError(f"report-data lacks the panels or points for {', '.join(missing)} "
                          f"(TTFT {ttft}, split {split}, points within {span})")
-    inside = shares["itl_forward_share"] > 0.5 and shares["ttft_forward_share"] > 0.5
-    verdict = {"verdict": "inside" if inside else "outside", **shares}
+    if topology_guard:
+        split = {key: None for key in split}
+        verdict = {"verdict": "not judged", **{key: None for key in shares}, "reason": topology_guard["reason"]}
+    else:
+        inside = shares["itl_forward_share"] > 0.5 and shares["ttft_forward_share"] > 0.5
+        verdict = {"verdict": "inside" if inside else "outside", **shares}
 
     itl = panels.get("decode_itl", {}).get("series") or {}
     batch = dict(points(panels.get("decode_batch_size", {}).get("series") or {}))
@@ -313,6 +317,8 @@ def breakdown(report, span=None, chunked=False):
     itl_vs_batch = [{"batch_size": b, "steps": len(g), "itl_mean_ms": mean(g),
                      "itl_p90_ms": mean([(t, p90[t]) for t, _ in g if t in p90])}
                     for b, g in sorted(groups.items())]
+    if topology_guard:
+        itl_vs_batch = []
 
     per_instance = defaultdict(dict)
     for p in report["panels"]:
@@ -321,7 +327,12 @@ def breakdown(report, span=None, chunked=False):
                 per_instance[(p["role"], instance)][p["id"]] = mean(points(series, span=span))
     per_instance = [{"role": r, "instance": i, "means_ms": v}
                     for (r, i), v in sorted(per_instance.items())]
-    return {"ttft_ms": ttft, "ttft_split_ms": split, "itl_ms": m("decode_itl"),
+    if topology_guard:
+        # These panels may combine DP ranks before an instance is attached.
+        # Client throughput and failures below are independently scoped.
+        ttft = None
+        per_instance = []
+    return {"ttft_ms": ttft, "ttft_split_ms": split, "itl_ms": None if topology_guard else m("decode_itl"),
             "itl_vs_batch": itl_vs_batch, "per_instance": per_instance}, verdict
 
 
@@ -437,7 +448,12 @@ def main(argv=None):
         rel, logs = host["trace"], ()
 
     span = means_window(report, records, phase)
-    e2e, verdict = breakdown(report, span, args.chunked_transfer)
+    from hostview.topology import guard_from_recording
+
+    topology_guard = guard_from_recording(recording) or (host or {}).get("topology_guard")
+    e2e, verdict = breakdown(report, span, args.chunked_transfer, topology_guard)
+    if topology_guard:
+        e2e["topology_guard"] = topology_guard
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     pd = roles({p["id"] for p in report["panels"]})[2]
@@ -445,12 +461,12 @@ def main(argv=None):
     if host is not None:
         e2e["failures"]["kv_transfer"] = host_kv_transfer(recording)
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
-           "l2_handoff": l2_handoff(report, span, host and host["l2_target"]),
+           "l2_handoff": {} if topology_guard else l2_handoff(report, span, host and host["l2_target"]),
            "viewers": [{"path": rel, "open_with": "Perfetto UI (https://ui.perfetto.dev)"}]}
     if host is not None:
         out["host"] = host
     if args.anomalies:
-        out["anomalies"] = anomalies(report)
+        out["anomalies"] = [] if topology_guard else anomalies(report)
     text = json.dumps(out, indent=2)
     (args.out / "l1_breakdown.json").write_text(text + "\n")
     print(text)
