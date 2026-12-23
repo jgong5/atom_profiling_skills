@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import json
+import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
-import gzip
-import json
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-import re
 
 MARKERS = {'save': '[OFFLOAD-SAVE-TIMING]', 'put': '[OFFLOAD-NATIVE-PUT-PROF]',
            'native': '[BATCH-PUT-TRACE]'}
@@ -222,8 +224,234 @@ def stats(values):
             'p50_ns': values[math.ceil(len(values) * .5) - 1],
             'p99_ns': values[math.ceil(len(values) * .99) - 1], 'max_ns': values[-1]}
 
+PROFILE_MARKER = '[OFFLOAD-SAVE-PROF]'
+PROFILE_COMPONENTS = {'pack_host_fenced_ns': 'pack_ms', 'put_host_ns': 'put_ms',
+                      'exists_host_ns': 'exists_ms'}
+# Each source field uses %.2f milliseconds, so three fields can over-round by 15 us.
+PROFILE_ROUNDING_NS = 15_000
+PROFILE_SOURCE_LIMIT = 8
 
-def analyze(logs):
+
+def profile_nanoseconds(value, field):
+    try:
+        milliseconds = Decimal(str(value))
+        if (not milliseconds.is_finite() or milliseconds < 0 or
+                milliseconds >= Decimal('9223372036854.775808')):
+            raise ValueError(f'invalid {field}')
+        # Work on the exact decimal digits, independently of Decimal's current
+        # precision and exponent limits. Sub-nanosecond input is invalid.
+        digits = milliseconds.as_tuple().digits
+        power = milliseconds.as_tuple().exponent + 6
+        if not any(digits):
+            return 0
+        if power < 0:
+            if -power >= len(digits) or any(digits[power:]):
+                raise ValueError(f'invalid {field}')
+            digits, power = digits[:power], 0
+        return int(''.join(map(str, digits))) * 10**power
+    except (InvalidOperation, ValueError, OverflowError) as error:
+        raise ValueError(f'{field} must be a finite nonnegative millisecond value') from error
+
+
+def normalize_save_profile(data):
+    row = {key: integer(data.get(key), key, int(key in ('pid', 'save_id')))
+           for key in ('pid', 'save_id', 'rank')}
+    row['dp_rank'] = -1 if data.get('dp_rank') == '-1' else integer(data.get('dp_rank'), 'dp_rank')
+    for key in ('req', 'save_generation', 'status', 'path'):
+        if not isinstance(data.get(key), str) or not data[key] or data[key] == 'unrecorded':
+            raise ValueError(f'missing profile {key}')
+        row[key] = data[key]
+    for field, source in PROFILE_COMPONENTS.items():
+        row[field] = profile_nanoseconds(data.get(source), source)
+    optional = ('store_ms', 'total_ms', 'wall_ms', 'pack_gpu_ms', 'slot_wait_ms')
+    for source in optional:
+        row['reported_' + source.replace('_ms', '_ns')] = (
+            profile_nanoseconds(data[source], source) if source in data else None)
+    for name in ('pack_gpu', 'slot_wait'):
+        value = row[f'reported_{name}_ns']
+        row[f'{name}_interpretation'] = ('unobserved' if value is None else
+                                       'zero_placeholder_for_save_thread' if row['path'] == 'save_thread' and value == 0 else
+                                       'not_aggregated')
+    known = {'pid', 'save_id', 'rank', 'dp_rank', 'req', 'save_generation', 'status', 'path',
+             *PROFILE_COMPONENTS.values(), *optional}
+    row['additional_fields'] = {key: value for key, value in data.items() if key not in known}
+    return row
+
+
+def read_save_profiles(logs):
+    """Bound legacy provenance and fold repeats without retaining their raw bodies."""
+    groups, legacy, errors, blocked = {}, {}, [], set()
+    count = error_count = duplicates = 0
+    for node, path in logs:
+        path = Path(path)
+        opener = gzip.open if path.suffix == '.gz' else open
+        with opener(path, 'rt', errors='replace') as stream:
+            for number, line in enumerate(stream, 1):
+                line = ANSI.sub('', line)
+                if PROFILE_MARKER not in line:
+                    continue
+                count += 1
+                source = {'path': str(path), 'line': number}
+                identities = set()
+                try:
+                    tokens = line.split(PROFILE_MARKER, 1)[1].strip().split()
+                    pairs = [token.split('=', 1) for token in tokens if '=' in token]
+                    # Recover every valid ID candidate before validating the
+                    # rest, so a truncated or duplicate-field observation can
+                    # block an otherwise valid record with the same identity.
+                    ids = {field: {int(value) for key, value in pairs
+                                   if key == field and re.fullmatch(r'[0-9]+', value) and int(value) > 0}
+                           for field in ('pid', 'save_id')}
+                    identities = {(node, pid, sid) for pid in ids['pid'] for sid in ids['save_id']}
+                    if line.count(PROFILE_MARKER) != 1 or any(marker in line for marker in MARKERS.values()):
+                        raise ValueError('interleaved or multiple profile markers')
+                    if len(pairs) != len(tokens):
+                        raise ValueError('invalid profile key-value token')
+                    data = dict(pairs)
+                    if len(data) != len(pairs):
+                        raise ValueError('duplicate profile field')
+                    if data.get('save_id') in UNKNOWN or data.get('pid') in UNKNOWN:
+                        # A cut prefix is not evidence of an old full profile.
+                        # Legacy lines still have the original component and
+                        # path fields, even when correlation IDs are absent.
+                        for field in ('req', 'status', 'path'):
+                            if not data.get(field):
+                                raise ValueError(f'missing legacy profile {field}')
+                        integer(data.get('rank'), 'rank')
+                        for field in PROFILE_COMPONENTS.values():
+                            profile_nanoseconds(data.get(field), field)
+                        key = (node, data.get('pid'))
+                        item = legacy.setdefault(key, {'node': node, 'pid': data.get('pid'),
+                                                       'count': 0, 'sources': []})
+                        item['count'] += 1
+                        if len(item['sources']) < PROFILE_SOURCE_LIMIT:
+                            item['sources'].append(source)
+                        continue
+                    identity = (node, integer(data.get('pid'), 'pid', 1), integer(data.get('save_id'), 'save_id', 1))
+                    row = normalize_save_profile(data)
+                    group = groups.setdefault(identity, {'data': row, 'conflict': False,
+                                                        'count': 0, 'sources': [], 'variants': [],
+                                                        'fingerprints': set()})
+                    group['count'] += 1
+                    if len(group['sources']) < PROFILE_SOURCE_LIMIT:
+                        group['sources'].append(source)
+                    fingerprint = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).digest()
+                    if fingerprint in group['fingerprints']:
+                        duplicates += 1
+                    elif row != group['data']:
+                        group['conflict'] = True
+                        if len(group['variants']) < 3:
+                            group['variants'].append(row)
+                    group['fingerprints'].add(fingerprint)
+                except (ValueError, TypeError, KeyError) as error:
+                    error_count += 1
+                    blocked.update(identities)
+                    if len(errors) < 64:
+                        errors.append({'node': node, **source, 'error': str(error)})
+    diagnostics = {'records_seen': count, 'parse_error_count': error_count, 'parse_errors': errors,
+                   'identical_duplicates': duplicates, 'legacy_unassociated': list(legacy.values()),
+                   'legacy_unassociated_count': sum(row['count'] for row in legacy.values()),
+                   'malformed_identities': [list(key) for key in sorted(blocked)],
+                   'source_examples_per_identity_limit': PROFILE_SOURCE_LIMIT,
+                   'parse_error_examples_limit': 64}
+    return groups, blocked, diagnostics
+
+
+def summarize_profile_services(rows):
+    service = sum(row['service_ns'] for row in rows)
+    components = {field: stats(row[field] for row in rows) for field in PROFILE_COMPONENTS}
+    remainder = sum(row['component_remainder_ns'] for row in rows)
+    return {'count': len(rows), 'service_ns': stats(row['service_ns'] for row in rows),
+            'components': components,
+            'shares_of_service': {field: value['sum_ns'] / service if service else None for field, value in components.items()},
+            'component_remainder_ns': remainder,
+            'component_remainder_distribution_ns': stats(row['component_remainder_ns'] for row in rows),
+            'component_remainder_share_of_service': remainder / service if service else None,
+            'component_rounding_tolerance_ns': PROFILE_ROUNDING_NS * len(rows)}
+
+
+def profile_service_breakdown(logs, saves, service_windows):
+    groups, blocked, diagnostics = read_save_profiles(logs)
+    windows = {} if service_windows is None else dict(service_windows)
+    nodes = {node for node, _ in logs}
+    for node, window in windows.items():
+        if node not in nodes or not isinstance(window, (tuple, list)) or len(window) != 2:
+            raise ValueError('service window must name an input node and two boundaries')
+        lo, hi = (integer(value, 'service window boundary') for value in window)
+        if lo >= hi:
+            raise ValueError('service window start must precede end')
+        windows[node] = (lo, hi)
+    rows, conflicts = [], []
+    for key, group in sorted(groups.items()):
+        node, _pid, _sid = key
+        row = {'node': node, **group['data'], 'sources': group['sources'],
+               'observations': group['count'], 'save_match': 'unobserved', 'issues': [],
+               'included_in_breakdown': False, 'service_ns': None,
+               'component_remainder_ns': None, 'component_rounding_tolerance_ns': PROFILE_ROUNDING_NS}
+        if group['conflict']:
+            row['issues'].append('conflicting_profile_records')
+            conflicts.append({'identity': list(key), 'observations': group['count'],
+                              'distinct_variants': len(group['fingerprints']),
+                              'sources': group['sources'], 'variants': [group['data'], *group['variants']]})
+        if key in blocked:
+            row['issues'].append('malformed_profile_same_identity')
+        save = saves.get(key)
+        if save is not None:
+            same = all(row[field] == save[field] for field in ('req', 'save_generation', 'rank', 'dp_rank'))
+            if save['issues'] or save['completion'] == 'invalid':
+                row['save_match'] = 'invalid_save'
+                row['issues'].append('invalid_save')
+            elif not same or (save['status'] is not None and row['status'] != save['status']):
+                row['save_match'] = 'identity_or_status_mismatch'
+                row['issues'].append('identity_or_status_mismatch')
+            elif save['service_ns'] is None or save['completion'] != 'observed_end':
+                row['save_match'] = 'incomplete_service'
+            else:
+                row['save_match'] = 'matched'
+                row['service_ns'] = save['service_ns']
+                row['component_remainder_ns'] = save['service_ns'] - sum(row[field] for field in PROFILE_COMPONENTS)
+                if row['component_remainder_ns'] < -PROFILE_ROUNDING_NS:
+                    row['issues'].append('components_exceed_service_beyond_rounding')
+                if node in windows:
+                    lo, hi = windows[node]
+                    if not (lo <= save['service_start_mono_ns'] < hi and save['end_mono_ns'] <= hi):
+                        row['issues'].append('outside_complete_service_window')
+        if row['path'] != 'save_thread':
+            row['issues'].append('unsupported_profile_path')
+        row['included_in_breakdown'] = row['save_match'] == 'matched' and not row['issues']
+        rows.append(row)
+    summaries = {}
+    for node, pid in sorted({(row['node'], row['pid']) for row in rows} | {(row['node'], row['pid']) for row in saves.values()}):
+        profiles = [row for row in rows if (row['node'], row['pid']) == (node, pid)]
+        selected = [row for row in profiles if row['included_in_breakdown']]
+        status_summaries = {}
+        for status in sorted({row['status'] for row in selected}):
+            cohort = [row for row in selected if row['status'] == status]
+            status_summaries[status] = summarize_profile_services(cohort)
+        exclusions = Counter(reason for row in profiles if not row['included_in_breakdown']
+                             for reason in (row['issues'] or [row['save_match']]))
+        profile_keys = {(row['node'], row['pid'], row['save_id']) for row in profiles}
+        summaries[(node, pid)] = {'profile_records': len(profiles), 'included_complete_services': len(selected),
+                                 'excluded_profile_records': len(profiles) - len(selected),
+                                 'exclusion_reasons': dict(exclusions),
+                                 'save_records_without_profile': sum(key not in profile_keys for key in saves if key[:2] == (node, pid)),
+                                 'overall': summarize_profile_services(selected), 'by_status': status_summaries,
+                                 'service_window_ns': list(windows[node]) if node in windows else None,
+                                 'window_scope': 'only this breakdown, legacy save/put/queue/native outputs are unchanged',
+                                 'pack_semantics': 'host-fenced pack, includes preparation, submission and completion wait',
+                                 'gpu_and_slot_placeholders_excluded': True}
+    diagnostics.update(conflicts=conflicts, data_quality='issues_present' if diagnostics['parse_error_count'] or conflicts or
+                       any(row['issues'] and row['issues'] != ['outside_complete_service_window'] for row in rows) else 'no_parse_or_correlation_conflict')
+    scope = {'clock_domain': 'CLOCK_MONOTONIC per input node',
+             'windows_ns': {node: list(window) for node, window in windows.items()},
+             'selection': 'complete service_start >= start and service_start < end and end_mono <= end',
+             'affects': 'completed_service_breakdown only, existing summary and records remain unfiltered',
+             'missing_end_is_failure': False}
+    return rows, diagnostics, summaries, scope
+
+
+def analyze(logs, *, service_windows=None):
+    logs = list(logs)
     records, errors = read_logs(logs)
     unique, conflicts, duplicates = {}, {}, {}
     fields = {'save': ('pid', 'save_id', 'phase'), 'put': ('pid', 'put_id'), 'native': ('pid', 'batch_id')}
@@ -412,6 +640,7 @@ def analyze(logs):
             s.update(queue_overlap_worker_ns=worker, queue_overlap_put_ns=put,
                      queue_unattributed_ns=s['queue_ns'] - worker)
 
+    profile_rows, profile_diagnostics, profile_summaries, profile_scope = profile_service_breakdown(logs, saves, service_windows)
     summaries = []
     processes = {(r['node'], r['pid']) for rows in (list(saves.values()), puts, natives) for r in rows}
     for node, pid in sorted(processes):
@@ -426,11 +655,15 @@ def analyze(logs):
                           'python_put_status': dict(Counter(p['result_status'] for p in pp)),
                           'native_match': dict(Counter(p['native_match'] for p in pp)),
                           'matched_native_phases': {f: stats(n['phases'][f]['duration_ns'] if n['phases'][f] else None for n in nn) for f in (*PHASES, 'client', 'start_rpc')}})
+    for summary in summaries:
+        summary['completed_service_breakdown'] = profile_summaries.get((summary['node'], summary['pid']))
     return {'schema_version': 1, 'inputs': [{'node': n, 'path': str(p)} for n, p in logs],
             'clock_domain': 'CLOCK_MONOTONIC per node', 'quantile_method': 'nearest_rank', 'parse_errors': errors,
             'data_quality': 'issues_present' if errors or any(conflicts.values()) or any(s['issues'] for s in saves.values()) or any(p['execution_issues'] for p in puts) else 'no_parse_or_duplicate_conflict',
             'conflicts': conflicts, 'identical_duplicates': duplicates, 'summary': summaries,
             'saves': list(saves.values()), 'puts': puts, 'native': natives,
+            'save_profiles': profile_rows, 'save_profile_diagnostics': profile_diagnostics,
+            'save_profile_scope': profile_scope,
             'limitations': [
                 'Input node labels must identify both host and PID namespace. Use one process lifetime per label and PID. Do not concatenate restarts or boots.',
                 'Native traces are threshold-filtered. An unmatched Python call has no measured native breakdown.',
@@ -450,6 +683,9 @@ def main(argv=None):
     parser.add_argument('--log', action='append', required=True, metavar='NODE=PATH',
                         help='server log from one run, with explicit host/PID-namespace identity, repeatable')
     parser.add_argument('-o', '--output', type=Path)
+    parser.add_argument('--service-window', action='append', default=[], metavar='NODE=START_NS:END_NS',
+                        help='filter only completed_service_breakdown using node monotonic nanoseconds. '
+                             'existing save, put, queue and native outputs remain unfiltered')
     args = parser.parse_args(argv)
     logs = []
     for value in args.log:
@@ -457,7 +693,20 @@ def main(argv=None):
         if not sep or not node or not path:
             parser.error('--log needs NODE=PATH')
         logs.append((node, Path(path)))
-    report = analyze(logs)
+    service_windows = {}
+    for value in args.service_window:
+        node, sep, bounds = value.partition('=')
+        start, colon, end = bounds.partition(':')
+        if not sep or not colon or not node or node in service_windows:
+            parser.error('--service-window needs one NODE=START_NS:END_NS per node')
+        try:
+            service_windows[node] = (integer(start, 'window start'), integer(end, 'window end'))
+        except ValueError as error:
+            parser.error(str(error))
+    try:
+        report = analyze(logs, service_windows=service_windows)
+    except ValueError as error:
+        parser.error(str(error))
     payload = json.dumps(report, indent=2, allow_nan=False) + '\n'
     if args.output:
         args.output.write_text(payload)
