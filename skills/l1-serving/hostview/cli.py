@@ -115,7 +115,7 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "coverage", "metrics-summary")
+MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "coverage", "metrics-summary")
 
 
 def cmd_module(args) -> int:
@@ -397,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
         ("storeput", "Store save latency and put tails (RUN --point P | --window-from E0 --window-to E1)"),
+        ("store-failures", "Save status and segment groups with bounded failure counter deltas (LOG --profile-t0-ns N --output PREFIX)"),
         ("coverage", "Recorded profiling coverage and missing inputs (RUN [--json])"),
         ("metrics-summary", "Raw metric windows with complete target and label identity (RUN --point P [--json])"),
     ):
