@@ -115,7 +115,7 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "coverage", "metrics-summary")
+MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "native-histograms", "coverage", "metrics-summary")
 
 
 def cmd_module(args) -> int:
