@@ -6,6 +6,7 @@
 and the user's fake AIPerf through an ssh stand-in, on a fake sysfs, 'hostview analyze' writing card.md and
 verdict.md, and 'hostview stop' tearing a recording down."""
 
+import ast
 import json
 import os
 import signal
@@ -15,10 +16,10 @@ import threading
 import time
 import tomllib
 from pathlib import Path
-
-import pytest
+from types import SimpleNamespace
 
 import harness_fixture as hf
+import pytest
 from hostview.runsrc import PHASE, SkillRun
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,30 @@ def test_a_derived_node_takes_its_host_s_procfs_and_sysfs(H, env, tmp_path):
     assert "--proc" not in listed and "--sys" not in listed
 
 
+def test_native_client_targets_stay_separate_from_master_and_atom(H, env, tmp_path):
+    from atom_sysprof_metrics import load_targets
+
+    services = [{"name": "store", "kind": "mooncake", "metrics": "http://h:9003/metrics"},
+                *({"name": f"client{rank}", "kind": "mooncake_client", "metrics": f"http://h:{19300 + rank}/metrics"}
+                  for rank in range(2))]
+    d = hf.fast(env["t"], record={"mooncake": True}, services=services,
+                servers=[{"name": "p", "role": "prefill", "url": "http://h:8000"}])
+    spec = H.spec.resolve(H.spec.parse(tomllib.loads(H.spec.dump(d))), "native", tmp_path)
+    driver = H.record.Driver(spec, tmp_path / "native" / "host")
+    driver.create("given", "the harness test")
+    targets = load_targets(driver.targets())
+    assert set(targets) == {"p", "store", "client0", "client1"}
+    assert targets["p"]["kind"] == "atom" and targets["store"]["kind"] == "mooncake"
+    for rank in range(2):
+        assert targets[f"client{rank}"] == {
+            "url": f"http://h:{19300 + rank}/metrics", "kind": "mooncake_client",
+            "node": "local", "host": "local", "role": "mooncake_client"}
+    assert H.spec.parse(tomllib.loads(H.spec.dump(spec)))["services"] == spec["services"]
+    services[1]["kind"] = "mooncake_clinet"
+    with pytest.raises(H.spec.SpecError, match="unsupported metrics kind"):
+        H.spec.parse(tomllib.loads(H.spec.dump(d)))
+
+
 def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
     reached = env["tmp"] / "reached"  # the host's prefix leaves it on any command run there
     d = hf.fast(env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"},
@@ -139,10 +164,13 @@ def hook_env(H, capsys, spans_root: Path, node: str) -> dict:
     return out
 
 
-def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.Thread, list]:
-    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``, started in a thread
-    once the run under ``runs`` waits for it (its log marks taken). Returns the thread and the list its exit code
-    lands in."""
+def users_aiperf(t: dict, port: int, out: Path, runs: Path, *, wait_for_scrapes: bool = False
+                 ) -> tuple[threading.Thread, list]:
+    """Run the user's fake AIPerf once the recorder has taken its log marks.
+
+    C=4 runs for at least two seconds. A decode-analysis test can also wait for
+    three in-window counter scrapes. Return the thread and its exit-code list.
+    """
     rc = []
 
     def go():
@@ -151,13 +179,34 @@ def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.T
             if time.time() > end:
                 return
             time.sleep(0.1)
+        extra = ["--wait-for-scrapes", str(st.parent / "telemetry" / "scrape.jsonl")] if wait_for_scrapes else []
         rc.append(subprocess.run([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
-                                  "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
+                                  "--benchmark-duration", "2", "--output-artifact-dir", str(out), *extra],
                                  capture_output=True, timeout=60, check=False).returncode)
 
     th = threading.Thread(target=go, daemon=True)
     th.start()
     return th, rc
+
+
+@pytest.mark.parametrize(("samples", "ready"), [
+    ([], False),
+    ([(9, 1), (11, 2), (12, 3)], False),
+    ([(11, 1), (12, 2)], False),
+    ([(11, 1), (12, 1), (13, 1)], False),
+    ([(11, 1), (12, 2), (13, 3)], True),
+])
+def test_fake_load_waits_for_in_window_counter_samples(tmp_path, samples, ready):
+    # Exercise the exact helper embedded in the subprocess fixture.
+    fn = next(n for n in ast.parse(hf.AIPERF).body if isinstance(n, ast.FunctionDef) and n.name == "scrapes_ready")
+    path = tmp_path / "scrape.jsonl"
+    rows = [{"t": t, "target": "srv0", "m": {'atom:decode_batch_size_count{dp_rank="0"}': v}}
+            for t, v in samples]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows) + '{"incomplete":')
+    scope = {"json": json, "a": SimpleNamespace(wait_for_scrapes=str(path), scrape_target="srv0"),
+             "p0": 10_000_000_000}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "fake-aiperf", "exec"), scope)  # noqa: S102
+    assert scope["scrapes_ready"]() is ready
 
 
 def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin, monkeypatch):
@@ -172,7 +221,8 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin, monkeypatch):
     s1 = hf.start_server(tree, p1, log1)
     fake = hf.roots(env["tmp"] / "host", s0, s1)
     try:
-        # the decode views need a whole scrape interval inside AIPerf's ~1.95 s window at any scrape phase
+        # The fake workload waits for three increasing counter scrapes. A fixed
+        # two-second phase can end before SCHED_IDLE supplies a full interval.
         d = hf.fast(t, record={"scrape_interval_s": 0.5},
                     hosts=[{"name": "A", "exec": hf.ssh(t, skew_ns=3_000_000), **fake}],
                     nodes=[{"name": "N0", "host": "A", **fake}],
@@ -191,7 +241,7 @@ def test_record_through_ssh_then_analyze(H, env, capsys, tp_bin, monkeypatch):
         assert drafted[f"http://127.0.0.1:{p0}"]["log"] == str(log0)
         assert drafted[f"http://127.0.0.1:{p1}"]["role"] == "standalone"
         adir = env["tmp"] / "aiperf"
-        aiperf, aiperf_rc = users_aiperf(t, p0, adir, runs)
+        aiperf, aiperf_rc = users_aiperf(t, p0, adir, runs, wait_for_scrapes=True)
         rc = H.cli.main(["record", str(runs / "r"), "--spec", str(spec), "--aiperf-dir", str(adir), "--wait-s", "120",
                          "--growth-s", "0.5"])
         out = capsys.readouterr().out

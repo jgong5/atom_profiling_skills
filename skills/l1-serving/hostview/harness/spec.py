@@ -22,6 +22,7 @@ import tomllib
 from pathlib import Path
 
 from atom_sysprof_catalog import default_rates
+from atom_sysprof_metrics import KINDS as SCRAPE_KINDS
 
 SCHEMA = "atom.sysprof.spec/1"
 ROLES = {"prefill": "prefill", "decode": "decode", "standalone": "standalone", "aggregated": "standalone"}
@@ -205,6 +206,10 @@ def _fill(s: dict, problems: list[str]) -> None:
             problems.append(f"[[server]] {r['name']}: url is required")
         if r.get("log") and r.get("log_exec"):
             problems.append(f"[[server]] {r['name']}: log or log_exec, not both")
+    for r in s["services"]:
+        if r.get("metrics") and (r.get("kind") or "atom") not in SCRAPE_KINDS:
+            problems.append(f"[[service]] {r['name']} has unsupported metrics kind {r.get('kind')!r}, "
+                            f"choose one of {', '.join(SCRAPE_KINDS)}")
     if s["router"] is not None:
         r = s["router"]
         r.setdefault("name", "router")

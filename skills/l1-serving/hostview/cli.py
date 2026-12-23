@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 
 from atom_sysprof_catalog import ROLES
+
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
 from hostview.overlay import overlay_problems
@@ -114,13 +115,13 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
+MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "coverage", "metrics-summary")
 
 
 def cmd_module(args) -> int:
     import importlib
 
-    return importlib.import_module(f"hostview.{args.cmd}").main(args.rest)
+    return importlib.import_module(f"hostview.{args.cmd.replace('-', '_')}").main(args.rest)
 
 
 def cmd_export_run(args) -> int:
@@ -345,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in MODULE_CMDS:  # every argument is the module's, --help too
         import importlib
 
-        return importlib.import_module(f"hostview.{argv[0]}").main(argv[1:])
+        return importlib.import_module(f"hostview.{argv[0].replace('-', '_')}").main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m hostview")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("card", help="print the bottleneck card of a trace")
@@ -395,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
+        ("storeput", "Store save latency and put tails (RUN --point P | --window-from E0 --window-to E1)"),
+        ("coverage", "Recorded profiling coverage and missing inputs (RUN [--json])"),
+        ("metrics-summary", "Raw metric windows with complete target and label identity (RUN --point P [--json])"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)

@@ -63,6 +63,9 @@ second or so, possibly a torn last line or record):
   collector.json     self-accounting, rewritten every SNAPSHOT_S, every
                      STOPPING_SNAPSHOT_S while stopping ("stop_epoch" set) and at
                      the end ("status": "running" | "stopped")
+  spans/             external drains copied from their verified file descriptors
+                     at shutdown, before packaging. A failed or interrupted copy
+                     is reported in collector.json's drain_archive and errors.
 """
 
 from __future__ import annotations
@@ -76,6 +79,7 @@ import resource
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -162,24 +166,22 @@ def read_cmdline(pid: int, proc: str) -> str:
     return b" ".join(p for p in raw.split(b"\0") if p).decode(errors="replace").strip()[:256]
 
 
-def read_drain_header(path: str):
+def read_drain_header(fd: int):
     """The last readable header of a drain file's last life: (fixed header tuple, meta dict),
     or None before the writer's first drain round."""
-    with open(path, "rb") as f:
-        fd, st = f.fileno(), {"corrupt": []}
-        lives = drain.scan(fd, os.fstat(fd).st_size, st)
-        if not lives:
-            if st["corrupt"]:
-                raise ValueError(st["corrupt"][0])
-            return None
-        meta, fixed, _ = drain.read_header(fd, lives[-1])
+    st = {"corrupt": []}
+    lives = drain.scan(fd, os.fstat(fd).st_size, st)
+    if not lives:
+        if st["corrupt"]:
+            raise ValueError(st["corrupt"][0])
+        return None
+    meta, fixed, _ = drain.read_header(fd, lives[-1])
     return None if meta is None else (fixed, meta)
 
 
-def holds_file(pid: int, path: str, proc: str) -> bool | None:
+def holds_file(pid: int, path: str, proc: str, want: os.stat_result) -> bool | None:
     """Does pid hold path open (the drainer keeps its fd)? None: /proc/<pid>/fd unreadable."""
     try:
-        want = os.stat(path)
         fds = os.listdir(f"{proc}/{pid}/fd")
     except FileNotFoundError:
         return False
@@ -426,6 +428,8 @@ class Collector:
         self.procs: dict[str, Proc] = {}  # key -> every process seen
         self.active: dict[str, Proc] = {}  # key -> processes still running
         self.by_file: dict[str, str] = {}  # drain file name -> key of its latest writer
+        self.drain_fds: dict[str, int] = {}  # verified external drains, pinned until shutdown
+        self.drain_archive: dict[str, dict] = {}
         self.skipped: dict[str, dict] = {}  # drain file name -> why it is not sampled
         self.awaiting: dict[str, float] = {}  # drain files with no header yet
         self.pending: list[str] = []  # keys waiting for an austin slot
@@ -533,10 +537,24 @@ class Collector:
             self._arm(name, path, pid, life, now, mono)
 
     def _arm(self, name: str, path: str, pid: int, life: int | None, now: float, mono: float) -> None:
+        fd = None
         try:
-            hdr = read_drain_header(path)
+            # Never open a FIFO or follow a candidate symlink. Every identity check
+            # and the eventual copy use this fd, including after the writer exits.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("not a regular drain file")
+            hdr = read_drain_header(fd)
+            self._arm_drain(name, path, fd, st, hdr, pid, life, now, mono)
         except (OSError, ValueError) as e:
-            return self.skip(name, path, f"unreadable drain file: {e}", mono)
+            self.skip(name, path, f"unreadable drain file: {e}", mono)
+        finally:
+            if fd is not None and fd not in self.drain_fds.values():
+                os.close(fd)
+
+    def _arm_drain(self, name: str, path: str, fd: int, st: os.stat_result, hdr,
+                   pid: int, life: int | None, now: float, mono: float) -> None:
         if hdr is None:
             self.awaiting.setdefault(name, now)  # the writer drains ~1 s after arming
             return None
@@ -551,17 +569,76 @@ class Collector:
             return self.skip(name, path, f"pid reused: started at tick {start_ticks}, the writer at {life}", mono)
         if start_ticks * 1e9 / CLK > fixed[7] + 2e9 / CLK:  # boot0 of the last anchor
             return self.skip(name, path, "pid started after the file's last anchor (reused)", mono)
-        held = holds_file(pid, path, self.a.proc)
+        held = holds_file(pid, path, self.a.proc, st)
         if held is not True:  # None: /proc/<pid>/fd unreadable (another pid namespace or user)
             why = "pid does not hold the file open" if held is False else "cannot prove the pid holds the file"
             return self.skip(name, path, why, mono)
         self.awaiting.pop(name, None)
         self.skipped.pop(name, None)
+        source, root = os.path.realpath(path), os.path.realpath(self.out)
+        external = os.path.commonpath((source, root)) != root
+        found = {"drain": os.path.join("spans", name) if external else os.path.relpath(source, root)}
+        if external:
+            found["drain_source"] = source
         try:
-            self.by_file[name] = self._track(pid, fl, meta, now, {"drain": os.path.relpath(path, self.out)})
+            key = self.by_file[name] = self._track(pid, fl, meta, now, found)
         except OSError as e:
             return self.skip(name, path, f"process vanished while opening /proc: {e}", mono)
+        if external:
+            self.drain_fds[key] = fd
+            self.drain_archive[key] = {"status": "pending", "source": source, "drain": found["drain"],
+                                       "device": st.st_dev, "inode": st.st_ino}
         return None
+
+    def archive_drains(self, deadline: float) -> None:
+        """Snapshot only verified external drains under this node's pack subtree.
+
+        Each copy stops at the size sampled from its pinned source fd. A partial
+        copy is never published. Output directory fds and atomic replacement keep
+        symlinks out of the destination, without reopening an external source path.
+        """
+        for key, fd in list(self.drain_fds.items()):
+            item = self.drain_archive[key]
+            name = os.path.basename(item["drain"])
+            tmp = f".{name}.{self.my_pid}.tmp"
+            root_fd = out_fd = None
+            created = False
+            try:
+                root_fd = os.open(self.out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir("spans", dir_fd=root_fd)
+                out_fd = os.open("spans", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                size, pos = os.fstat(fd).st_size, 0
+                dest = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=out_fd)
+                created = True
+                with os.fdopen(dest, "wb") as f:
+                    next_snap = time.monotonic() + STOPPING_SNAPSHOT_S
+                    while pos < size:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("span copy exceeded collector stop timeout")
+                        buf = os.pread(fd, min(1 << 20, size - pos), pos)
+                        if not buf:
+                            raise OSError(f"drain cut short at {pos} of {size} bytes")
+                        f.write(buf)
+                        pos += len(buf)
+                        if time.monotonic() >= next_snap:
+                            self.snapshot()
+                            next_snap = time.monotonic() + STOPPING_SNAPSHOT_S
+                os.replace(tmp, name, src_dir_fd=out_fd, dst_dir_fd=out_fd)
+                created = False
+                item.update(status="saved", bytes=size)
+                self.event("drain_archived", key=key, drain=item["drain"], bytes=size)
+            except OSError as e:
+                item.update(status="failed", error=str(e))
+                self.error(f"span archive failed: {e}", key=key, drain=item["drain"])
+            finally:
+                if created:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp, dir_fd=out_fd)
+                for opened in (out_fd, root_fd, fd):
+                    if opened is not None:
+                        os.close(opened)
+                del self.drain_fds[key]
 
     def discover_titled(self, now: float) -> None:
         """Each live process of --proc titled <--title-prefix>:: (comm or command line, as the node sampler watches),
@@ -738,6 +815,7 @@ class Collector:
             "austin_cpu_s": round(self.austin_cpu_s, 3), "tap_cpu_s": round(self.tap_cpu_s, 3),
             "austin_live_cpu_s": round(sum(d.get("live_cpu_s") or 0 for d in live), 3),
             "sched": self.sched, "spans_dir": self.spans_dir,
+            "drain_archive": self.drain_archive,
             "config": {"rates_hz": self.rates, "max_austin": self.a.max_austin,
                        "austin_args": list(AUSTIN_ARGS), "cpu_period_s": self.a.cpu_period,
                        "cold_every": COLD_EVERY, "hot_idle": HOT_IDLE, "clk_tck": CLK,
@@ -849,6 +927,7 @@ class Collector:
         self.reap_taps(time.time(), time.monotonic())
         for p in list(self.active.values()):
             p.close()
+        self.archive_drains(deadline)
         self.end_epoch = time.time()
         self.event("stopped", reason=self.stop_reason, shutdown_s=round(time.monotonic() - start, 3))
         self.snapshot(final=True)

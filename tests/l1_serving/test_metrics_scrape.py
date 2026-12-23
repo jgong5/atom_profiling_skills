@@ -60,6 +60,27 @@ mesh_router_ttft_seconds_count 3
 atom:unrelated_on_router 1
 """
 MASTER_TEXT = "master_allocated_bytes 1e9\nmaster_put_start_recovery_duration_us_bucket{le=\"10\"} 1\nother 1\n"
+CLIENT_HISTOGRAMS = [
+    ("mooncake_transfer_write_operation_latency", 'op_name="batch_put_from",client_id="c0"'),
+    ("mooncake_transfer_batch_put_latency", 'client_id="c0"'),
+    *(('mooncake_client_rpc_latency', f'rpc_name="{rpc}",client_id="c0"')
+      for rpc in ("BatchPutStart", "BatchPutEnd", "BatchPutRevoke")),
+]
+CLIENT_TEXT = "".join(
+    f'{name}_count{{{labels}}} 3\n{name}_sum{{{labels}}} 750\n'
+    f'{name}_bucket{{{labels},le="250"}} 2\n{name}_bucket{{{labels},le="+Inf"}} 3\n'
+    for name, labels in CLIENT_HISTOGRAMS
+) + '''mooncake_build_info{version="0.3.14",display_version="ffee58f0"} 1
+mooncake_transfer_write_operation_count{op_name="batch_put_from"} 3
+mooncake_transfer_write_operation_bytes{op_name="batch_put_from"} 8192
+mooncake_client_rpc_count{rpc_name="BatchPutStart"} 3
+mooncake_transfer_write_bytes 8192
+mooncake_unused_latency_bucket{le="1"} 1
+mooncake_transfer_write_operation_latency_created 1000
+mooncake_unused_summary{quantile="0.9"} 250
+master_allocated_bytes 1e9
+atom:requests_running 3
+'''
 
 
 def prompt_tokens(n: int) -> int:
@@ -104,10 +125,26 @@ def test_targets_formats_and_refusals():
     assert (t["decode0"]["url"], t["decode0"]["node"], t["decode0"]["host"]) == ("http://10.0.0.2:8000/metrics",
                                                                                  "D0", None)
     assert metrics.load_targets(["store0=http://10.0.0.1:9003/metrics,kind=mooncake"])["store0"]["kind"] == "mooncake"
+    assert metrics.load_targets(["client0=http://10.0.0.1:19300,kind=mooncake_client"])["client0"]["kind"] == "mooncake_client"
     for bad in (["x=http://h:1,kind=prometheus"], ["x=ftp://h/metrics"], ["x y=http://h:1"],
                 ["x=http://h:1", "x=http://h:2"], ["x="]):
         with pytest.raises(ValueError):
             metrics.load_targets(bad)
+
+
+def test_native_client_histograms_preserve_layers_labels_and_microseconds():
+    got = metrics.parse(CLIENT_TEXT, "mooncake_client")
+    for name, labels in CLIENT_HISTOGRAMS:
+        assert got[f"{name}_count{{{labels}}}"] == 3
+        assert got[f"{name}_sum{{{labels}}}"] == 750
+        assert got[f'{name}_bucket{{{labels},le="250"}}'] == 2
+        assert got[f'{name}_bucket{{{labels},le="+Inf"}}'] == 3
+    assert got['mooncake_transfer_write_operation_bytes{op_name="batch_put_from"}'] == 8192
+    assert got['mooncake_build_info{version="0.3.14",display_version="ffee58f0"}'] == 1
+    assert not any(n.startswith(("master_", "atom:")) or n.endswith("_created") or "quantile=" in n for n in got)
+    assert 'mooncake_unused_latency_bucket{le="1"}' not in got
+    assert not any(n.startswith("mooncake_") for n in metrics.parse(CLIENT_TEXT, "mooncake"))
+    assert metrics.KEEP_VERSION == "atom.sysprof.keep/3"
 
 
 @pytest.fixture
@@ -121,7 +158,8 @@ def server():
                 self.send_error(500)
                 return
             pages = {"/metrics": SERVER_TEXT.replace("PROMPT", str(prompt_tokens(n))),
-                     "/router": ROUTER_TEXT, "/master": MASTER_TEXT}
+                     "/router": ROUTER_TEXT, "/master": MASTER_TEXT,
+                     "/client0": CLIENT_TEXT, "/client1": CLIENT_TEXT.replace('client_id="c0"', 'client_id="c1"')}
             body = pages[self.path].encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -143,7 +181,9 @@ def server():
            "router": {"url": base + "/router", "kind": "router", "node": "P"},
            "broken": {"url": base + "/broken", "node": "D0"},
            "down": {"url": f"http://127.0.0.1:{closed}/metrics", "node": "D1"},
-           "store0": {"url": base + "/master", "kind": "mooncake", "node": "P"}}, hits
+           "store0": {"url": base + "/master", "kind": "mooncake", "node": "P"},
+           "client0": {"url": base + "/client0", "kind": "mooncake_client", "node": "P", "host": "A"},
+           "client1": {"url": base + "/client1", "kind": "mooncake_client", "node": "P", "host": "A"}}, hits
     srv.shutdown()
 
 
@@ -202,6 +242,7 @@ def test_scrape_records_errors_and_gzip(tmp_path, server):
         by.setdefault(r["target"], []).append(r)
     assert set(by) == {"prefill", "router", "broken", "down"}  # mooncake is off by default
     assert "/master" not in hits
+    assert "/client0" not in hits and "/client1" not in hits
     rounds = len(by["prefill"])
     assert rounds >= 3 and all(len(v) == rounds for v in by.values())
     for k in range(rounds):  # one round: the targets in order, each stamped with its own fetch
@@ -218,6 +259,7 @@ def test_scrape_records_errors_and_gzip(tmp_path, server):
     assert listed["prefill"] == {"url": targets["prefill"]["url"] + "/metrics", "kind": "atom", "node": "P",
                                  "host": "A", "role": "prefill", "keep": metrics.KEEP_VERSION, "scraped": True}
     assert listed["store0"]["scraped"] is False and "--mooncake" in listed["store0"]["note"]
+    assert listed["client0"]["scraped"] is False and "--mooncake" in listed["client0"]["note"]
 
 
 def test_sigterm_then_restart_with_mooncake_appends_a_member(tmp_path, server):
@@ -232,12 +274,23 @@ def test_sigterm_then_restart_with_mooncake_appends_a_member(tmp_path, server):
     store = [r for r in recs if r["target"] == "store0"]
     assert store and all(r["m"] == {"master_allocated_bytes": 1e9} for r in store)
     assert all(r["target"] != "store0" for r in first)
+    listed = json.loads((tel / "targets.json").read_text())
+    for name in ("client0", "client1"):
+        rows = [r for r in recs if r["target"] == name]
+        expected = metrics.parse(CLIENT_TEXT.replace('client_id="c0"', f'client_id="c{name[-1]}"'), "mooncake_client")
+        assert rows and all(r["m"] == expected for r in rows)
+        assert not any(r["target"] == name for r in first)
+        assert listed[name]["scraped"] is True and listed[name]["keep"] == "atom.sysprof.keep/3"
+        assert listed[name]["host"] == "A" and listed[name]["node"] == "P"
 
 
 def test_refusals(tmp_path):
     rc, err, tel, _ = scraper(tmp_path, {"store0": {"url": "http://127.0.0.1:1/metrics", "kind": "mooncake"}})
     assert rc == 2 and "no target to scrape" in err
     assert json.loads((tel / "targets.json").read_text())["store0"]["scraped"] is False
+    rc, err, tel, _ = scraper(tmp_path, {"client0": {"url": "http://127.0.0.1:1/metrics", "kind": "mooncake_client"}})
+    assert rc == 2 and "no target to scrape" in err
+    assert json.loads((tel / "targets.json").read_text())["client0"]["scraped"] is False
     rc, err, _tel, _ = scraper(tmp_path, {"x": {"url": "http://127.0.0.1:1", "kind": "prometheus"}})
     assert rc == 2 and "kind 'prometheus'" in err
     rc, err, _tel, _ = scraper(tmp_path, {})

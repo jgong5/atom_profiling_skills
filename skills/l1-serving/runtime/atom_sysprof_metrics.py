@@ -5,7 +5,7 @@
 """atom_sysprof_metrics.py: the deployment's /metrics endpoints, one record per target per round, until a stop file or SIGTERM.
 
     python3 -I <skill-dir>/runtime/atom_sysprof_metrics.py --out <run>/telemetry/scrape.jsonl --stop-file <path> \\
-        --target <name>=<url>[,kind=atom|router|mooncake][,node=..][,host=..][,role=..] ... \\
+        --target <name>=<url>[,kind=atom|router|mooncake|mooncake_client][,node=..][,host=..][,role=..] ... \\
         [--interval 10] [--mooncake]
 
 Runs on the load node, SCHED_IDLE + nice 19, HTTP GET only (no proxy), stdlib only, Python >= 3.10. Every
@@ -23,7 +23,10 @@ scraped[, note]}; keep is the keep-list version (KEEP_VERSION), so a reader can 
 build does not export from one the scraper did not keep.
 
 Kinds: atom (a server's url + /metrics), router (the router's --prometheus-port), mooncake (a Mooncake
-master's /metrics, a third-party process of the deployment: off unless --mooncake). Keep-list, from what
+master's /metrics) and mooncake_client (one native Store client's /metrics). Both Mooncake kinds are
+off unless --mooncake. A master endpoint supplies only master metrics. Native client operation, transfer
+and RPC latency histograms come from the client endpoint and retain their microsecond units and labels.
+Keep-list, from what
 sysprof reads: every series of the kind's PREFIXES (counters, gauges, _sum, _count) except histogram
 buckets, summary quantiles and _created; buckets only of BUCKET_FAMILIES (window quantiles). A url with
 no path gets /metrics. A fetch times out after FETCH_TIMEOUT_S.
@@ -51,11 +54,16 @@ if _runtime not in sys.path:
 
 import daemon  # noqa: E402
 
-KEEP_VERSION = "atom.sysprof.keep/2"
-KINDS = ("atom", "router", "mooncake")
-PREFIXES = {"atom": ("atom:", "mesh_"), "router": ("atom:", "mesh_"), "mooncake": ("master_",)}
+KEEP_VERSION = "atom.sysprof.keep/3"
+KINDS = ("atom", "router", "mooncake", "mooncake_client")
+MOONCAKE_KINDS = ("mooncake", "mooncake_client")
+PREFIXES = {"atom": ("atom:", "mesh_"), "router": ("atom:", "mesh_"), "mooncake": ("master_",),
+            "mooncake_client": ("mooncake_",)}
 BUCKET_FAMILIES = ("atom:pd_send_phase_seconds", "atom:pd_kv_transfer_seconds", "atom:request_queue_time_seconds",
-                   "atom:time_to_first_token_seconds", "atom:inter_token_latency_seconds", "mesh_router_ttft_seconds")
+                   "atom:time_to_first_token_seconds", "atom:inter_token_latency_seconds", "mesh_router_ttft_seconds",
+                   "mooncake_transfer_write_operation_latency", "mooncake_transfer_read_operation_latency",
+                   "mooncake_transfer_batch_put_latency", "mooncake_transfer_batch_get_latency",
+                   "mooncake_transfer_put_latency", "mooncake_transfer_get_latency", "mooncake_client_rpc_latency")
 SAMPLE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+-?\d+)?\s*")
 NAME = re.compile(r"[\w.:-]+")
 MAX_BYTES = 64 << 20
@@ -159,12 +167,12 @@ def gzip_into(path: Path) -> str:
 
 
 def run(a: argparse.Namespace, targets: dict[str, dict]) -> int:
-    active = {n: tg for n, tg in targets.items() if tg["kind"] != "mooncake" or a.mooncake}
+    active = {n: tg for n, tg in targets.items() if tg["kind"] not in MOONCAKE_KINDS or a.mooncake}
     listed = {}
     for n, tg in targets.items():
         listed[n] = {**tg, "keep": KEEP_VERSION, "scraped": n in active}
         if n not in active:
-            listed[n]["note"] = "kind mooncake is off by default (--mooncake): a third-party endpoint"
+            listed[n]["note"] = f"kind {tg['kind']} is off by default (--mooncake), a third-party endpoint"
     a.out.parent.mkdir(parents=True, exist_ok=True)
     daemon.write_json(a.out.parent / "targets.json", listed)
     if not active:
@@ -216,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-file", type=Path, required=True, help="stops when this file exists")
     ap.add_argument("--target", action="append", default=[], help="<name>=<url>[,kind=..][,node=..][,host=..][,role=..]")
     ap.add_argument("--interval", type=float, default=10.0, help="s between rounds (default 10)")
-    ap.add_argument("--mooncake", action="store_true", help="scrape targets of kind mooncake (off by default)")
+    ap.add_argument("--mooncake", action="store_true", help="scrape mooncake master and client targets (off by default)")
     a = ap.parse_args(argv)
     if a.interval < 0.1:
         ap.error("--interval must be >= 0.1")
