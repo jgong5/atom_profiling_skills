@@ -8,7 +8,8 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from hostview.prefill_flow_inputs import NS, descriptor, read_logs, read_metrics, read_spans, source_identity
+from hostview.prefill_flow_inputs import (LOAD_TERMINAL_LABELS, NS, descriptor, read_logs,
+                                         read_metrics, read_spans, source_identity)
 from hostview.prefill_sync import synchronization
 from hostview.request_lifecycle import lifecycle
 
@@ -493,7 +494,9 @@ def analyze(logs, *, window_ns=None, log_date=None, log_timezone=None, spans=(),
                   gate_deltas=gate_deltas(samples, window_ns, parse_errors=metric_errors), occupancy=occupancy(processes, workers, window_ns),
                   load_synchronization=synchronization(processes, window_ns),
                   request_lifecycle=lifecycle(processes, window_ns, include_records=include_records),
-                  processes=[{k: v for k, v in p.items() if k not in ('spans', 'notes')} for p in processes],
+                  processes=[dict({k: v for k, v in p.items() if k not in ('spans', 'notes')},
+                      load_terminal_notes=[dict(n, generation=n['b']) for n in p.get('notes', [])
+                                           if n['name'] in LOAD_TERMINAL_LABELS]) for p in processes],
                   coverage=dict(parsed={k: len(v) for k, v in records.items()},
                       missing_log_times={k: sum(r['time_ns'] is None for r in v) for k, v in records.items()},
                       log_parse_errors=len(errors), span_errors=len(span_errors), metric_errors=len(metric_errors),

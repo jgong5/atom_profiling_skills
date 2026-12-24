@@ -24,7 +24,11 @@ SCHEDULE = re.compile(r'Scheduled prefill batch:\s*(\d+) reqs, (\d+) new tokens 
 PROMOTE = re.compile(r'\[OFFLOAD-PROMOTE\]\s+seq=(\S+) loaded_range=(\d+):(\d+) gpu_indexed_tokens=(\d+)')
 MARKERS = ('[OFFLOAD-LOAD-PROF]', '[OFFLOAD-PROMOTE]', 'Scheduled prefill batch:', 'offload worker rank=')
 SPAN_LABELS = {'store.load', 'store.load_done', 'runner.forward', 'rpc.dequeue.wait', 'loop.kv_wait', 'cuda.event_sync'}
-NOTE_LABELS = {'req.arrive', 'req.admit', 'd.first'}
+LOAD_TERMINAL_LABELS = {
+    'state.load_ok', 'state.load_failed', 'load.joint_ok', 'load.joint_failed',
+    'load.engine_ok', 'load.engine_failed',
+}
+NOTE_LABELS = {'req.arrive', 'req.admit', 'd.first', 'load.identity_unsupported'} | LOAD_TERMINAL_LABELS
 
 
 def descriptor(value):
@@ -248,7 +252,7 @@ def read_spans(inputs, decoder=None):
                               source=source, life=stat.get('life'), recorded_host=meta.get('host'),
                               lifetime_source='runtime pid/start_ticks, input digest and lifetime block',
                               recorded_labels=[t['label'] for t in meta.get('targets', []) if t.get('label') and 'fid' in t and 'refused' not in t],
-                              decode_stats=stat, spans=[], notes=[],
+                              decode_stats=stat, spans=[], notes=[], note_diagnostics=[],
                               mono_to_epoch_ns=d['mono_to_epoch'], threads=d['threads'],
                               metadata_errors=meta.get('errors'), arg_faults=meta.get('arg_faults'),
                               threads_overflow=meta.get('threads_overflow'),
@@ -271,7 +275,10 @@ def read_spans(inputs, decoder=None):
                     for i in range(len(d['notes'])):
                         ts, slot, kind, a, b = d['notes'][i]
                         name = d['notes'].name(i)
-                        if name in NOTE_LABELS:
+                        if name == 'load.identity_unsupported':
+                            result['note_diagnostics'].append(dict(name=name, time_ns=ts+offset,
+                                slot=slot, kind=kind, terminal_kind=a, b=b, source_note=i))
+                        elif name in NOTE_LABELS:
                             result['notes'].append(dict(name=name, req=str(a), time_ns=ts+offset,
                                                        slot=slot, kind=kind, a=a, b=b, source_note=i))
                 if stat.get('error'):
