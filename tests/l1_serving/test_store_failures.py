@@ -180,6 +180,104 @@ def test_clock_handles_utc_offset_midnight_and_out_of_order_rows():
     assert stamps == [anchor + 1, anchor - 1, anchor]
 
 
+def stats_record(**changes):
+    fields = dict(rank=0, dp_rank=0, pid=10, puts=1, failures="-")
+    fields.update(changes)
+    return analysis.STORE + " " + " ".join(f"{key}={value}" for key, value in fields.items())
+
+
+def test_same_lf_saves_keep_each_clock_identity_and_completion_window():
+    first = "[atom 00:00:01] " + save(req="first", dp_rank=0, pid=10, put_ms=10)
+    second = "[atom 00:00:04] " + save(req="second", dp_rank=1, pid=11, put_ms=2000)
+    records = list(analysis.stamped_records([first + " " + second + "\n"], 0))
+    assert [(number, stamp) for number, stamp, _ in records] == [(1, 1), (1, 4)]
+    rows, counters, quality = analysis.parse_records(records, 0, 2, "log")
+    assert [(r["req"], r["dp_rank"], r["pid"], r["t"], r["put_ms"], r["line_number"])
+            for r in rows] == [("first", "0", "10", 1, 10, 1)]
+    assert counters == [] and quality["save_rows_outside_window"] == 1
+    rows, _, _ = analysis.parse_records(records, 0, 5, "log")
+    assert [(r["req"], r["dp_rank"], r["pid"], r["put_ms"]) for r in rows] == [
+        ("first", "0", "10", 10), ("second", "1", "11", 2000)]
+
+
+@pytest.mark.parametrize("prefix", ["", "[atom invalid] ", "[atom 25:00:00] ",
+                                    "[atom 00:60:00] ", "[atom 00:00:60] "])
+def test_unstamped_or_bad_clock_fragment_cannot_borrow_later_clock(prefix):
+    line = prefix + save(req="unclocked", pid=77) + " " + "[atom 00:00:02] " + save(req="valid", pid=11)
+    records = list(analysis.stamped_records([line], 0))
+    assert [(r[0], r[1]) for r in records] == [(1, None), (1, 2)]
+    rows, _, quality = analysis.parse_records(records, 0, 3, "log")
+    assert [(r["req"], r["pid"]) for r in rows] == [("valid", "11")]
+    assert quality["missing_or_invalid_clock"] == 1
+
+
+def test_unrelated_atom_fragment_and_bad_later_clock_do_not_supply_fields():
+    line = ("[atom 00:00:01] unrelated pid=999 dp_rank=9 "
+            "[atom 00:00:02] " + save(req="valid", pid=11, dp_rank=1) + " "
+            "[atom invalid] " + save(req="bad", pid=77, dp_rank=7))
+    rows, _, quality = analysis.parse_records(analysis.stamped_records([line], 0), 0, 3, "log")
+    assert [(r["req"], r["pid"], r["dp_rank"], r["t"]) for r in rows] == [("valid", "11", "1", 2)]
+    assert quality["missing_or_invalid_clock"] == 1
+
+
+def test_mixed_save_stats_fragments_preserve_counter_identity_and_deltas():
+    line = " ".join([
+        "[atom 00:00:00] " + stats_record(),
+        "[atom 00:00:00] " + stats_record(dp_rank=1, pid=11, puts=20, failures="put:X(-1)x100"),
+        "[atom 00:00:01] " + save(req="save", dp_rank=2, pid=12),
+        "[atom 00:00:02] " + stats_record(puts=3, failures="put:X(-1)x2"),
+        "[atom 00:00:02] " + stats_record(dp_rank=1, pid=11, puts=24, failures="put:X(-1)x103"),
+    ])
+    rows, counters, quality = analysis.parse_records(analysis.stamped_records([line], 0), 0, 3, "log")
+    assert [(r["req"], r["pid"]) for r in rows] == [("save", "12")]
+    assert len(counters) == 4 and {r["line_number"] for r in counters} == {1}
+    groups = analysis.counter_intervals(counters, 0, 3)
+    assert [(r["dp_rank"], r["pid"], r["covered_interval_s"], r["failure_key_deltas"]) for r in groups] == [
+        ("0", "10", 2, {"put:X(-1)": 2}), ("1", "11", 2, {"put:X(-1)": 3})]
+    assert not quality.get("ambiguous_record_fragments", 0)
+
+
+@pytest.mark.parametrize("line", [
+    "[atom 00:00:01] " + save() + " [atom 00:00:04] " + save(req="second"),
+    "[atom 00:00:01] unrelated [atom 00:00:04] " + save(req="second"),
+    "[atom 00:00:01] " + save() + " " + stats_record(),
+    stats_record() + " " + save(),
+    stats_record() + " " + stats_record(puts=2),
+])
+def test_direct_parser_rejects_ambiguous_fragments(line):
+    rows, counters, quality = analysis.parse_records([(1, 1, line)], 0, 5, "log")
+    assert rows == [] and counters == []
+    assert quality["ambiguous_record_fragments"] == 1
+
+
+def test_timestamped_prefix_fields_cannot_supply_missing_record_identity():
+    line = "[atom 00:00:01] pid=999 dp_rank=9 " + save()
+    rows, _, _ = analysis.parse_records(analysis.stamped_records([line], 0), 0, 2, "log")
+    assert rows[0]["pid"] == rows[0]["dp_rank"] == "unrecorded"
+
+
+@pytest.mark.parametrize("missing", ["rank", "req", "status"])
+def test_prefix_cannot_supply_required_save_fields(missing):
+    line = "[atom 00:00:01] rank=999 req=prefix status=ok " + save(**{missing: None})
+    rows, _, quality = analysis.parse_records(analysis.stamped_records([line], 0), 0, 2, "log")
+    assert rows == [] and quality["invalid_save_rows"] == 1
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_file_reader_keeps_physical_lf_numbers_across_cr_and_atom_fragments(tmp_path, compressed):
+    import gzip
+
+    path = tmp_path / ("worker.log.gz" if compressed else "worker.log")
+    content = ("progress\r" + "[atom 00:00:01] " + save(req="a", pid=10) + "\r"
+               "[atom 00:00:02] " + save(req="b", pid=11) + "\n"
+               "[atom 00:00:03] " + save(req="c", pid=12) + "\n").encode()
+    path.write_bytes(gzip.compress(content) if compressed else content)
+    result = analysis.analyze(path, 0, 0, 4)
+    examples = [e for g in result["save_summary_by_instance_status_segment"] for e in g["top_put_examples"]]
+    assert sorted((r["req"], r["t"], r["line_number"]) for r in examples) == [
+        ("a", 1, 1), ("b", 2, 1), ("c", 3, 2)]
+
+
 @pytest.mark.parametrize("start,end", [(0, 0), (1, 0), (math.nan, 1), (0, math.inf)])
 def test_invalid_window(start, end):
     with pytest.raises(ValueError):

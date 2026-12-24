@@ -24,6 +24,7 @@ from hostview import storeput as base
 SAVE = base.MARK
 STORE = "[OFFLOAD-STORE-STATS]"
 CLOCK = re.compile(r"\[atom (\d\d):(\d\d):(\d\d)\]")
+ATOM_START = re.compile(r"\[atom\b")
 FAILURE = re.compile(r"([\w]+:[\w]+\(-?\d+\))x(\d+)")
 IDENTITY = ("dp_rank", "rank", "pid")
 GUARDS = (
@@ -52,24 +53,32 @@ def stamped_records(lines, anchor_epoch_s, utc_offset_s=0):
 
     Each timestamp is resolved independently, preserving out-of-order records.
     Captures further than 12 hours from the anchor need a date-bearing format.
+    Multiple ATOM records can share one physical LF line. Each fragment keeps
+    that line number and uses only its own clock. Unstamped prefixes and
+    malformed clock fragments never borrow a later fragment's timestamp.
     """
     local_anchor = anchor_epoch_s + utc_offset_s
     midnight = math.floor(local_anchor / 86400) * 86400
     for number, line in enumerate(lines, 1):
         if SAVE not in line and STORE not in line:
             continue
-        match = CLOCK.search(line)
-        if match is None:
-            yield number, None, line.rstrip("\n")
-            continue
-        hour, minute, second = map(int, match.groups())
-        if hour > 23 or minute > 59 or second > 59:
-            yield number, None, line.rstrip("\n")
-            continue
-        nominal = midnight + hour * 3600 + minute * 60 + second
-        nearest = min((nominal - 86400, nominal, nominal + 86400),
-                      key=lambda value: abs(value - local_anchor))
-        yield number, nearest - utc_offset_s, line.rstrip("\n")
+        starts = sorted({0, *(match.start() for match in ATOM_START.finditer(line))})
+        for start, end in zip(starts, starts[1:] + [len(line)]):
+            fragment = line[start:end].rstrip("\n")
+            if SAVE not in fragment and STORE not in fragment:
+                continue
+            match = CLOCK.match(fragment)
+            if match is None:
+                yield number, None, fragment
+                continue
+            hour, minute, second = map(int, match.groups())
+            if hour > 23 or minute > 59 or second > 59:
+                yield number, None, fragment
+                continue
+            nominal = midnight + hour * 3600 + minute * 60 + second
+            nearest = min((nominal - 86400, nominal, nominal + 86400),
+                          key=lambda value: abs(value - local_anchor))
+            yield number, nearest - utc_offset_s, fragment
 
 
 def parse_failure_map(value):
@@ -92,10 +101,19 @@ def parse_records(records, t0, t1, stream_id):
     quality = Counter()
     seen_saves = set()
     for line_number, stamp, line in records:
+        marker_count = line.count(SAVE) + line.count(STORE)
+        if not marker_count:
+            continue
+        # Direct callers can bypass stamped_records. One supplied timestamp
+        # cannot safely timestamp several records or identify their fields.
+        if marker_count != 1 or len(ATOM_START.findall(line)) > 1:
+            quality["ambiguous_record_fragments"] += 1
+            continue
         if stamp is None or not math.isfinite(stamp):
             quality["missing_or_invalid_clock"] += 1
             continue
-        raw = dict(base.KV.findall(line))
+        marker = SAVE if SAVE in line else STORE
+        raw = dict(base.KV.findall(line.split(marker, 1)[1]))
         identity = {name: raw.get(name, MISSING) for name in IDENTITY}
         if SAVE in line:
             if not t0 <= stamp < t1:
@@ -330,6 +348,8 @@ def analyze(path, anchor_epoch_s, start_s=480, end_s=900, utc_offset_s=0,
         "native_attribution": {"status": "not measured",
             "reason": "save completion totals have no native phase or batch ID correlation"},
         "measurement_notes": [
+            "ATOM fragments are timestamped independently. Multiple fragments can share one physical LF line number.",
+            "Unstamped or malformed-clock fragments are excluded. Ambiguous unsplit records are rejected and counted.",
             "SAVE-PROF selection uses completion log timestamps in [start, end).",
             "Each latency sample is one rank-save operation. put_ms can sum multiple calls.",
             "segments are reported pack/put segments. windows are not put calls.",
