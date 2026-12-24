@@ -111,8 +111,8 @@ class Where:
             raise AgentError(f"{self.label}: {e}") from None
 
     def pack(self, subtrees: list[str], dest: Path, timeout: float = 7200.0) -> dict:
-        """<run_dir>/<subtree>... behind the prefix, unpacked into ``dest`` (regular files only)."""
-        p = subprocess.Popen(self.argv("pack", *subtrees), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        """Compress <run_dir>/<subtree>... at the source and unpack into ``dest`` (regular files only)."""
+        p = subprocess.Popen(self.argv("pack", "--gzip", *subtrees), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         late = _Deadline(p, timeout)
         errs = []  # stderr is read alongside stdout: either pipe filling up while the other is read cannot stall it
         reader = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
@@ -121,7 +121,7 @@ class Where:
             with tarfile.open(fileobj=p.stdout, mode="r|*") as tf:
                 tf.extractall(dest, filter="data")
             p.stdout.read()  # the end padding after the archive: the agent blocks writing it until it is read
-        except tarfile.TarError as e:
+        except (tarfile.TarError, EOFError, OSError) as e:
             p.kill()
             p.wait()
             reader.join()
