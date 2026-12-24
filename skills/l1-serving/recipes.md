@@ -165,7 +165,7 @@ refused, so a typo never runs as a default. The recording keeps a copy as
 |---|---|
 | `[run]` | `analyze` (`off`; `after`: the recorder runs `$HV analyze` once packed, before L1 has written the report-data), `spans_root` (where `$HV env` pointed the hook, absolute), `shared_fs` (`true`; `false` installs the runtime on each place and packs the results back), `python` (`python3`) |
 | `[gate]` | `confirm` (`ask`; `given` needs `authority`, the task text that authorised the recording) |
-| `[record]` | `roles` (`""`: every catalog role; else `ATOM_SYSPROF_ROLES`), `austin` (`""`: no stacks; else the austin binary's path inside the server's namespace), `rates` (each hooked role's `rate` in `runtime/atom_sysprof_catalog.py: ROLES`, Hz), `scrape` (`true`), `scrape_interval_s` (10; at most half the profiling phase), `mooncake` (`false`: a Mooncake master's `/metrics`, a third-party endpoint, is scraped only when true), `node_telemetry` (`host`; `container`: the same data from inside, KFD process attribution lost; `off`), `gpuclk` (`true`), `tail_s` (30: the collectors run this long past the phase), `cut` (`auto`: the middle 120 s of the window in detail; `full`; `A:B`), `title_prefix` (`ATOM`, ATOM's `ATOM_PROCESS_NAME_PREFIX`), `watch` (`""`: an extra node-sampler regex) |
+| `[record]` | `roles` (intended hook roles recorded in the manifest, with `""` meaning all roles. Set `ATOM_SYSPROF_ROLES` when starting the server to apply a filter), `austin` (`""`: no stacks; else the austin binary's path inside the server's namespace), `rates` (each hooked role's `rate` in `runtime/atom_sysprof_catalog.py: ROLES`, Hz), `scrape` (`true`), `scrape_interval_s` (10; at most half the profiling phase), `mooncake` (`false`, Mooncake master and client endpoints are scraped only when true), `node_telemetry` (`host`; `container`: the same data from inside, KFD process attribution lost; `off`), `gpuclk` (`true`), `tail_s` (30: the collectors run this long past the phase), `cut` (`auto`: the middle 120 s of the window in detail; `full`; `A:B`), `title_prefix` (`ATOM`, ATOM's `ATOM_PROCESS_NAME_PREFIX`), `watch` (`""`: an extra node-sampler regex) |
 | `[load]` | `node` (where AIPerf runs and the scraper with it: the router's node, else the first server's), `url` (the URL AIPerf loads, recorded: the router's, else the only server's), `aiperf` (`["aiperf"]`, recorded), `duration_s` (1200: the phase's length, for the disk check), `poll_s` (5: how often AIPerf's log is read) |
 | `[[host]]` | `name`, `exec` (`[]` = this host), `python`, `run_dir` (where the host keeps its recordings, as it sees them), `sysfs`, `procfs` |
 | `[[node]]` | one pid namespace = one collector: `name`, `host`, `exec` (appended to the host's), `python`, `run_dir`, `sysfs`, `procfs` |
@@ -191,6 +191,75 @@ process on a recorded host with its command line: a pool is a master
 joined to its process by `--metrics_port`, its owners the clients whose
 `--master_server_address` names the master's `--rpc_port`, its planned
 size their `--global_segment_size`. A missing piece reads as V3's status.
+
+### Native Store client metrics
+
+A client endpoint must be listed separately for each worker that makes Store
+calls. Keep `[record] mooncake = true` and add the client's existing HTTP
+endpoint as a `mooncake_client` service. The master service remains `mooncake`.
+
+```toml
+[[service]]
+name = "P-store-client-dp0-tp0"
+node = "P"
+kind = "mooncake_client"
+metrics = "http://10.0.0.1:19300/metrics"
+
+[[service]]
+name = "P-store-client-dp1-tp0"
+node = "P"
+kind = "mooncake_client"
+metrics = "http://10.0.0.1:19301/metrics"
+```
+
+This example has two DP workers with PP=1 and TP=1. Choose unused ports for
+the deployment. ATOM's optional `mooncake_store.client_metrics_port_base` in
+the Store connector's extra configuration enables these endpoints. A
+worker's port is `base + (dp_rank * pp_size + pp_rank) * tp_size + tp_rank`.
+Use separate ranges for separate servers on the same host. Omitting this
+setting preserves the existing setup call and opens no client endpoint.
+Scheduler lookup clients keep HTTP disabled, so their Store calls are outside
+this worker-only capture. A decode using only the P/D connector has no Store
+worker endpoint to list.
+
+The native Mooncake C++ setup accepts `enable_client_http_server=True` and
+`client_http_port=<port>`. `MOONCAKE_ENABLE_CLIENT_HTTP_SERVER` and
+`MOONCAKE_CLIENT_HTTP_PORT` are read by Mooncake's Python configuration
+loader, so setting them alone does not change ATOM's direct setup call.
+`MC_STORE_CLIENT_METRIC=1` enables native metrics. Setting
+`MC_STORE_CLIENT_METRIC_INTERVAL=0` disables periodic summary logging while
+keeping the HTTP metrics available. These options require a Mooncake build
+with the native client HTTP API. The recorder only observes endpoints the
+deployment already opened.
+
+Verify each `/metrics` URL after startup. A build with version metrics emits
+`mooncake_build_info`, which also records the native library version. The
+native HTTP listener can fail to bind while client setup continues, so a
+successful ATOM startup alone does not establish metrics availability.
+Operation and RPC label series appear after calls reach those paths.
+
+The `atom.sysprof.keep/3` scraper preserves native counters and the count,
+sum and buckets of the following latency families, retaining all labels and
+the original microsecond units.
+
+| Family | Measurement |
+|---|---|
+| `mooncake_transfer_write_operation_latency{op_name="batch_put_from"}` | The complete client operation, including failed operations |
+| `mooncake_transfer_batch_put_latency` | The native batch-put transfer portion |
+| `mooncake_client_rpc_latency{rpc_name="BatchPutStart"}` | The client-side start RPC |
+| `mooncake_client_rpc_latency{rpc_name="BatchPutEnd"}` | The client-side completion RPC |
+| `mooncake_client_rpc_latency{rpc_name="BatchPutRevoke"}` | The client-side revoke RPC |
+
+The operation latency observation runs whenever the native client exists.
+Its byte counter counts successful-return payload, while the latency
+histogram also includes failed operations. It has no success-only label.
+
+Read-operation and native get/put latency buckets are also retained. Counts
+and bytes remain available under `mooncake_transfer_*` and
+`mooncake_client_*`. `targets.json` records each target's kind, keep version,
+node and host. A missing client endpoint or an older keep version cannot
+establish a zero duration. Master metrics alone cannot provide these client
+measurements, and the operation, transfer and RPC durations overlap.
 
 **P/D over three hosts** (a producer in a container on host A, two decodes
 on B and C, the router on A):
@@ -299,6 +368,24 @@ export ATOM_SYSPROF_SPANS=1 ATOM_SYSPROF_SPANS_DIR=<dir>/<node>   # stable acros
 # in a container: -v <dir>:<dir> -v <run-root>:<run-root> --cap-add SYS_PTRACE
 # recording stops only by relaunching without these: drains have no size cap and no runtime off switch
 ```
+
+When the hook drains outside the recorded node directory, the collector keeps
+an open descriptor for each verified writer's regular file. At normal stop
+(including SIGTERM), it copies those files into `host/nodes/<node>/spans`
+before the recorder packages the run. `procs.jsonl` names the portable copy.
+Each copy ends at the source size observed when copying begins, so later
+appends remain in the server's original file. Symlink candidates and symlink
+destination directories are refused. Replacing the original path cannot
+redirect a copy to another file.
+
+The copy shares the collector's stop timeout. Deadline, I/O and short-read
+failures are recorded in `collector.json` under `drain_archive` and `errors`.
+An incomplete copy is removed. A collector killed with SIGKILL before copying
+can leave external spans unavailable in the packaged run. For a run that
+needs its spans present throughout collection, point the hook directly at
+that node's `host/nodes/<node>/spans` within the remote run directory.
+Files already inside the node directory are packaged without this copy.
+Check the decoded span count and recorded errors after transfer.
 
 The hook (`runtime/sitecustomize.py`) is read once, at interpreter start;
 every process of the server inherits it through spawn. A process arms the
@@ -458,7 +545,53 @@ $HV compare <A> <B> [--stage-ref ref.json --decode-ref ref.json]    # traces or 
 $HV capacity <trace> [--run <run_dir>/host] [--json out.json] [--md out.md] [--hop-us X]
 $HV sessions <trace> [<trace B>] [--records profile_export.jsonl] [--json]
 $HV storeload <run_dir>/host --point profiling [--skip-s S] [--json]
+$HV storeput <run_dir>/host --point profiling [--skip-s S] [--json]
+$HV coverage <run_dir>/host [--json]
+$HV metrics-summary <run_dir>/host --point profiling [--skip-s S] [--json]
 ```
+
+For DEP deployments, use [metrics-summary](metrics-summary.md) to preserve
+each target and the complete metric labels. That guide identifies the older
+PP-oriented calculations that combine DP ranks or compare different rank
+populations, and explains how to select a strict benchmark window.
+
+### Store save analysis and input coverage
+
+`storeput` reads `OFFLOAD-SAVE-PROF` completion records for the selected
+window. Use `--window-from <epoch> --window-to <epoch>` for an absolute
+window, or `--point profiling --skip-s 480` to omit the phase's first 480
+seconds. The recorded phase can include request draining beyond the nominal
+benchmark duration. For a strict `[480, 900)` comparison, compute both
+absolute endpoints from the profiling start and pass them explicitly.
+Results preserve the DP rank, Store rank, PID
+and save path. Older logs without DP identity retain an explicit
+`unrecorded` label. Successful and failed put durations are summarized
+separately, with counts and time contributions above 100 ms and 1000 ms.
+
+For `save_thread`, `wall_ms - total_ms` measures the interval from submission
+to the start of the timed method body. It includes executor delay, host
+scheduling, GIL waits and method-entry stream setup. It cannot identify
+which component caused the delay. The behind-forward path's `slot_wait_ms`
+ends at the last piece enqueue and includes work beyond waiting for a slot.
+These host durations do not measure GPU occupancy or link utilization.
+
+Native client histogram summaries keep the operation, transfer and RPC
+families separate for each target and label set. They sum count and duration
+deltas only across monotonic intervals whose endpoints are both inside the
+window. Output durations are milliseconds for the microsecond histograms
+in Mooncake `ffee58f0`. Rejected intervals, scrape failures and covered time
+are included in the output. A failed fetch can be bridged by the next
+sample, and a counter reset followed by sufficient growth can remain
+undetected. Different families can cover different calls and overlapping
+phases, so their averages and percentiles cannot be subtracted to attribute
+a save's latency. Per-batch phase correlation remains unmeasured.
+
+`coverage` checks the archived files themselves. It reports complete Austin
+samples and readable span records, including missing, corrupt, empty and
+header-only inputs. Configuring Austin or starting its process does not
+establish sample coverage. A missing external drain path in a historical
+archive establishes that the local archive lacks that input. It does not
+establish whether the original server wrote spans during the run.
 
 `--cut A:B` (seconds after the window start, repeatable) keeps those parts
 in detail (spans, samples, thread CPU) and the whole window as per-second

@@ -107,6 +107,8 @@ ap.add_argument("--slice-duration", type=float)
 ap.add_argument("--output-artifact-dir", required=True)
 ap.add_argument("--warmup-request-count", type=int, default=2)
 ap.add_argument("--model", default="fake-model")
+ap.add_argument("--wait-for-scrapes")
+ap.add_argument("--scrape-target", default="srv0")
 a, _ = ap.parse_known_args()
 C = a.concurrency
 out = a.output_artifact_dir
@@ -156,7 +158,34 @@ log(f"Phase warmup (warmup) complete | completed={a.warmup_request_count:,}, can
 p0 = time.time_ns()
 log("Phase profiling (profiling) started | target: duration")
 end, i = time.time() + a.benchmark_duration, 0
-while time.time() < end:
+
+
+def scrapes_ready():
+    if not a.wait_for_scrapes:
+        return True
+    try:
+        with open(a.wait_for_scrapes) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return False
+    values = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:  # the scraper may still be writing its last row
+            continue
+        value = (row.get("m") or {}).get('atom:decode_batch_size_count{dp_rank="0"}')
+        if row.get("target") == a.scrape_target and row.get("t", 0) > p0 / 1e9 and value is not None:
+            if not values or value > values[-1]:
+                values.append(value)
+    # Three counter samples yield two rates and a complete rate interval inside
+    # the profiling window, even when SCHED_IDLE delays the metrics process.
+    return len(values) >= 3
+
+
+while time.time() < end or not scrapes_ready():
+    if time.time_ns() - p0 > max(a.benchmark_duration + 30, 30) * 1e9:
+        raise RuntimeError("timed out waiting for three increasing in-window metric scrapes")
     request("profiling", i)
     i += 1
     time.sleep(0.05)

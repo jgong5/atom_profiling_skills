@@ -358,7 +358,29 @@ def read_findings(path) -> dict:
     """
     block = findings_block(path)
     problems = []
-    _check(block, REQUIRED[block["layer"]], "", problems)
+    required = REQUIRED[block["layer"]]
+    e2e = block.get("e2e")
+    guard = e2e.get("topology_guard") if block["layer"] == "l1" and isinstance(e2e, dict) else None
+    if guard and not isinstance(guard, dict):
+        problems.append("e2e.topology_guard: expected an object")
+    elif guard:
+        _check(guard, {"status": {"not judged"}, "reason": str, "affected_servers": list},
+               "e2e.topology_guard", problems)
+        required = {**required,
+                    "forward_verdict": {"verdict": {"not judged"}, "itl_forward_share": type(None),
+                                        "ttft_forward_share": type(None), "ttft_queue_share": type(None),
+                                        "reason": str},
+                    "l2_handoff": dict}
+        if block.get("l2_handoff"):
+            problems.append("l2_handoff: must be empty for a guarded topology")
+        if block.get("anomalies"):
+            problems.append("anomalies: must be empty for a guarded topology")
+        split = e2e.get("ttft_split_ms")
+        if isinstance(split, dict) and any(value is not None for value in split.values()):
+            problems.append("e2e.ttft_split_ms: must have null values for a guarded topology")
+        if not guard.get("reason") or not guard.get("affected_servers"):
+            problems.append("e2e.topology_guard: requires a reason and affected server evidence")
+    _check(block, required, "", problems)
     for key, spec in OPTIONAL.get(block["layer"], {}).items():
         if key in block:
             _check(block[key], spec, key, problems)

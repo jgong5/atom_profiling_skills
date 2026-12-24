@@ -613,6 +613,12 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
            aux_us: list[float] | None = None, clone_us: float = 0.0, keep_rows: bool = False) -> dict:
     """The capacity ledger of the trace's point as a dict (see the module docstring); ``run_dir`` defaults to the trace's
     own (atom.contract). A part whose inputs are missing carries {"measured": False, "why": ...}."""
+    from hostview.topology import guard_from_trace
+
+    guard = guard_from_trace(tp)
+    if guard:
+        return {"version": LEDGER_VERSION, "run": run_dir, "point": None,
+                "skipped": guard["reason"], "topology_guard": guard}
     tp.query("INCLUDE PERFETTO MODULE atom.capacity")
     run, point = _contract(tp)
     run = run_dir or run

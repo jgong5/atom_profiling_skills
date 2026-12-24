@@ -325,7 +325,7 @@ class Driver:
         return r
 
     def targets(self) -> list[str]:
-        """The scraper's targets: each server's url + /metrics, the router's metrics URL, mooncake services."""
+        """Scrape each server, router, and explicitly listed master or client endpoint."""
         out = []
         for s in self.m["servers"]:
             if s.get("metrics"):
@@ -934,6 +934,8 @@ def fill(s: dict, found: dict[str, dict], unnamed: dict[str, dict]) -> tuple[lis
 
 def plan(s: dict) -> dict:
     """What `hostview record` will do: processes, intrusions, installs."""
+    from atom_sysprof_metrics import MOONCAKE_KINDS
+
     ld, rec = s["load"], s["record"]
     bare = [n["name"] for n in s["nodes"] if n["name"] not in {x["node"] for x in s["servers"]}]
     more = (f"; also each server{'' if s['router'] else ' and router'} the pre-check finds on node "
@@ -944,7 +946,12 @@ def plan(s: dict) -> dict:
         procs += [f"node sampler on {w} (runtime/atom_sysprof_node.py, 1 s, nice 19)" for w in where]
     if rec["scrape"]:
         n = len(s["servers"]) + bool(s["router"] and s["router"].get("metrics"))
-        procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every {rec['scrape_interval_s']:g} s{more}")
+        services = [x for x in s["services"] if x.get("metrics")]
+        disabled = sum(x["kind"] in MOONCAKE_KINDS and not rec["mooncake"] for x in services)
+        n += len(services) - disabled
+        note = f" ({disabled} Mooncake targets disabled by record.mooncake=false)" if disabled else ""
+        procs.append(f"/metrics scraper on node {ld['node']}: {n} targets every "
+                     f"{rec['scrape_interval_s']:g} s{note}{more}")
     austin = f"SCHED_IDLE; austin {'at ' + rec['austin'] if rec['austin'] else 'off'}"
     procs += [f"collector on node {n} ({austin})" for n in sorted({x["node"] for x in s["servers"]})]
     procs += [f"collector on node {n} once the pre-check finds a server there ({austin})" for n in bare]

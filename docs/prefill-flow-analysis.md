@@ -1,0 +1,255 @@
+# Prefill computation and supply analysis
+
+These offline commands help investigate a producer that has queued requests but
+does not reach a measured reference rate. They read existing recordings and
+files. They do not acquire GPUs, start services, change a scheduler, or enable
+profiling. Model names, operator versions, GPU group size, shapes and measurement
+windows come from the inputs.
+
+Use Python 3.12 for these offline commands. Run the examples from the repository
+root with the host view on the module path.
+
+```bash
+export PYTHONPATH="$PWD/skills/l1-serving${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+## Start with a whole-model reference
+
+Measure the existing complete prefill model with Store and remote KV transfer
+isolated. Preserve the producer lifecycle and auxiliary model work used by the
+deployment. Record new tokens and elapsed time, the operator stack and topology,
+the context and batch shapes, supply conditions, errors and source evidence.
+Representative fixed shapes are measured scenarios with limited coverage.
+
+Compare production using the tokens actually computed after cache reuse. Keep
+full prompt tokens, cached tokens, scheduled tokens and executed tokens distinct.
+Do not infer operator-only capacity from production forward event duration. Those
+events may include communication and contention. The existing `capacity` command
+continues to expose its conditional service model. It does not replace this
+whole-model measurement.
+
+`python3.12 -m hostview prefill-reference` compares explicit observations with one or
+more measured references. An input reference has this structure.
+
+```json
+{
+  "kind": "whole_prefill_model",
+  "name": "representative fixed-context run",
+  "semantics": "executed_new_prefill_tokens",
+  "model": "the measured model revision",
+  "operator_stack": "the recorded ATOM and operator revisions and configuration",
+  "gpu_count": 2,
+  "topology": {"dp": 2, "tp": 1, "pp": 1},
+  "new_tokens": 200000,
+  "elapsed_s": 2.0,
+  "workload": {
+    "context_tokens": 32768,
+    "batch_new_tokens": [4096, 8192],
+    "supply": "regular, Store isolated"
+  },
+  "source": {
+    "path": "reference-measurement.json",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}
+```
+
+These values illustrate the schema and are not performance claims. Optional
+`topology`, `hardware`, `precision` and `producer_semantics` metadata can describe additional
+comparability conditions. A conflicting value recorded on both sides suppresses
+the ratio. Different workload conditions remain visible with a warning. The
+ratio can exceed one when the reference does not cover the production workload.
+
+A production observation uses the same fields with `kind` set to
+`production_prefill`. Supported token semantics are
+`executed_new_prefill_tokens` and `scheduled_new_prefill_tokens`. A comparison
+between those two populations reports their difference explicitly.
+
+```bash
+python3.12 -m hostview prefill-reference \
+  --observation production.json \
+  --reference reference.json \
+  --output reference-comparison.json \
+  --markdown reference-comparison.md
+```
+
+The JSON preserves the measurement provenance, errors, identity mismatches,
+actual/reference ratio and absolute gap. It never classifies the whole gap as
+recoverable Store overhead. Missing data produces an unavailable comparison,
+and a valid zero-token observation remains zero. A zero-token reference cannot
+establish a comparison. Existing output files are preserved.
+
+## Read production computation from saved counters
+
+The existing metrics command preserves target and complete label identity,
+rejects counter resets and missing intervals, and records exact covered
+intervals. Select the intended producer target and expected disjoint DP ranks.
+Do not add an aggregate counter to its labelled components.
+
+```bash
+python3.12 -m hostview metrics-summary RUN \
+  --window-from START_EPOCH_SECONDS --window-to END_EPOCH_SECONDS \
+  --metric atom:prefill_batch_tokens_sum --json > producer-metrics.json
+
+python3.12 -m hostview prefill-reference \
+  --metrics-summary producer-metrics.json \
+  --context production-context.json --target prefill \
+  --reference reference.json --output metrics-reference-comparison.json
+```
+
+The context JSON supplies `model`, `operator_stack`, `gpu_count`, `workload` and
+`dp_ranks`, for example `[0, 1]`. Each requested rank must have one unambiguous
+complete-label series. Their accepted interval boundaries must match. A known
+unlabelled target aggregate can instead be selected explicitly with
+`counter_scope` set to `target_aggregate`. Additional labels are retained in the
+evidence. The command does not substitute full prompt tokens when computation
+counters are missing.
+
+Covered counter intervals may be discontinuous and differ from the requested
+window or the client's request population. Their duration is reported without
+rounding it to the nominal experiment duration. A production metrics source is
+hashed automatically. Counter semantics still depend on the ATOM version that
+emitted them and should be checked against that source.
+
+An optional `--client-score score.json` keeps a separate performance target. That
+file records `value`, `target`, `metric`, `unit`, `population`, `window` and
+`source`. The tool reports the remaining change in that score without translating
+the prefill ratio through a hit rate or a different request cohort.
+
+## Follow KV loading through ready admission
+
+`python3.12 -m hostview prefill-flow` correlates existing LOAD records, scheduler
+ready markers, first prefill schedules, native host spans and saved gate metrics.
+Its inputs retain node and process identity. A merged DP log can be attributed
+using request notes in the matching span files. A process restart or ambiguous
+request identity is reported, never silently joined across lifetimes.
+
+Logs with only time-of-day stamps need an explicit recording date and timezone
+for absolute timing. One-second timestamps produce interval bounds rather than
+invented subsecond dispatch times. Missing dates, missing span records and
+unattributable schedules remain visible in coverage results. The command can
+still report the parts supported by its available inputs.
+
+For a run with several input files, save a manifest like the following. The
+paths and 60-second window are illustrative and must be replaced with the
+recording's paths and epoch nanoseconds.
+
+```json
+{
+  "logs": [
+    {"node": "producer-0", "instance": "run-A", "path": "/recording/server.log"}
+  ],
+  "spans": [
+    {"node": "producer-0", "instance": "run-A", "path": "/recording/worker.bin"},
+    {"node": "producer-0", "instance": "run-A", "path": "/recording/engine.bin"}
+  ],
+  "metrics": [
+    {"node": "producer-0", "instance": "run-A", "path": "/recording/scrape.jsonl.gz"}
+  ],
+  "window_ns": [1767225600000000000, 1767225660000000000],
+  "log_date": "2026-01-01",
+  "log_timezone": "UTC"
+}
+```
+
+```bash
+python3.12 -m hostview prefill-flow --manifest flow-inputs.json \
+  --output flow.json --markdown flow.md
+```
+
+The flow report has its own schema. It is not accepted as a
+`prefill-reference --observation` file. Use the metrics-summary comparison path
+above, or construct a documented `production_prefill` observation from counts
+whose coverage and token semantics have been verified.
+
+Use one span descriptor per relevant engine and worker process. The optional
+`instance` separates deployments that share a node name. A known `dp_rank` may
+be supplied on a span descriptor. Recorded process lifetimes still determine
+whether requests can be joined. For a quick log-only inspection, use
+`--log producer-0=/recording/server.log` with `--log-date` and
+`--log-timezone`. Missing spans and metrics remain explicit in that report.
+
+Metrics recordings may contain scrapes of remote targets. Their descriptor's
+`node` names the recording source. The saved target and recorded node remain
+separate fields, and the analyzer does not infer an execution host from the
+recording location.
+
+Worker counts are read from startup declarations when available. Optional
+`worker_counts` entries can supply `node`, `dp_rank` and `workers`, with `pid`
+or `process_instance` when necessary to disambiguate. Without a worker count,
+the analyzer still reports observed active-thread intervals and their union.
+It leaves the occupancy denominator unknown.
+
+Log descriptors can record `sampling`, `complete_capture` and `coverage_ns`
+when those facts are independently established. A matching file digest proves
+the identity of the input. It does not prove full sampling or complete capture.
+Unknown coverage permits observed counts and timing evidence, while keeping a
+whole-window computation rate unavailable.
+
+The analysis separates these observations.
+
+| Observation | What it establishes | Interpretation boundary |
+|---|---|---|
+| LOAD service and GET duration | Time recorded inside the loader call | Includes host and completion waits |
+| LOAD terminal to ready marker | Completion publication interval | Marker precision and process identity apply |
+| Ready marker to first schedule | Post-load admission delay bounds | Does not establish the unique scheduler gate |
+| Worker interval union and overlap | Concurrent host calls, with observed worker count | Does not measure DMA or GPU utilization |
+| DP-labelled gate deltas | Constraints hit by that engine in the sampled interval | Cannot assign every delta to an individual request |
+| Scheduled new-token counts | Dispatch composition and supply over its selected window | Can differ from executed-token counters |
+
+Gate time can overlap other gates and normal model computation. Do not add it to
+LOAD service time or report it as GPU idle time. A batch below its configured
+token limit can be constrained by cost balance, chunk alignment, checkpoint
+rules, queue eligibility or supply. The unused nominal token count alone does
+not identify wasted compute capacity.
+
+## Iterate with evidence
+
+Before a change, save the reference, prediction, fixed configuration and readings
+that would support or contradict its mechanism. Afterward, compare computation
+rate, LOAD/GET service, post-ready delays, gate counters, batch composition,
+errors and the separate client score over explicit populations and windows.
+
+An improved GET duration with unchanged computation supply calls for further
+scheduler and rank-balance analysis. A better client score can also reflect a
+different request mix or reuse rate. Neither pattern is automatically attributed
+to the code change. Keep unresolved causes in the report and use the next
+measurement to distinguish them.
+
+Use the same analysis for another model by supplying its own measured complete
+prefill reference and checking the new-token counter definition at its recorded
+operator revision. Keep a model revision and operator configuration in
+`model` and `operator_stack`. Preserve the GPU group, DP/TP/PP/EP topology, hardware, precision,
+auxiliary work and workload metadata. A reference for a different model or
+operator stack cannot establish the new deployment's comparison.
+
+`prefill-reference` accepts the documented measurement schema. `prefill-flow`
+currently reads ATOM log, span and metric formats. An additional serving runtime
+needs an input adapter with verified counter and event semantics.
+
+Each experiment report should retain the following quantities and evidence.
+
+| Item | Required meaning |
+|---|---|
+| Reference | Measured complete prefill new tokens/s for the recorded shapes and GPU group |
+| Prediction | Expected rate or client score and range saved before the run, with its mechanism and source |
+| Production | Actual new-token count over its accepted counter intervals or fully covered schedule window |
+| Difference | Production/reference, the absolute difference and the prediction error in matching units |
+| Client score | Separate request population, input/output composition, GPU denominator and target |
+| Explanation | Measured time, occupied resources and data volume that support each proposed limitation |
+| Unresolved causes | Missing measurements, confounders and an observation that could refute each hypothesis |
+
+Mark direct measurements as M, quantities derived from them as D, and estimates
+as E. Queueing with a low production/reference ratio motivates supply and
+scheduling investigation. The ratio alone does not identify a cause. A cause
+needs independent support, such as a source-level mechanism and a matching
+measurement or a controlled change. Do not fill an unexplained difference with
+a residual labelled as Store overhead.
+
+The commands compute supported observations and comparisons. The experiment's
+prediction and causal assessment remain explicit analyst inputs. JSON preserves
+the detailed evidence and missing-data states. Markdown gives a concise summary.
+
+This workflow does not require a new kernel profile for every optimization.
+Missing causal evidence should be named precisely so a later measurement can
+target that question with its collection cost recorded.

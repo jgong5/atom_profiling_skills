@@ -192,6 +192,39 @@ def test_read_findings_returns_the_last_block(tmp_path, layer):
     assert read_findings(_write(tmp_path, earlier, GOOD[layer])) == GOOD[layer]
 
 
+def _guarded_l1():
+    block = copy.deepcopy(GOOD["l1"])
+    block["e2e"]["topology_guard"] = {"status": "not judged", "reason": "DP unsupported",
+                                       "affected_servers": [{"server": "p", "data_parallel_size": 2}]}
+    block["e2e"]["ttft_split_ms"] = {key: None for key in block["e2e"]["ttft_split_ms"]}
+    block["forward_verdict"] = {"verdict": "not judged", "itl_forward_share": None,
+                                "ttft_forward_share": None, "ttft_queue_share": None,
+                                "reason": "DP unsupported"}
+    block["l2_handoff"] = {}
+    block["anomalies"] = []
+    return block
+
+
+def test_read_guarded_l1_findings(tmp_path):
+    block = _guarded_l1()
+    assert read_findings(_write(tmp_path, block)) == block
+
+
+@pytest.mark.parametrize("change,message", [
+    (lambda b: b["e2e"].pop("topology_guard"), "forward_verdict.verdict"),
+    (lambda b: b["e2e"]["topology_guard"].update(affected_servers=[]), "requires a reason"),
+    (lambda b: b["l2_handoff"].update(role="prefill"), "l2_handoff: must be empty"),
+    (lambda b: b["forward_verdict"].update(itl_forward_share=1.4), "forward_verdict.itl_forward_share"),
+    (lambda b: b["e2e"]["ttft_split_ms"].update(prefill_forward=1.4), "ttft_split_ms: must have null"),
+    (lambda b: b["e2e"].update(ttft_split_ms=[1.4]), "ttft_split_ms: expected an object"),
+])
+def test_guarded_findings_reject_derived_or_unexplained_values(tmp_path, change, message):
+    block = _guarded_l1()
+    change(block)
+    with pytest.raises(ValueError, match=message):
+        read_findings(_write(tmp_path, block))
+
+
 def _broken(layer, edit):
     block = copy.deepcopy(GOOD[layer])
     edit(block)

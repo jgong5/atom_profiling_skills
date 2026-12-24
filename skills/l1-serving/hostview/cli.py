@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 
 from atom_sysprof_catalog import ROLES
+
 from hostview.harness import spec as specmod
 from hostview.harness.transport import RUNTIME, AgentError, Where
 from hostview.overlay import overlay_problems
@@ -51,6 +52,9 @@ def cmd_card(args) -> int:
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.card")
         rows = _rows(tp, "SELECT * FROM atom_card ORDER BY ord, section = 'finding'")  # findings after a tie
+        from hostview.topology import guard_from_trace, guarded_card_rows
+
+        rows = guarded_card_rows(rows, guard_from_trace(tp))
     finally:
         tp.close()
     if args.json:
@@ -71,6 +75,11 @@ def cmd_card(args) -> int:
 def cmd_query(args) -> int:
     tp = _tp(args.trace)
     try:
+        from hostview.topology import guard_from_trace
+
+        guard = guard_from_trace(tp)
+        if guard:
+            print("Warning. " + guard["reason"] + " Raw SQL output remains unmodified.", file=sys.stderr)
         for m in args.include:
             tp.query(f"INCLUDE PERFETTO MODULE {m}")
         rows = _rows(tp, args.sql)
@@ -114,13 +123,13 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
+MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "native-histograms", "save-timing", "coverage", "metrics-summary", "prefill-flow", "prefill-reference")
 
 
 def cmd_module(args) -> int:
     import importlib
 
-    return importlib.import_module(f"hostview.{args.cmd}").main(args.rest)
+    return importlib.import_module(f"hostview.{args.cmd.replace('-', '_')}").main(args.rest)
 
 
 def cmd_export_run(args) -> int:
@@ -345,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in MODULE_CMDS:  # every argument is the module's, --help too
         import importlib
 
-        return importlib.import_module(f"hostview.{argv[0]}").main(argv[1:])
+        return importlib.import_module(f"hostview.{argv[0].replace('-', '_')}").main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m hostview")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("card", help="print the bottleneck card of a trace")
@@ -395,6 +404,12 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
+        ("storeput", "Store save latency and put tails (RUN --point P | --window-from E0 --window-to E1)"),
+        ("store-failures", "Save status and segment groups with bounded failure counter deltas (LOG --profile-t0-ns N --output PREFIX)"),
+        ("coverage", "Recorded profiling coverage and missing inputs (RUN [--json])"),
+        ("metrics-summary", "Raw metric windows with complete target and label identity (RUN --point P [--json])"),
+        ("prefill-flow", "Offline LOAD, ready and first-schedule evidence with process identity and timing bounds"),
+        ("prefill-reference", "Actual new prefill tokens against a measured whole-model reference, with explicit comparability"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)

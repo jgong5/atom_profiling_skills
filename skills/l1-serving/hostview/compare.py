@@ -127,6 +127,13 @@ def load(path: str, label: str, refs: dict | None = None, verdict: Path | None =
     run = Run(path=path, label=label)
     tp = _tp(path)
     try:
+        from hostview.topology import guard_from_trace
+
+        guard = guard_from_trace(tp)
+        if guard:
+            run.norm["topology_guard"] = guard
+            run.notes.append(guard["reason"])
+            return run
         tp.query("INCLUDE PERFETTO MODULE atom.metrics")
         for r in _rows(tp, "SELECT * FROM atom_metrics"):
             run.add(Metric(**{k: r[k] for k in Metric.__dataclass_fields__}))
@@ -1461,6 +1468,19 @@ def main_compare(args) -> int:
         print(f"compare: reference not readable ({e})", flush=True)
         return 2
     runs = [load(t, lab, refs=refs, verdict=v) for t, v, lab in sources]
+    guarded = [{"label": r.label, "trace": r.path, "topology_guard": r.norm["topology_guard"]}
+               for r in runs if r.norm.get("topology_guard")]
+    if guarded:
+        result = {"status": "not judged", "runs": guarded, "rows": [], "attribution": None,
+                  "reason": "Automatic comparison includes a topology unsupported by the PP-derived reports. "
+                            "Compare independently scoped client results and complete-label metrics."}
+        if args.json:
+            print(json.dumps(result, indent=1))
+        else:
+            print("# Automatic comparison is not judged\n\n" + result["reason"])
+            for row in guarded:
+                print("\n- " + row["label"] + "\n  " + row["topology_guard"]["reason"])
+        return 0
     if len(runs) == 2:
         rows = diff(runs[0], runs[1], args.min_rel)
         if args.json:

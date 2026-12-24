@@ -50,6 +50,8 @@ _KV = re.compile(r"(\w+)=(\S+)")
 # line field -> (row key, type); fields an engine does not log stay absent
 _FIELDS = {
     "rank": ("rank", int),
+    "dp_rank": ("dp_rank", int),
+    "pid": ("pid", int),
     "req": ("req", str),
     "status": ("status", str),
     "windows": ("windows", int),
@@ -86,13 +88,22 @@ def point_window(run: Path, point: str) -> tuple[float, float]:
 
 def parse_loads(pairs, t0: float, t1: float) -> dict:
     """The rows of the (epoch, line) pairs' load lines in [t0, t1], and the load workers per rank."""
-    rows, workers, world = [], {}, None
+    rows, workers, worker_rows, world = [], {}, [], None
     fmap = fields()
     for t, line in pairs:
         if MARK not in line:
             w = _WORKERS.search(line)
             if w:
                 workers[int(w.group(1))], world = int(w.group(3)), int(w.group(2))
+                worker = {"rank": int(w.group(1)), "world": world, "threads": int(w.group(3))}
+                raw = dict(_KV.findall(line))
+                for name in ("dp_rank", "pid"):
+                    try:
+                        if name in raw:
+                            worker[name] = int(raw[name])
+                    except ValueError:
+                        pass
+                worker_rows.append(worker)
             continue
         if not t0 <= t <= t1:
             continue
@@ -105,7 +116,28 @@ def parse_loads(pairs, t0: float, t1: float) -> dict:
             continue  # a torn line
         if {"rank", "req", "status", "total"} <= r.keys():
             rows.append(r)
-    return {"rows": rows, "workers": workers, "world": world}
+    return {"rows": rows, "workers": workers, "world": world, "worker_rows": worker_rows}
+
+
+def _worker_key(row):
+    """Preserve legacy rank keys and identify every explicitly labelled process."""
+    if "dp_rank" not in row and "pid" not in row:
+        return row["rank"]
+    return f"dp{row.get('dp_rank', 'unknown')}.rank{row['rank']}.pid{row.get('pid', 'unknown')}"
+
+
+def _identity_problem(rows, worker_rows, identified):
+    if identified:
+        if any(r.get("dp_rank", -1) < 0 or r.get("pid", 0) <= 0 for r in rows):
+            return "mixed or incomplete DP/process identity in the load records"
+        processes = defaultdict(set)
+        for row in rows:
+            processes[(row["dp_rank"], row["rank"])].add(row["pid"])
+        if any(len(pids) > 1 for pids in processes.values()):
+            return "a DP/rank has multiple process IDs with no request-generation identity"
+    elif len({r["rank"] for r in worker_rows}) < len(worker_rows):
+        return "multiple worker announcements share an unqualified rank with no DP/process identity"
+    return None
 
 
 def _q(v: list[float], p: float) -> float | None:
@@ -131,7 +163,7 @@ def _mean(v) -> float | None:
 def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
     """Per rank-load, per rank and per request numbers (see the module doc); threads = load
     threads per rank (default: what the worker logged)."""
-    rows = data["rows"]
+    rows = [dict(r) for r in data["rows"]]
     if not rows:
         return {
             "status": "not measured",
@@ -143,7 +175,11 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
         return {"status": "not measured", "status_counts": dict(status), "reason": "no successful load in the window"}
     # the dispatch stamp: absent from an engine that does not stamp loads, -1 off this host's clock
     sp = [r for r in st if r.get("d2g", -1.0) >= 0]
-    wk = set(data["workers"].values())
+    identified = any("dp_rank" in r or "pid" in r for r in rows)
+    worker_rows = data.get("worker_rows", [])
+    identity_problem = _identity_problem(rows, worker_rows, identified)
+    supplied_threads = threads
+    wk = {w["threads"] for w in worker_rows} if identified else set(data["workers"].values())
     threads = threads or (wk.pop() if len(wk) == 1 else None)
     sw = any("slot_wait" in r for r in st)  # not logged: its time stays in other
     miss = sorted({k for r in st for k in _SPLIT if k not in r})  # before the defaults below fill them
@@ -162,6 +198,9 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
         "window_s": window_s,
         "rank_loads": len(st),
         "status_counts": dict(status),
+        "identity_status": "ambiguous" if identity_problem else "identified" if identified else "legacy",
+        "identity_reason": identity_problem or ("DP and process identity recorded" if identified else
+                            "legacy rank-only records retain historical grouping, DP identity is unavailable"),
         "load_threads_per_rank": threads,
         "staged_window_share": 1 - sum(r["inplace"] for r in st) / win if win else None,
         "per_load_ms": {
@@ -194,8 +233,13 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
     }
     # load threads: busy share and its split by the logged fields
     per_rank, tot = {}, Counter()
-    for rk in sorted({r["rank"] for r in st}):
-        v = [r for r in st if r["rank"] == rk]
+    for rk in sorted({_worker_key(r) for r in st}, key=str):
+        v = [r for r in st if _worker_key(r) == rk]
+        matching_threads = {w["threads"] for w in worker_rows if _worker_key(w) == rk}
+        if identified:
+            rank_threads = supplied_threads or (next(iter(matching_threads)) if len(matching_threads) == 1 else None)
+        else:
+            rank_threads = None if identity_problem else threads
         busy = sum(r["total"] for r in v)
         part = Counter()
         for r in v:
@@ -214,7 +258,9 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
             "get_ms": _mean(r["get"] for r in v) if split else None,
             "unpack_ms": _mean(r["unpack"] for r in v) if split else None,
             "total_ms": busy / len(v),
-            "thread_busy": busy / 1000 / window_s / threads if threads else None,
+            "thread_busy": busy / 1000 / window_s / rank_threads if rank_threads else None,
+            "load_threads": rank_threads,
+            "dp_rank": v[0].get("dp_rank"), "rank": v[0]["rank"], "pid": v[0].get("pid"),
             "busy_split": {k: x / busy for k, x in part.items()} if busy and split else {},
             "staged_window_share": (
                 1 - sum(r["inplace"] for r in v) / rw if rw else None
@@ -223,20 +269,44 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
     out["per_rank"] = per_rank
     s = sum(tot.values())
     out["thread_busy_split"] = {k: x / s for k, x in tot.items()} if s and split else {}
-    # per request: every rank logged it
+    # A request's quorum belongs to one DP replica. Process identity keeps
+    # separate workers' busy time separate and detects unlabelled restarts.
     by = defaultdict(list)
     for r in sp:
-        by[r["req"]].append(r)
+        by[(r.get("dp_rank"), r["req"])].append(r)
     nrank = data["world"] or len(per_rank)
     if not sp:
         out["request"] = {"status": "not measured",
                           "reason": "the load lines carry no dispatch stamp (no d2g field in the overlay's map, or -1)"}
         return out
-    reqs = [v for v in by.values() if len({r["rank"] for r in v}) == nrank]
+    if identity_problem:
+        out["request"] = {"status": "not measured", "reason": identity_problem}
+        return out
+    worlds = {}
+    if identified:
+        for dp in {r["dp_rank"] for r in sp}:
+            candidates = {w["world"] for w in worker_rows if w.get("dp_rank") == dp}
+            if len(candidates) != 1:
+                out["request"] = {"status": "not measured", "reason":
+                                  f"DP {dp} has no unambiguous logged worker world"}
+                return out
+            worlds[dp] = candidates.pop()
+    else:
+        worlds[None] = nrank
+    # Repeated successful load lines can be retries or reused request IDs.
+    # They have no attempt/generation key, so taking their maximum invents a
+    # request. Leave aggregate load statistics available and expose the gap.
+    if any(len({r["rank"] for r in v}) != len(v) for v in by.values()):
+        out["request"] = {"status": "not measured", "reason":
+                          "duplicate DP/request/rank load records have no attempt or generation identity"}
+        return out
+    reqs = [v for (dp, _), v in by.items()
+            if ({r["rank"] for r in v} == set(range(worlds[dp])) if identified else len(v) == nrank)]
     if not reqs:
         out["request"] = {
             "status": "not measured",
-            "reason": f"no request has a load line from all {nrank} ranks",
+            "reason": (f"no request has a load line from all {nrank} ranks" if not identified else
+                       "no request has all worker ranks within the same DP replica"),
         }
         return out
     crit = [max(v, key=lambda r: r["E"]) for v in reqs]
@@ -245,7 +315,8 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
         "status": "measured",
         "n": len(reqs),
         "of": len(by),
-        "ranks": nrank,
+        "ranks": nrank if not identified else {str(dp): n for dp, n in worlds.items()},
+        "per_dp_requests": dict(Counter(str(v[0].get("dp_rank", "legacy")) for v in reqs)),
         "per_s": len(reqs) / window_s,
         "L_ms": _stat([c["E"] for c in crit]),
         "L_upper_ms": _stat([max(r["d2g"] + r["total"] for r in v) for v in reqs]),
@@ -256,7 +327,7 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
         },
         "critical_rank_share": {
             rk: n / len(crit)
-            for rk, n in sorted(Counter(c["rank"] for c in crit).items())
+            for rk, n in sorted(Counter(_worker_key(c) for c in crit).items(), key=lambda x: str(x[0]))
         },
         "fastest_rank_W_ms": _stat([min(r["W"] for r in v) for v in reqs]),
         "critical_load_staged": sum(c["staged"] for c in crit) / len(crit),
@@ -271,6 +342,9 @@ def summary_args(s: dict) -> dict[str, float | int | str]:
         a["reason"] = s["reason"]
     if s.get("split_status"):
         a["split_status"] = s["split_status"]
+    for name in ("identity_status", "identity_reason"):
+        if name in s:
+            a[name] = s[name]
     if s["status"] != "measured":
         return a
 
@@ -350,6 +424,8 @@ def render(s: dict) -> str:
     if s["status"] != "measured":
         return f"Store load: not measured ({s['reason']})"
     o, L = [], s.get("request", {})
+    if s.get("identity_reason"):
+        o.append(s["identity_reason"])
     sw = s["staged_window_share"]
     o.append(
         f"Store load (server.log), {s['window_s']:.0f} s, {s['rank_loads']:,} rank-loads, "
