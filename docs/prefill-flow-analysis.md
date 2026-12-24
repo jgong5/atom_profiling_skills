@@ -118,6 +118,44 @@ the prefill ratio through a hit rate or a different request cohort.
 
 ## Follow KV loading through ready admission
 
+### Interpret longer completion waits
+
+When GET becomes faster and unpack synchronization becomes longer, compare the
+whole LOAD call and the work overlapping the wait. A completion event on a
+forward stream can wait for previously submitted model work. A longer host span
+alone cannot establish a slower unpack operator or a throughput bottleneck.
+
+The flow report includes `load_synchronization` when the saved recording has
+`cuda.event_sync` spans. It associates a synchronization call with one complete
+LOAD call in the same process lifetime and thread, using containment and call
+depth. Flagged spans and shared overflow-thread slots remain excluded and
+counted. All LOADs in an overlapping same-thread group are conservatively
+excluded, including nested calls. The
+recorder configuration and runtime are unchanged by this offline analysis.
+
+The report retains both the sum across calls and the union of their intervals
+inside the exact analysis window. It intersects that union with recorded
+same-process `runner.forward` calls. Summed waits can exceed the window when
+threads overlap. Neither the sum nor the union measures lost GPU time. A forward
+call contains host work, submissions, communication and waits. Its overlap also
+does not establish that the next batch has enough ready requests.
+
+For complete LOAD calls inside the window that recorded thread CPU time, let
+`W` be the call's wall duration, `C` its thread CPU duration and `S` the union of
+its observed synchronization subintervals. CPU time inside those subintervals is
+bounded below by `max(0, C - (W - S))` and above by `min(C, S)`. The JSON reports
+the contributing call count and the exclusions. Missing CPU measurements remain
+unavailable. These bounds describe observed calls and may include runtime
+polling, profiler work and GIL reacquisition.
+
+Keep this evidence separate from a whole-model reference comparison. Real
+batches can differ in token count, context distribution, auxiliary output work
+and rank balance. Compare those distributions before attributing every remaining
+reference gap to loading. A scheduler cost estimate or a rank token ratio does
+not replace a whole-model measurement or prove padding waste. Request readiness
+and eligibility need their own evidence before changing admission or completion
+semantics.
+
 `python3.12 -m hostview prefill-flow` correlates existing LOAD records, scheduler
 ready markers, first prefill schedules, native host spans and saved gate metrics.
 Its inputs retain node and process identity. A merged DP log can be attributed

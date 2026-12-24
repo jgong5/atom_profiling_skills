@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from hostview.prefill_flow_inputs import NS, descriptor, read_logs, read_metrics, read_spans, source_identity
+from hostview.prefill_sync import synchronization
 
 SCHEMA = 'atom.sysprof.prefill-flow/1'
 LIMITATIONS = [
@@ -484,9 +485,11 @@ def analyze(logs, *, window_ns=None, log_date=None, log_timezone=None, spans=(),
     result = dict(schema_version=SCHEMA, window_ns=window_ns, analysis_source=source_identity(__file__),
                   analysis_dependencies=[source_identity(Path(__file__).with_name('prefill_flow_inputs.py')),
                                          source_identity(Path(__file__).with_name('metrics_summary.py')),
+                                         source_identity(Path(__file__).with_name('prefill_sync.py')),
                                          source_identity(Path(__file__).resolve().parents[1]/'runtime'/'atom_sysprof_spans.py')], inputs=dict(logs=sources, metrics=metric_sources),
                   load_summary=summary, schedule_accounting=schedule_accounting(records['schedule'], sources, window_ns),
                   gate_deltas=gate_deltas(samples, window_ns, parse_errors=metric_errors), occupancy=occupancy(processes, workers, window_ns),
+                  load_synchronization=synchronization(processes, window_ns),
                   processes=[{k: v for k, v in p.items() if k not in ('spans', 'notes')} for p in processes],
                   coverage=dict(parsed={k: len(v) for k, v in records.items()},
                       missing_log_times={k: sum(r['time_ns'] is None for r in v) for k, v in records.items()},
@@ -536,6 +539,23 @@ def markdown(report):
         lines.append('| '+' | '.join(map(cell, values))+' |')
     if not report['occupancy'].get('processes'):
         lines.append('| not measured | not measured | not measured | not measured (None) | not measured (None) | not measured (None) | not measured (None) | not measured |')
+    sync = report.get('load_synchronization', {})
+    lines += ['', '## Synchronization inside LOAD calls', '',
+              'Same-process host overlap is an observation. GPU occupancy and effects on later batch supply remain unmeasured.', '',
+              '| Recording node | DP | PID | Sync sum s | Sync union s | With host forward s | CPU lower s | CPU upper s |',
+              '|---|---|---|---|---|---|---|---|']
+    for row in sync.get('processes', []):
+        lines.append('| '+' | '.join(cell(row.get(k)) for k in (
+            'node', 'dp_rank', 'pid', 'sync_sum_seconds', 'sync_union_seconds', 'sync_with_host_forward_seconds',
+            'cpu_inside_observed_sync_lower_seconds', 'cpu_inside_observed_sync_upper_seconds'))+' |')
+    for row in sync.get('processes', []):
+        lines += ['', f"Process {cell(row.get('process_instance'))} has synchronization status {cell(row.get('status'))}. "
+                  f"Window capture coverage is {cell(row.get('capture_covers_window'))}. "
+                  f"Forward overlap observation incomplete is {cell(row.get('forward_overlap_observation_incomplete'))}. "
+                  f"Excluded counts are {cell(row.get('excluded'))}."]
+    if not sync.get('processes'):
+        lines += ['', 'Nested synchronization was not measured.']
+    lines += ['', *['- '+s for s in sync.get('limitations', [])]]
     schedule = report['schedule_accounting']
     lines += ['', '## Scheduled new prefill tokens', '',
               f"Observed passes {schedule['passes']} and scheduled new tokens {schedule['new_tokens']}.",
