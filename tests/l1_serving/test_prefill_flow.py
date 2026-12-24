@@ -444,7 +444,7 @@ def test_analysis_source_fingerprints_the_executed_reader():
     assert report['analysis_source']['path'].endswith('prefill_flow.py')
     assert len(report['analysis_source']['sha256']) == 64
     names = {item['path'].rsplit('/', 1)[-1] for item in report['analysis_dependencies']}
-    assert names == {'prefill_flow_inputs.py', 'metrics_summary.py', 'atom_sysprof_spans.py'}
+    assert names == {'prefill_flow_inputs.py', 'metrics_summary.py', 'atom_sysprof_spans.py', 'prefill_sync.py'}
 
 
 @pytest.mark.parametrize('legacy_log', [False, True])

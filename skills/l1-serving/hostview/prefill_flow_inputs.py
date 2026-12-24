@@ -23,7 +23,7 @@ SCHEDULE = re.compile(r'Scheduled prefill batch:\s*(\d+) reqs, (\d+) new tokens 
                       r'\(done: (\[[^\]]*\]), new: (\[[^\]]*\])\), req_ids: (\([^\)]*\)|\[[^\]]*\])')
 PROMOTE = re.compile(r'\[OFFLOAD-PROMOTE\]\s+seq=(\S+) loaded_range=(\d+):(\d+) gpu_indexed_tokens=(\d+)')
 MARKERS = ('[OFFLOAD-LOAD-PROF]', '[OFFLOAD-PROMOTE]', 'Scheduled prefill batch:', 'offload worker rank=')
-SPAN_LABELS = {'store.load', 'store.load_done', 'runner.forward', 'rpc.dequeue.wait', 'loop.kv_wait'}
+SPAN_LABELS = {'store.load', 'store.load_done', 'runner.forward', 'rpc.dequeue.wait', 'loop.kv_wait', 'cuda.event_sync'}
 NOTE_LABELS = {'req.arrive', 'req.admit', 'd.first'}
 
 
@@ -264,7 +264,7 @@ def read_spans(inputs, decoder=None):
                         slot, label, ts, duration, depth, flag, cpu = d['slices'][i]
                         if label in SPAN_LABELS:
                             result['spans'].append(dict(label=label, slot=slot, start_ns=ts+offset,
-                                end_ns=ts+duration+offset, flag=flag, cpu_ns=cpu,
+                                end_ns=ts+duration+offset, flag=flag, cpu_ns=cpu, depth=depth,
                                 args=d['slices'].args_of(i), source_slice=i))
                     for i in range(len(d['notes'])):
                         ts, slot, kind, a, b = d['notes'][i]
