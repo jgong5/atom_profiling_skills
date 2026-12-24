@@ -10,6 +10,7 @@ from pathlib import Path
 
 from hostview.prefill_flow_inputs import NS, descriptor, read_logs, read_metrics, read_spans, source_identity
 from hostview.prefill_sync import synchronization
+from hostview.request_lifecycle import lifecycle
 
 SCHEMA = 'atom.sysprof.prefill-flow/1'
 LIMITATIONS = [
@@ -486,10 +487,12 @@ def analyze(logs, *, window_ns=None, log_date=None, log_timezone=None, spans=(),
                   analysis_dependencies=[source_identity(Path(__file__).with_name('prefill_flow_inputs.py')),
                                          source_identity(Path(__file__).with_name('metrics_summary.py')),
                                          source_identity(Path(__file__).with_name('prefill_sync.py')),
+                                         source_identity(Path(__file__).with_name('request_lifecycle.py')),
                                          source_identity(Path(__file__).resolve().parents[1]/'runtime'/'atom_sysprof_spans.py')], inputs=dict(logs=sources, metrics=metric_sources),
                   load_summary=summary, schedule_accounting=schedule_accounting(records['schedule'], sources, window_ns),
                   gate_deltas=gate_deltas(samples, window_ns, parse_errors=metric_errors), occupancy=occupancy(processes, workers, window_ns),
                   load_synchronization=synchronization(processes, window_ns),
+                  request_lifecycle=lifecycle(processes, window_ns, include_records=include_records),
                   processes=[{k: v for k, v in p.items() if k not in ('spans', 'notes')} for p in processes],
                   coverage=dict(parsed={k: len(v) for k, v in records.items()},
                       missing_log_times={k: sum(r['time_ns'] is None for r in v) for k, v in records.items()},
@@ -556,6 +559,22 @@ def markdown(report):
     if not sync.get('processes'):
         lines += ['', 'Nested synchronization was not measured.']
     lines += ['', *['- '+s for s in sync.get('limitations', [])]]
+    lifecycle_report = report.get('request_lifecycle', {})
+    lines += ['', '## Internal request lifecycle', '',
+              'The first-output cohort is selected by the engine d.first note. Client TTFT requires an independent client identity bridge.', '',
+              '| Cohort | Requests | Complete observed chains | Multiple admissions | Observed LOAD | No observed LOAD | Unknown LOAD observation |',
+              '|---|---|---|---|---|---|---|']
+    for key, label in [('first_output_selected', 'Internal first output in window'),
+                       ('single_load_completion_selected', 'Single complete LOAD ending in window')]:
+        row = lifecycle_report.get(key, {})
+        counts = row.get('load_status_counts', {})
+        lines.append('| '+' | '.join(map(cell, [label, row.get('requests'), row.get('complete_observed_chains'),
+                     row.get('multiple_admission_requests'), counts.get('observed_load', 0),
+                     counts.get('no_observed_load', 0), counts.get('unknown', 0)]))+' |')
+    lines += ['', '| First-output cohort stage | Recorded values | Mean s | P95 s |', '|---|---|---|---|']
+    for stage, row in lifecycle_report.get('first_output_selected', {}).get('stage_seconds', {}).items():
+        lines.append('| '+' | '.join(map(cell, [stage, row['count'], row['mean'], row['p95']]))+' |')
+    lines += ['', *['- '+s for s in lifecycle_report.get('limitations', [])]]
     schedule = report['schedule_accounting']
     lines += ['', '## Scheduled new prefill tokens', '',
               f"Observed passes {schedule['passes']} and scheduled new tokens {schedule['new_tokens']}.",
