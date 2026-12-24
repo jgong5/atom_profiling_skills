@@ -20,6 +20,8 @@ isolated. Preserve the producer lifecycle and auxiliary model work used by the
 deployment. Record new tokens and elapsed time, the operator stack and topology,
 the context and batch shapes, supply conditions, errors and source evidence.
 Representative fixed shapes are measured scenarios with limited coverage.
+For a targeted fault diagnostic, verify the actual worker instrumentation and
+implementation coverage using [Diagnostic coverage](diagnostic-coverage.md).
 
 Compare production using the tokens actually computed after cache reuse. Keep
 full prompt tokens, cached tokens, scheduled tokens and executed tokens distinct.
