@@ -251,7 +251,9 @@ def read_spans(inputs, decoder=None):
                               decode_stats=stat, spans=[], notes=[],
                               mono_to_epoch_ns=d['mono_to_epoch'], threads=d['threads'],
                               metadata_errors=meta.get('errors'), arg_faults=meta.get('arg_faults'),
-                              threads_overflow=meta.get('threads_overflow'))
+                              threads_overflow=meta.get('threads_overflow'),
+                              tracepoint_dropped=meta.get('tp_dropped'),
+                              expected_worker_processes=spec.get('expected_worker_processes'))
                 if result['dp_rank'] is not None:
                     result['dp_rank'] = int(result['dp_rank'])
                 offset = d['mono_to_epoch']
@@ -270,7 +272,8 @@ def read_spans(inputs, decoder=None):
                         ts, slot, kind, a, b = d['notes'][i]
                         name = d['notes'].name(i)
                         if name in NOTE_LABELS:
-                            result['notes'].append(dict(name=name, req=str(a), time_ns=ts+offset, slot=slot))
+                            result['notes'].append(dict(name=name, req=str(a), time_ns=ts+offset,
+                                                       slot=slot, kind=kind, a=a, b=b, source_note=i))
                 if stat.get('error'):
                     errors.append(dict(node=spec['node'], path=spec['path'], life=life, error=stat['error']))
                 processes.append(result)

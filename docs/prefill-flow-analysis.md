@@ -291,3 +291,86 @@ the detailed evidence and missing-data states. Markdown gives a concise summary.
 This workflow does not require a new kernel profile for every optimization.
 Missing causal evidence should be named precisely so a later measurement can
 target that question with its collection cost recorded.
+
+## Follow an internal request from arrival to first output
+
+The `request_lifecycle` section reads `req.arrive`, every `req.admit` and
+`d.first` from each engine lifetime. In a prefill engine, `d.first` marks its
+internal first output. Client first content remains a separate measurement.
+The reader preserves each note's `a`, `b`, kind, thread slot and source index.
+Requests are keyed by recording node, service instance, engine lifetime and
+numeric request ID. Worker LOADs require a unique same-scope parent PID and
+compatible DP identity. Reused PIDs are reported as ambiguous across captured
+lifetimes. Time proximity never resolves an identity ambiguity.
+
+The existing command and schema remain valid. The new section contains
+`all_observed`, `first_output_selected`, `single_load_completion_selected` and
+`interval_occupancy`. The two selected populations use half-open window
+boundaries and their stated endpoints. Mean durations and P95 use the same
+nearest-rank convention as existing flow statistics. Per-request records retain
+all admissions, contradictory or missing notes and LOAD spans. `--summary-only`
+omits these records while retaining counts, distributions and exclusions.
+
+To establish the absence of a recorded KV LOAD, declare the number of model
+worker processes belonging to each engine from the deployment topology. This
+count concerns processes, independently of the number of LOAD executor threads.
+The engine span descriptor can include the following field.
+
+```json
+{
+  "node": "producer-0",
+  "instance": "run-A",
+  "path": "/recording/engine.bin",
+  "expected_worker_processes": 1
+}
+```
+
+The supplied workers must match that count, record the `store.load` target and
+cover the request's arrival-to-first-output interval without decoder loss or
+missing request arguments. Otherwise an absent LOAD is `unknown`. A complete
+capture with no observed KV LOAD can still contain state-only restoration.
+Observed LOADs remain visible when capture is incomplete, while their request
+remains excluded from single-LOAD stages because unobserved LOADs are possible. Multiple LOADs,
+flagged spans and shared-thread-slot spans do not enter the single-LOAD stage
+statistics. Missing or contradictory lifecycle notes also stay outside stage
+statistics, with their reasons counted and retained.
+
+Arrival to admission includes scheduler work and preceding waits. The admission
+note does not identify the first forward dispatch or isolate a particular cost
+policy. The stages after a KV LOAD can include joint state completion, terminal
+propagation and scheduling. Their sum cannot identify each component without
+additional endpoints. The occupancy section clips every eligible observed
+interval to the exact window, including requests whose endpoints fall outside
+it, and divides accumulated request-seconds by window seconds. It reports the
+contributing interval count for each stage.
+Stages with no eligible interval remain unavailable with null duration and
+occupancy. A known interval with no overlap with the window contributes a measured zero.
+
+The external identity summary diagnoses missing payloads, the tracepoint
+`key(None)` sentinel and repeated arrival fingerprints. Unique fingerprints are
+candidates for an independent bridge. The tool never equates them with client
+UUIDs or subtracts independent client and internal cohorts.
+
+### Associate native state transfers from saved traces
+
+When investigating a state-loading path, begin with the profiled worker thread
+registry. Establish a unique state-load thread inside one process lifetime and
+verify thread overflow, TID reuse and capture boundaries. Select native READ
+records through their recorded submission/context TID. Request bytes and sizes
+can corroborate this classification but cannot supply request identity.
+
+Join native and relay records through an exact process lifetime and task ID.
+If a relay record supplies a requester identity and RPC sequence, join only the
+copy round identified by that pair. A selected maximum RPC sequence identifies
+one round. It does not establish the slowest round, every round, or a Python
+request. Keep missing copy records and duplicate identities visible. No client
+UUID or KV request association follows from time proximity.
+
+Read the actual tracing configuration together with the saved startup log.
+Slow thresholds and periodic sampling bound the observed population. Statistics
+from those records describe that traced population. Summed phases across
+concurrent rounds can exceed the native task's wall duration. A copy drain can
+include producer-event dependencies and data movement. Its meaning requires
+source evidence from the recorded runtime version. A controlled comparison is
+needed to quantify the benefit of changing a readiness contract. This method
+uses existing host traces and introduces no kernel collection.
