@@ -310,6 +310,18 @@ missing input, never a 0 or a pass. Two run settings, not ATOM changes:
 `OFFLOAD_PROFILE=1` (Store load lines). The full table is `<recipes>`, What
 each analysis needs.
 
+## Prefill computation and supply
+
+For a producer that queues work below a measured whole-model reference, read
+`../../docs/prefill-flow-analysis.md`. The offline `prefill-flow` and
+`prefill-reference` commands retain LOAD/ready/schedule timing bounds, DP-labelled
+gate evidence and the actual computed-token comparison. They use existing
+recordings and explicit model, operator, topology and workload metadata. Keep
+the reference distinct from a capacity inferred using production forward event
+time, and keep the client performance score on its own population and window.
+Do not treat a reference gap or overlapping gate seconds as measured GPU idle
+time or recoverable Store overhead.
+
 ## Cost
 
 The hook costs about 1.3 us a span on a VM (+2.3 us with thread CPU; about

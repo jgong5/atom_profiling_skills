@@ -123,7 +123,7 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "native-histograms", "save-timing", "coverage", "metrics-summary")
+MODULE_CMDS = ("capacity", "sessions", "storeload", "storeput", "store-failures", "native-histograms", "save-timing", "coverage", "metrics-summary", "prefill-flow", "prefill-reference")
 
 
 def cmd_module(args) -> int:
@@ -408,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         ("store-failures", "Save status and segment groups with bounded failure counter deltas (LOG --profile-t0-ns N --output PREFIX)"),
         ("coverage", "Recorded profiling coverage and missing inputs (RUN [--json])"),
         ("metrics-summary", "Raw metric windows with complete target and label identity (RUN --point P [--json])"),
+        ("prefill-flow", "Offline LOAD, ready and first-schedule evidence with process identity and timing bounds"),
+        ("prefill-reference", "Actual new prefill tokens against a measured whole-model reference, with explicit comparability"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)
