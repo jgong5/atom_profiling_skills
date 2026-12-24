@@ -449,8 +449,10 @@ def occupancy(processes, workers, window):
             flagged_intervals=[dict(label=k[0], flag=k[1], count=v) for k, v in sorted(flagged.items())],
             uncertain_intervals=[dict(label=k[0], flag=k[1], count=v) for k, v in sorted(uncertain.items())],
             decode_loss_or_error=bool(missing)))
+    load_spans_observed = any(s['label'] == 'store.load' for p in processes for s in p['spans'])
     return dict(status='observed' if output else 'not measured', processes=output,
-                reason=None if output else 'explicit worker counts unavailable')
+                reason=None if output else 'worker declarations unavailable for observed store.load spans'
+                if load_spans_observed else 'no store.load spans observed')
 
 
 def analyze(logs, *, window_ns=None, log_date=None, log_timezone=None, spans=(), metrics=(),

@@ -208,7 +208,9 @@ def test_occupancy_explicit_counts_unioned_by_worker_thread():
 
 def test_occupancy_unknown_workers_and_clipped_coverage():
     p = process(spans=[span(flag='clipped')])
-    assert flow.occupancy([p], [], [0, 10*NS])['status'] == 'not measured'
+    unmeasured = flow.occupancy([p], [], [0, 10*NS])
+    assert unmeasured['status'] == 'not measured'
+    assert unmeasured['reason'] == 'worker declarations unavailable for observed store.load spans'
     row = flow.occupancy([p], [dict(node='p', dp_rank=0, workers=2)], [0, 10*NS])['processes'][0]
     assert row['recorded_span_coverage_complete'] is False
     assert row['flagged_intervals'][0]['flag'] == 'clipped'
@@ -331,6 +333,16 @@ def test_existing_worker_startup_supplies_occupancy_denominator():
     assert row['load_active_union_seconds'] == 1
 
 
+@pytest.mark.parametrize('startup_count', [None, 2])
+def test_absent_load_spans_explain_unmeasured_occupancy_even_with_startup_workers(startup_count):
+    processes = [process(spans=[span('runner.forward')])]
+    startup = [] if startup_count is None else [
+        dict(node='p', instance='run', pid=20, dp_rank=0, load_workers=startup_count, source=source())]
+    workers = flow.worker_declarations(processes, startup, [])
+    result = flow.occupancy(processes, workers, [0, 10*NS])
+    assert result == dict(status='not measured', processes=[], reason='no store.load spans observed')
+
+
 def test_missing_worker_denominator_retains_measured_active_union():
     _, processes = fixture()
     specs = flow.worker_declarations(processes, [], [])
@@ -339,6 +351,7 @@ def test_missing_worker_denominator_retains_measured_active_union():
     assert row['declared_workers'] is None
     assert row['load_active_union_seconds'] == 1
     assert row['all_declared_workers_observed_active_seconds'] is None
+    assert row['observed_worker_occupancy_fraction'] is None
 
 
 def test_explicit_worker_count_overrides_existing_startup():
