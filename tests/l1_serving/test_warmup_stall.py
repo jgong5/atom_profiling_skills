@@ -117,6 +117,114 @@ def test_short_clock_requires_date_and_rollover_is_explicit():
     assert earlier == second - 1_000_000_000
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_mixed_atom_failures_keep_time_operation_key_and_half_open_selection(tmp_path, compressed):
+    text = (
+        "[atom 00:00:01] Operation for key 'request/state-1' failed: TRANSFER_FAIL "
+        "[atom 00:00:04] BatchGet failed for key 'request/w1of1/abcd': LEASE_EXPIRED\n"
+    )
+    path = tmp_path / ("mixed.log.gz" if compressed else "mixed.log")
+    path.write_bytes(gzip.compress(text.encode()) if compressed else text.encode())
+    stream = scan_log(path, day="2026-01-01")
+    events = stream["events"]
+    midnight = LogClock().parse("2026-01-01T00:00:00Z")[0]
+    assert [(e["timestamp_ns"]-midnight, e["operation"], e["key"], e["data_family"], e["error_code"])
+            for e in events] == [
+        (1_000_000_000, "write_result", "request/state-1", "state", "TRANSFER_FAIL"),
+        (4_000_000_000, "get", "request/w1of1/abcd", "paged", "LEASE_EXPIRED"),
+    ]
+    assert [(e["line"], e["cr_part"], e["record"], e["atom_part"]) for e in events] == [
+        (1, 1, 1, 1), (1, 1, 1, 2)]
+    selected = [e for e in events if midnight <= e["timestamp_ns"] < midnight + 2_000_000_000]
+    assert [e["operation"] for e in selected] == ["write_result"]
+    assert stream["key_failure_log_counts_by_family"] == {
+        "state/write_result/TRANSFER_FAIL": 1, "paged/get/LEASE_EXPIRED": 1}
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_atom_fragments_preserve_lf_cr_and_stats_identity(tmp_path, compressed):
+    text = (
+        "progress\r[atom 00:00:01] [OFFLOAD-STORE-STATS] dp_rank=0 pid=10 puts=1 "
+        "[atom 00:00:02] [OFFLOAD-STORE-STATS] dp_rank=1 pid=11 puts=100\r"
+        "[atom 00:00:03] [OFFLOAD-STORE-STATS] dp_rank=0 pid=10 puts=3\n"
+        "[atom 00:00:04] [OFFLOAD-STORE-STATS] dp_rank=1 pid=11 puts=104\n"
+    )
+    path = tmp_path / ("stats.log.gz" if compressed else "stats.log")
+    path.write_bytes(gzip.compress(text.encode()) if compressed else text.encode())
+    events = scan_log(path, day="2026-01-01")["events"]
+    assert [(e["line"], e["cr_part"], e["record"], e["atom_part"]) for e in events] == [
+        (1, 2, 2, 1), (1, 2, 2, 2), (1, 3, 3, 1), (2, 1, 4, 1)]
+    assert [e["recorded_fields"] for e in events] == [
+        {"dp_rank":"0", "pid":"10", "puts":"1"},
+        {"dp_rank":"1", "pid":"11", "puts":"100"},
+        {"dp_rank":"0", "pid":"10", "puts":"3"},
+        {"dp_rank":"1", "pid":"11", "puts":"104"},
+    ]
+
+
+@pytest.mark.parametrize("prefix,clock_kind", [
+    ("", "missing"), ("[atom invalid] ", "invalid"),
+    ("[atom 25:00:00] ", "invalid"), ("[atom 00:60:00] ", "invalid"),
+    ("[atom 00:00:60] ", "invalid"),
+])
+def test_bad_clock_or_unstamped_prefix_does_not_borrow_later_fields_or_clock(tmp_path, prefix, clock_kind):
+    text = (prefix + "Operation for key 'request/state-prefix' failed: TRANSFER_FAIL "
+            "[atom 00:00:04] BatchGet failed for key 'request/w1of1/abcd': LEASE_EXPIRED\n")
+    stream = scan_log(write(tmp_path,text), day="2026-01-01")
+    first, second = stream["events"]
+    assert first["timestamp_ns"] is None and first["clock"] == clock_kind
+    assert first["operation"] == "write_result" and first["key"] == "request/state-prefix"
+    assert second["timestamp_ns"] == LogClock("2026-01-01").parse("[atom 00:00:04]")[0]
+    assert second["operation"] == "get" and second["key"] == "request/w1of1/abcd"
+    assert stream["quality"]["clock_" + clock_kind] == 1
+
+
+def test_stats_prefix_cannot_supply_missing_identity(tmp_path):
+    text = ("[OFFLOAD-STORE-STATS] dp_rank=9 pid=99 puts=999 "
+            "[atom 00:00:02] prefix_pid=77 dp_rank=7 [OFFLOAD-STORE-STATS] puts=2\n")
+    first, second = scan_log(write(tmp_path,text),day="2026-01-01")["events"]
+    assert first["recorded_fields"] == {"dp_rank":"9", "pid":"99", "puts":"999"}
+    assert first["timestamp_ns"] is None
+    assert second["recorded_fields"] == {"puts":"2"}
+
+
+@pytest.mark.parametrize("header,kind", [("[atom invalid]", "invalid"), ("[atom 00:00:02]", "date_inferred")])
+def test_atom_payload_date_cannot_replace_own_header(header,kind):
+    stamp, tid, quality = LogClock("2026-01-01").parse(header + " diagnostic_date=2026-02-01T09:00:00Z")
+    assert quality == kind and tid is None
+    expected = None if kind == "invalid" else LogClock().parse("2026-01-01T00:00:02Z")[0]
+    assert stamp == expected
+
+
+def test_direct_clock_rejects_multiple_atom_headers():
+    assert LogClock("2026-01-01").parse("[atom 00:00:01] x [atom 00:00:04] y") == (None,None,"ambiguous")
+
+
+@pytest.mark.parametrize("body", [
+    "[OFFLOAD-STORE-STATS] pid=1 puts=1 [OFFLOAD-STORE-STATS] pid=2 puts=20",
+    "[OFFLOAD-STORE-STATS] pid=1 pid=2 puts=20",
+])
+def test_unsplit_ambiguous_store_stats_are_explicitly_excluded(tmp_path,body):
+    stream = scan_log(write(tmp_path,"[atom 00:00:01] " + body), day="2026-01-01")
+    assert stream["event_counts"] == {"parse_error":1}
+    assert stream["quality"]["ambiguous_store_counter_record"] == 1
+
+
+def test_native_prefix_and_atom_stats_keep_independent_thread_identity(tmp_path):
+    text = trace(native()).rstrip("\n") + " [atom 09:57:35] [OFFLOAD-STORE-STATS] pid=90 puts=2\n"
+    first, second = scan_log(write(tmp_path,text))["events"]
+    assert first["kind"] == "native_call" and first["native_tid"] == 7 and first["pid"] == 42
+    assert second["kind"] == "store_counter_snapshot" and second["native_tid"] is None
+    assert second["recorded_fields"] == {"pid":"90", "puts":"2"}
+    assert second["timestamp_ns"] - first["timestamp_ns"] == 546615000
+
+
+def test_date_bearing_atom_header_retains_its_zone_and_nanoseconds():
+    stamp, tid, quality = LogClock().parse("[atom 2026-01-01T08:00:01.123456789+08:00] key_date=2027-01-01T00:00:00Z")
+    assert stamp == LogClock().parse("2026-01-01T00:00:01.123456789Z")[0]
+    assert quality == "date_bearing" and tid is None
+
+
 @pytest.mark.parametrize(
     ("key", "family"),
     [

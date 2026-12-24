@@ -6,7 +6,8 @@ files. They do not acquire GPUs, start services, change a scheduler, or enable
 profiling. Model names, operator versions, GPU group size, shapes and measurement
 windows come from the inputs.
 
-Run the examples from the repository root with the host view on the module path.
+Use Python 3.12 for these offline commands. Run the examples from the repository
+root with the host view on the module path.
 
 ```bash
 export PYTHONPATH="$PWD/skills/l1-serving${PYTHONPATH:+:$PYTHONPATH}"
@@ -27,7 +28,7 @@ events may include communication and contention. The existing `capacity` command
 continues to expose its conditional service model. It does not replace this
 whole-model measurement.
 
-`python3 -m hostview prefill-reference` compares explicit observations with one or
+`python3.12 -m hostview prefill-reference` compares explicit observations with one or
 more measured references. An input reference has this structure.
 
 ```json
@@ -65,7 +66,7 @@ A production observation uses the same fields with `kind` set to
 between those two populations reports their difference explicitly.
 
 ```bash
-python3 -m hostview prefill-reference \
+python3.12 -m hostview prefill-reference \
   --observation production.json \
   --reference reference.json \
   --output reference-comparison.json \
@@ -86,14 +87,14 @@ intervals. Select the intended producer target and expected disjoint DP ranks.
 Do not add an aggregate counter to its labelled components.
 
 ```bash
-python3 -m hostview metrics-summary RUN \
+python3.12 -m hostview metrics-summary RUN \
   --window-from START_EPOCH_SECONDS --window-to END_EPOCH_SECONDS \
   --metric atom:prefill_batch_tokens_sum --json > producer-metrics.json
 
-python3 -m hostview prefill-reference \
+python3.12 -m hostview prefill-reference \
   --metrics-summary producer-metrics.json \
   --context production-context.json --target prefill \
-  --reference reference.json --output reference-comparison.json
+  --reference reference.json --output metrics-reference-comparison.json
 ```
 
 The context JSON supplies `model`, `operator_stack`, `gpu_count`, `workload` and
@@ -117,7 +118,7 @@ the prefill ratio through a hit rate or a different request cohort.
 
 ## Follow KV loading through ready admission
 
-`python3 -m hostview prefill-flow` correlates existing LOAD records, scheduler
+`python3.12 -m hostview prefill-flow` correlates existing LOAD records, scheduler
 ready markers, first prefill schedules, native host spans and saved gate metrics.
 Its inputs retain node and process identity. A merged DP log can be attributed
 using request notes in the matching span files. A process restart or ambiguous
@@ -152,7 +153,7 @@ recording's paths and epoch nanoseconds.
 ```
 
 ```bash
-python3 -m hostview prefill-flow --manifest flow-inputs.json \
+python3.12 -m hostview prefill-flow --manifest flow-inputs.json \
   --output flow.json --markdown flow.md
 ```
 
@@ -221,6 +222,10 @@ operator revision. Keep a model revision and operator configuration in
 `model` and `operator_stack`. Preserve the GPU group, DP/TP/PP/EP topology, hardware, precision,
 auxiliary work and workload metadata. A reference for a different model or
 operator stack cannot establish the new deployment's comparison.
+
+`prefill-reference` accepts the documented measurement schema. `prefill-flow`
+currently reads ATOM log, span and metric formats. An additional serving runtime
+needs an input adapter with verified counter and event semantics.
 
 Each experiment report should retain the following quantities and evidence.
 

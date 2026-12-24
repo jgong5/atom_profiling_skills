@@ -24,6 +24,11 @@ LONG_CLOCK = re.compile(
     r"\b(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?"
 )
 SHORT_CLOCK = re.compile(r"\[[^\]\n]*?\b(\d\d:\d\d:\d\d(?:\.\d+)?)\]")
+ATOM_START = re.compile(r"\[atom\b")
+ATOM_HEADER = re.compile(
+    r"^\[atom (?:(\d{4}-\d\d-\d\d)[T ])?"
+    r"\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?\]"
+)
 TIMEOUT = re.compile(
     r"Failed to complete transfers after (\d+) milliseconds for batch (\d+)"
 )
@@ -77,6 +82,19 @@ def records(path, read_errors=None):
         )
 
 
+def log_fragments(path, read_errors=None):
+    """Split ATOM records while retaining their physical LF and CR provenance.
+
+    Prefixes before the first ATOM marker remain independent fragments. The
+    generic records reader is shared with metrics and native trace readers and
+    deliberately keeps its existing one-record-per-CR-part behavior.
+    """
+    for ref, text in records(path, read_errors):
+        starts = sorted({0, *(match.start() for match in ATOM_START.finditer(text))})
+        for part, (start, end) in enumerate(zip(starts, starts[1:] + [len(text)]), 1):
+            yield {**ref, "atom_part": part}, text[start:end]
+
+
 class LogClock:
     def __init__(self, day=None, utc_offset_hours=0):
         self.day = date.fromisoformat(day) if day else None
@@ -84,6 +102,16 @@ class LogClock:
         self.previous_seconds = None
 
     def parse(self, text):
+        atoms = list(ATOM_START.finditer(text))
+        if len(atoms) > 1:
+            return None, None, "ambiguous"
+        if atoms:
+            # An ATOM timestamp belongs to its own header. Payload dates and
+            # times cannot replace a missing or malformed header clock.
+            header = ATOM_HEADER.match(text)
+            if header is None:
+                return None, None, "invalid"
+            text = header[0]
         glog = GLOG.search(text)
         classic = CLASSIC_GLOG.search(text) if not glog else None
         full = LONG_CLOCK.search(text) if not glog and not classic else None
@@ -245,7 +273,7 @@ def scan_log(path, day=None, utc_offset_hours=0, limit=1000):
         return event
 
     read_errors = []
-    for ref, text in records(path, read_errors):
+    for ref, text in log_fragments(path, read_errors):
         # Avoid running timestamp regexes over unrelated compilation and HTTP logs.
         interesting = any(
             token in text
@@ -355,14 +383,21 @@ def scan_log(path, day=None, utc_offset_hours=0, limit=1000):
                 {"recorded_fields": dict(re.findall(r"\b([\w]+)=([^\s]+)", text))},
             )
         if "[OFFLOAD-STORE-STATS]" in text:
-            emit(
-                "store_counter_snapshot",
-                base,
-                {
-                    "recorded_fields": dict(re.findall(r"\b([\w]+)=([^\s]+)", text)),
-                    "interpretation": "raw cumulative snapshot, no rate or event-count conversion",
-                },
-            )
+            marker = "[OFFLOAD-STORE-STATS]"
+            pairs = re.findall(r"\b([\w]+)=([^\s]+)", text.split(marker, 1)[1])
+            fields = dict(pairs)
+            if text.count(marker) != 1 or len(fields) != len(pairs):
+                quality["ambiguous_store_counter_record"] += 1
+                emit("parse_error", base, {"error": "multiple Store stats markers or duplicate fields"})
+            else:
+                emit(
+                    "store_counter_snapshot",
+                    base,
+                    {
+                        "recorded_fields": fields,
+                        "interpretation": "raw cumulative snapshot, no rate or event-count conversion",
+                    },
+                )
         if NATIVE in text:
             try:
                 row = json.loads(text.split(NATIVE, 1)[1].strip())
@@ -725,6 +760,8 @@ def analyze(
             "scope": "configurable diagnostic choice, not a correctness or benchmark requirement",
         },
         "limitations": [
+            "ATOM records sharing a CR part are parsed as independent fragments with line, cr_part, record and atom_part provenance.",
+            "Unstamped and malformed-clock fragments retain unknown timestamps and never borrow another fragment's clock or fields.",
             "First events refer to supplied file order and scope, not necessarily the lifetime of the run.",
             "Damaged gzip input retains only its readable prefix. Event counts then give lower bounds on the full file, and no whole-run completeness is asserted.",
             "Log event counts are not failed request counts. Several lines may describe one failed transfer.",
