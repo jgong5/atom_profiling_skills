@@ -438,6 +438,17 @@ with the sysprof hook env` (M-HOOK).
 In span mode the drains stay in the servers' own spans dir, which `run.json`
 names.
 
+`hosts/<host>.json` records `vm.numa_balancing` from
+`/proc/sys/kernel/numa_balancing` during the one-shot `host-facts` read.
+The trimmed kernel text is preserved, including values such as `2` and `3`.
+`vm_observations.numa_balancing` records the sysctl name, source path, read
+start and completion epochs in host-clock Unix seconds, and `observed` or
+`unknown` status. Read or decoding failures leave the value null and record
+the error class. Existing `vm` fields keep their string-or-null types.
+Older recordings can omit both additions. This observation describes its
+read interval only and does not establish that the setting stayed unchanged
+throughout a benchmark. Collection does not write the setting.
+
 The pre-check, read-only and signalling no process, prints one row per
 item (refused, ok, or a note with its cause): per server, its process on
 the URL's port, its role against its argv (a mismatch is refused), its

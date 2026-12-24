@@ -197,6 +197,91 @@ def test_install_through_ssh_then_docker_without_shell_or_shared_fs(tmp_path, pr
     assert (far / "hosts").exists() is False  # printed; written only with --out
 
 
+@pytest.mark.parametrize("value", ["0", "1", "2", "3", "16"])
+def test_host_facts_reads_kernel_numa_balancing_once_with_source_and_time(tmp_path, monkeypatch, value):
+    from types import SimpleNamespace
+
+    root_args = roots(tmp_path)
+    proc, sysfs = Path(root_args[1]), Path(root_args[3])
+    path = proc / "sys/kernel/numa_balancing"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"  {value}\n")
+    vm = proc / "sys/vm"
+    vm.mkdir()
+    original = {"compaction_proactiveness": "20", "extfrag_threshold": "500", "zone_reclaim_mode": "0",
+                "swappiness": "60"}
+    for key, setting in original.items():
+        (vm / key).write_text(setting + "\n")
+    reads = []
+    read_text = Path.read_text
+
+    def observe_read(target, *args, **kwargs):
+        if target == path:
+            reads.append(target)
+        return read_text(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", observe_read)
+    before = time.time()
+    facts = agent.cmd_host_facts(SimpleNamespace(proc=proc, sys=sysfs, name="fake", out=None))
+    after = time.time()
+    assert facts["vm"] == {**original, "numa_balancing": value}
+    observed = facts["vm_observations"]["numa_balancing"]
+    assert observed["status"] == "observed" and observed["value"] == value
+    assert observed["sysctl"] == "kernel.numa_balancing" and observed["source"] == str(path)
+    assert before <= observed["read_started_epoch"] <= observed["read_completed_epoch"] <= after
+    assert reads == [path]
+    assert read_text(path) == f"  {value}\n"
+
+
+def test_host_facts_missing_numa_balancing_is_unknown_and_json_compatible(tmp_path):
+    root_args = roots(tmp_path)
+    wrong_path = Path(root_args[1]) / "sys/vm/numa_balancing"
+    wrong_path.parent.mkdir(parents=True)
+    wrong_path.write_text("1\n")
+    out = tmp_path / "facts.json"
+    facts = call(*root_args, "host-facts", "--name", "fake", "--out", out)
+    assert facts["ok"] is True and facts["vm"]["numa_balancing"] is None
+    observed = facts["vm_observations"]["numa_balancing"]
+    assert observed["status"] == "unknown" and observed["value"] is None
+    assert observed["error_class"] == "FileNotFoundError"
+    assert observed["source"] == str(Path(root_args[1]) / "sys/kernel/numa_balancing")
+    written = json.loads(out.read_text())
+    assert written["vm"] == facts["vm"] and written["vm_observations"] == facts["vm_observations"]
+
+
+@pytest.mark.parametrize("exc", [PermissionError(13, "Permission denied"), OSError(5, "Input/output error")])
+def test_numa_balancing_unreadable_is_unknown(tmp_path, monkeypatch, exc):
+    def fail_read(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    observed = agent.read_numa_balancing(tmp_path)
+    assert observed["status"] == "unknown" and observed["value"] is None
+    assert observed["error_class"] == type(exc).__name__
+    assert observed["read_started_epoch"] <= observed["read_completed_epoch"]
+
+
+@pytest.mark.parametrize("raw", [b"", b"\n", b"-1\n", b"1.0\n", b"1 0\n", b"enabled\n"])
+def test_numa_balancing_preserves_readable_text_without_interpreting_it(tmp_path, raw):
+    path = tmp_path / "sys/kernel/numa_balancing"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    observed = agent.read_numa_balancing(tmp_path)
+    assert observed["status"] == "observed" and observed["value"] == raw.decode("ascii").strip()
+    assert "error_class" not in observed
+    assert path.read_bytes() == raw
+
+
+def test_numa_balancing_undecodable_value_stays_unknown(tmp_path):
+    path = tmp_path / "sys/kernel/numa_balancing"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff")
+    observed = agent.read_numa_balancing(tmp_path)
+    assert observed["status"] == "unknown" and observed["value"] is None
+    assert observed["error_class"] == "UnicodeDecodeError"
+    assert path.read_bytes() == b"\xff"
+
+
 def test_clock_offset_through_an_exec_prefix_keeps_the_stamp_loop(tmp_path, prefixes):
     dest = tmp_path / "far" / "run" / "runtime" / AGENT.name
     for p in RUNTIME.glob("*.py"):  # the agent imports its siblings
