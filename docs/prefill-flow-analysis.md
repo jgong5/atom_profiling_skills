@@ -374,3 +374,29 @@ include producer-event dependencies and data movement. Its meaning requires
 source evidence from the recorded runtime version. A controlled comparison is
 needed to quantify the benefit of changing a readiness contract. This method
 uses existing host traces and introduces no kernel collection.
+
+### Retain LOAD terminal observations
+
+When a runtime emits the optional state, joint and engine LOAD terminal notes,
+the flow report retains them in each process's `load_terminal_notes`. The process
+record supplies its lifetime, parent and DP identity. Each note preserves its
+request ID, generation, timestamp and original payload. Unknown generation is
+represented by `-1`. Unsupported identities appear separately in
+`note_diagnostics` and never create a request ID.
+
+State success means the codec reported success. GPU scatter can still be queued
+at that point. Joint completion describes the worker's combined terminal state.
+Engine completion marks an accepted notification after its generation check.
+These observations do not independently establish ready-queue insertion or GPU
+execution. A legacy bare identity cannot prove an exact request generation.
+
+Terminal-only engine identities can add incomplete chains to `all_observed`.
+An internal first-output note can place such a chain in the first-output
+population even when earlier endpoints are missing. Its incomplete status
+remains visible, and invalid stages contribute neither duration samples nor
+occupancy. The reader does not infer missing endpoints from nearby timestamps.
+
+The exporter retains these notes without adding automatic request-flow links
+across generations or processes. Associating terminal stages requires verified
+process relationships, a compatible request generation and explicit capture
+coverage. The terminal observations remain available in summary mode.

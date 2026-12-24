@@ -59,6 +59,13 @@ D_FIRST = 12
 PD_HANDOFF = 13
 D_RECV = 14
 PD_NOTIFY = 15
+STATE_LOAD_OK = 16
+STATE_LOAD_FAILED = 17
+LOAD_JOINT_OK = 18
+LOAD_JOINT_FAILED = 19
+LOAD_ENGINE_OK = 20
+LOAD_ENGINE_FAILED = 21
+LOAD_IDENTITY_UNSUPPORTED = 22
 
 NAMES = {
     REQ_ARRIVE: "req.arrive",
@@ -76,6 +83,13 @@ NAMES = {
     PD_HANDOFF: "pd.handoff",
     D_RECV: "d.recv",
     PD_NOTIFY: "pd.notify",
+    STATE_LOAD_OK: "state.load_ok",
+    STATE_LOAD_FAILED: "state.load_failed",
+    LOAD_JOINT_OK: "load.joint_ok",
+    LOAD_JOINT_FAILED: "load.joint_failed",
+    LOAD_ENGINE_OK: "load.engine_ok",
+    LOAD_ENGINE_FAILED: "load.engine_failed",
+    LOAD_IDENTITY_UNSUPPORTED: "load.identity_unsupported",
 }
 
 
@@ -89,6 +103,9 @@ def key(*parts) -> int:
         return 0
     return k - (1 << 64) if k >> 63 else k
 
+
+LOAD_TERMINALS = frozenset({STATE_LOAD_OK, STATE_LOAD_FAILED, LOAD_JOINT_OK,
+                            LOAD_JOINT_FAILED, LOAD_ENGINE_OK, LOAD_ENGINE_FAILED})
 
 SEQ_A = frozenset({REQ_ARRIVE, REQ_ADMIT, D_LANDED, D_FIRST, PD_HANDOFF})  # a is a seq.id
 SEQ_B = frozenset({D_RECV})  # b is
@@ -276,6 +293,9 @@ class TpNotes:
             args = {"tp": k, "a": a, "b": b, "instance": self.lives[self.life[i]]["instance"]}
             if self.seq[i]:
                 args["seq_key"] = self.seq[i]
+            if k in LOAD_TERMINALS:
+                args["request_id"] = a
+                args["generation"] = b
             if k == D_LANDED:
                 args["hit_tokens"], args["prompt_tokens"] = b >> 32, b & 0xFFFFFFFF
             elif k in SEND:  # consumer TP rank << 32 | blocks (ok on pd.done)
