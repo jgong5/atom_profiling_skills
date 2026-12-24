@@ -15,7 +15,7 @@ an argv carries only [A-Za-z0-9_./:=,@%+-]; any other value (a regex, a server a
 on stdin with --json-stdin, its keys the options' names. It acts as the identity of the exec prefix, no more.
 
   host-facts [--name H] [--out F]      hostname, kernel, user, pid namespace, Python, clk_tck, CPUs, NUMA memory,
-                                       compaction and THP settings, zone offset, GPUs (drm and KFD topology)
+                                       NUMA balancing, compaction and THP settings, zone offset, GPUs (drm and KFD topology)
                                        (one shot)
   stamp-loop                           one time.time_ns() per stdin line: the stamp loop of clock_offset(exec=...)
   discover [--title-prefix P]          ATOM servers by entrypoint argv or <P>:: titles, the router: ports, kv role,
@@ -390,20 +390,37 @@ def numa(sysfs: Path, proc: Path) -> list[dict]:
     return out
 
 
+def read_numa_balancing(proc: Path) -> dict:
+    """Read the kernel setting once and retain its text, source and observation interval."""
+    path = proc / "sys/kernel/numa_balancing"
+    out = {"sysctl": "kernel.numa_balancing", "source": str(path), "status": "unknown", "value": None,
+           "read_started_epoch": time.time()}
+    try:
+        out.update(status="observed", value=path.read_text(encoding="ascii").strip())
+    except (OSError, UnicodeError) as exc:
+        out["error_class"] = type(exc).__name__
+    finally:
+        out["read_completed_epoch"] = time.time()
+    return out
+
+
 def cmd_host_facts(a) -> dict:
     stat_lines = read(a.proc / "stat").splitlines()
     btime = next((int(x.split()[1]) for x in stat_lines if x.startswith("btime ")), None)
     uptime = read(a.proc / "uptime").split()
     thp = a.sys / "kernel/mm/transparent_hugepage"
     meminfo = dict(line.split(":", 1) for line in read(a.proc / "meminfo").splitlines() if ":" in line)
+    balancing = read_numa_balancing(a.proc)
     facts = {"name": a.name or socket.gethostname(), "hostname": socket.gethostname(), "kernel": os.uname().release,
              "machine": os.uname().machine, **identity(Proc(a.proc)), "python": sys.version.split()[0],
              "python_exe": sys.executable, "clk_tck": os.sysconf("SC_CLK_TCK"), "cpus": os.cpu_count(),
              "cpus_allowed": len(os.sched_getaffinity(0)), "btime": btime,
              "uptime_s": float(uptime[0]) if uptime else None, "epoch": round(time.time(), 3),
              "numa": numa(a.sys, a.proc),
-             "vm": {k: read(a.proc / "sys/vm" / k) or None for k in
-                    ("compaction_proactiveness", "extfrag_threshold", "zone_reclaim_mode", "swappiness")},
+             "vm": {**{k: read(a.proc / "sys/vm" / k) or None for k in
+                       ("compaction_proactiveness", "extfrag_threshold", "zone_reclaim_mode", "swappiness")},
+                    "numa_balancing": balancing["value"]},
+             "vm_observations": {"numa_balancing": balancing},
              "thp": {"enabled": read(thp / "enabled") or None, "defrag": read(thp / "defrag") or None,
                      "khugepaged_defrag": read(thp / "khugepaged/defrag") or None},
              "hugepages": {k: meminfo[k].strip() for k in ("HugePages_Total", "HugePages_Free", "Hugepagesize")
