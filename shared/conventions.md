@@ -114,6 +114,31 @@ batch-mode ssh `fetch` uses. Without a
 shared file system the runtime is written through the same prefix
 (`install_file`) and the results come back as a tar stream on stdout.
 
+## Sandboxed shells
+
+Codex and DeepSeek Harness (dsh) run shell commands in a sandbox by default,
+and other harnesses can. Inside it the host's processes and `/dev/kfd` are
+missing and ssh fails; Codex also blocks the network and docker. Reading
+files, analysing a run and writing `<run_dir>` in the workspace work inside.
+
+Run outside the sandbox every command that:
+
+- reads another process's `/proc/<pid>` or looks for a server's pid;
+- uses ssh, or rsync over it, as `fetch` and `clock_offset` do;
+- calls docker or a server's port, unless the sandbox lets it through: what
+  `docker exec` starts is already outside;
+- uses a GPU.
+
+Ask for each such command through the harness's own approval, saying what
+the command does. That approval does not replace the consent an intrusion
+needs. Never ask the user to turn the sandbox off for the session. When the
+approval is refused or nobody can give it, stop that step and name the
+command: a process, device or host missing inside the sandbox says nothing
+about the deployment, so never report it as a measurement.
+
+dsh gives each sandboxed command its own empty `/tmp`, so keep intermediate
+files under `<run_dir>`.
+
 ## Clocks
 
 Timelines from different hosts are compared only after
