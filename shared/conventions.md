@@ -130,8 +130,8 @@ Run these outside the sandbox:
 | in Codex, every `$HV` command that reads a trace (`analyze`, `card`, `verdict`, `query`, `compare`, `capacity`, `sessions` and the like) and `tools/accept.py l1` on a run with a host view | trace_processor answers on a 127.0.0.1 port, so they fail |
 | L2's `l2_window.py` | it calls the server's port and reads its `/proc` |
 | `fetch` and `clock_offset` for another host, and any other ssh or rsync | no connection |
-| a request to a server or a Prometheus, in Codex also docker | no connection |
-| anything that reads another process's `/proc/<pid>` | the process looks absent |
+| in Codex, docker and a request to a server or a Prometheus | no connection |
+| anything else that reads another process's `/proc/<pid>`, lists processes or signals one, such as L3's `kill -- -<pgid>` of an overdue run | the process looks absent, and a signal never reaches it: the run keeps its GPUs |
 | L3's engine, rocprofv3 and repro runs, and anything else on a GPU | no GPU |
 | an install, a download, or a write outside the workspace, such as to the tool cache or a `<run_dir>` elsewhere | the write is refused |
 | in dsh, copying an input that lies under `/tmp` into `<run_dir>` | the input looks absent |

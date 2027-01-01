@@ -63,7 +63,8 @@ Codex and dsh run commands in a sandbox that hides host processes and GPUs,
 breaks ssh and refuses writes outside the workspace. Recording on a
 deployment, opening a profiler window, L3's runs and installs therefore ask
 you to approve commands outside it. In Codex so does analysing a host-view
-recording, which needs a local port.
+recording, which needs a local port. What `docker exec` starts in a container
+is outside the sandbox already and is not asked about again.
 
 ### Where the tools run
 
