@@ -3441,8 +3441,9 @@ them is out of scope.
 - Paths: each SKILL.md resolves symlinks in `<skill-dir>`, because
   `../../shared` (D2) simplified through a link names a directory that does
   not exist.
-- Sandbox: `shared/conventions.md` (Sandboxed shells) lists the commands that
-  run outside it, each approved on its own. Rejected: detection in the
+- Sandbox: `shared/conventions.md` (Sandboxed shells) names the commands that
+  run outside it, each approved on its own, because a command does not show
+  that it reads `/proc` or opens a port. Rejected: detection in the
   scripts, since a container's private PID namespace looks the same.
 - Descriptions are at most 500 characters, where dsh cuts them in its
   catalog, and say when to use the skill early. `tests/tools/test_plugin.py`

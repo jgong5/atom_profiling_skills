@@ -118,26 +118,38 @@ shared file system the runtime is written through the same prefix
 
 Codex and DeepSeek Harness (dsh) run shell commands in a sandbox by default,
 and other harnesses can. Inside it the host's processes and `/dev/kfd` are
-missing and ssh fails; Codex also blocks the network and docker. Reading
-files, analysing a run and writing `<run_dir>` in the workspace work inside.
+missing, ssh fails, and only the workspace is writable. Codex also blocks
+docker and every port, 127.0.0.1 included. dsh gives each command its own
+empty `/tmp`.
 
-Run outside the sandbox every command that:
+Run these outside the sandbox:
 
-- reads another process's `/proc/<pid>` or looks for a server's pid;
-- uses ssh, or rsync over it, as `fetch` and `clock_offset` do;
-- calls docker or a server's port, unless the sandbox lets it through: what
-  `docker exec` starts is already outside;
-- uses a GPU.
+| Command | Inside the sandbox |
+|---|---|
+| L1's `$HV init --discover`, `record`, `status` and `stop` | they look processes up in `/proc`: `status` calls a live recorder not running, and `stop` then tears the recording down beside it |
+| in Codex, every `$HV` command that reads a trace (`analyze`, `card`, `verdict`, `query`, `compare`, `capacity`, `sessions` and the like) and `tools/accept.py l1` on a run with a host view | trace_processor answers on a 127.0.0.1 port, so they fail |
+| L2's `l2_window.py` | it calls the server's port and reads its `/proc` |
+| `fetch` and `clock_offset` for another host, and any other ssh or rsync | no connection |
+| a request to a server or a Prometheus, in Codex also docker | no connection |
+| anything that reads another process's `/proc/<pid>` | the process looks absent |
+| L3's engine, rocprofv3 and repro runs, and anything else on a GPU | no GPU |
+| an install, a download, or a write outside the workspace, such as to the tool cache or a `<run_dir>` elsewhere | the write is refused |
+| in dsh, copying an input that lies under `/tmp` into `<run_dir>` | the input looks absent |
 
-Ask for each such command through the harness's own approval, saying what
-the command does. That approval does not replace the consent an intrusion
-needs. Never ask the user to turn the sandbox off for the session. When the
-approval is refused or nobody can give it, stop that step and name the
-command: a process, device or host missing inside the sandbox says nothing
-about the deployment, so never report it as a measurement.
+The rest works inside: reading files, `l1_report.py`, `l1_timeline.py`,
+`l2_steps.py`, `overview.py` and the other checks.
 
-dsh gives each sandboxed command its own empty `/tmp`, so keep intermediate
-files under `<run_dir>`.
+What `docker exec` starts runs outside the sandbox already, so once the
+sandbox lets `docker exec` through, or the user approves it, the command in
+the container needs no approval of its own.
+
+Ask for each command through the harness's own approval, saying what it
+does. That approval does not replace the consent an intrusion needs. Never
+ask the user to turn the sandbox off for the session. When the approval is
+refused or nobody can give it, stop that step and name the command: a
+process, device, file or host missing inside the sandbox says nothing about
+the deployment, so never report it as a measurement. Keep intermediate files
+under `<run_dir>`, not `/tmp`.
 
 ## Clocks
 

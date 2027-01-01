@@ -3,8 +3,8 @@
 A plugin for Claude Code, Codex and DeepSeek Harness (dsh), `atom-profiling`,
 with four skills: three profile an [ATOM](https://github.com/ROCm/ATOM)
 deployment on AMD GPUs one layer at a time, and a fourth puts chosen runs of
-those layers on one HTML page. Each layer reads native tool outputs and writes findings whose closing JSON block
-is what the next layer reads.
+those layers on one HTML page. Each layer reads native tool outputs and writes
+findings whose closing JSON block is what the next layer reads.
 
 | Skill | Layer | Answers |
 |---|---|---|
@@ -35,12 +35,10 @@ codex plugin add atom-profiling@atom-profiling-skills
 
 Name a skill in full, such as `$atom-profiling:atom-serving-profile`. By
 default Codex shows the model each skill's name without its description, so a
-skill may not start by itself; to show descriptions, set this in
-`~/.codex/config.toml`:
+skill may not start by itself. To show descriptions:
 
-```toml
-[features]
-omit_skill_descriptions = false
+```
+codex features disable omit_skill_descriptions
 ```
 
 Update with `codex plugin marketplace upgrade atom-profiling-skills`.
@@ -61,9 +59,11 @@ the clone.
 
 ### Sandboxes
 
-Codex and dsh run commands in a sandbox that hides host processes and GPUs and
-breaks ssh. Recording on a deployment, opening a profiler window and L3's runs
-therefore ask you to approve commands outside it; analysing files does not.
+Codex and dsh run commands in a sandbox that hides host processes and GPUs,
+breaks ssh and refuses writes outside the workspace. Recording on a
+deployment, opening a profiler window, L3's runs and installs therefore ask
+you to approve commands outside it. In Codex so does analysing a host-view
+recording, which needs a local port.
 
 ### Where the tools run
 

@@ -157,7 +157,10 @@ waited for a CPU", the finding all 20 runs with the read raised, from all
    restarts the servers with it; L1 never does. Recording stops only by
    relaunching without it: drains have no size cap. Watch the disk rows
    the recording's pre-check prints.
-5. **Record.** Start, in the background, with its output in a log:
+5. **Record.** In a harness that sandboxes commands, run `$HV` outside the
+   sandbox where the conventions say so (Sandboxed shells): `$HV stop` inside
+   it can damage a live recording. Start, in the background, with its output
+   in a log:
    `$HV record <run_dir> --spec spec.toml --aiperf-dir <dir> --confirm`.
    It installs the runtime, runs the pre-check (a refused row stops it
    before any observer), starts the observers and waits for AIPerf. Tell
