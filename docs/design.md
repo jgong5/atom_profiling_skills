@@ -3422,3 +3422,29 @@ are tasks of their own.
 | A6 gate | T7; D107; K1-K5 |
 | B1 MoE | T6; D106; K9 |
 | B2 FlyDSL-checkout row | T5; D103; K8 |
+
+## Codex and dsh (#252)
+
+[#252](https://github.com/jgong5/atom_profiling_skills/issues/252) lets Codex and DeepSeek Harness (dsh) users run the four skills.
+One copy of each skill serves every harness. Developing this repository from
+them is out of scope.
+
+**D108. Other harnesses.**
+
+- Install: Codex reads `.claude-plugin/marketplace.json` (D1). dsh has no
+  marketplace; its users link `skills/*` into `~/.dsh/skills`. Basis:
+  measured with Codex 0.180.0; reference: jgong5/skills `README.md`.
+  Rejected: a `.codex-plugin/plugin.json`, a second copy of the version and
+  description that Codex generates itself; a dsh bundle, a package tied to
+  interfaces dsh still changes; dsh's `customSkillDirs`, which is set per
+  profile and replaces any value an earlier layer set.
+- Paths: each SKILL.md resolves symlinks in `<skill-dir>`, because
+  `../../shared` (D2) simplified through a link names a directory that does
+  not exist.
+- Sandbox: `shared/conventions.md` (Sandboxed shells) names the commands that
+  run outside it, each approved on its own, because a command does not show
+  that it reads `/proc` or opens a port. Rejected: detection in the
+  scripts, since a container's private PID namespace looks the same.
+- Descriptions are at most 500 characters, where dsh cuts them in its
+  catalog, and say when to use the skill early. `tests/tools/test_plugin.py`
+  checks the length.

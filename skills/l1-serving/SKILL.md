@@ -1,6 +1,6 @@
 ---
 name: atom-serving-profile
-description: "Explain where serving time goes in an ATOM deployment on AMD GPUs (L1): TTFT split, ITL against batch size, throughput, anomaly windows and whether the forward pass dominates, from both ends of serving with an epoch-aligned Perfetto timeline: the client side from AIPerf's records, the server side from its host view. The host view's default mode records out of process over the AIPerf phase: ATOM's /metrics, per-process CPU, GPU clocks, node telemetry, the P->D hand-off hold, the Mooncake Store; its span mode, opt-in, adds phase spans, GC pauses, P->D sends and engine tracepoints. With a bottleneck card, a verdict on whether the run is bound by GPU compute alone, run-vs-run compare and point analyses. Use when asked why an ATOM server is slow, where latency goes, to profile serving end to end, or for dispatch, PP stage, pd-send, GIL, GC or slow-node questions. Observes only; starts no service."
+description: "Explain where serving time goes in an ATOM deployment on AMD GPUs (L1). Use when asked why an ATOM server is slow, where latency goes, to profile serving end to end or compare two runs, or about dispatch, PP stages, pd-send, the Mooncake Store, GIL, GC or a slow node. Reads AIPerf's records and a host view recorded over the AIPerf phase; gives a TTFT split, ITL against batch size, anomaly windows, a bottleneck card, a GPU-bound verdict and a Perfetto timeline. Observes only; starts no service."
 ---
 
 # atom-serving-profile
@@ -24,7 +24,8 @@ A past run has no host view: its server side is only the report-data,
 server logs or OTLP span export the user has.
 
 `<skill-dir>` is this skill's own directory: `${CLAUDE_PLUGIN_ROOT}/skills/l1-serving`
-if that exists, otherwise the directory this file was read from. Read
+if that exists, otherwise the directory this file was read from, with
+symlinks resolved (`realpath`), since `../..` has to reach this repository. Read
 `<skill-dir>/../../shared/conventions.md` first: it fixes the run directory,
 the findings file and its handoff block, how ATOM is located, remote inputs,
 clocks, dependencies and timeline naming for every layer.
@@ -156,7 +157,10 @@ waited for a CPU", the finding all 20 runs with the read raised, from all
    restarts the servers with it; L1 never does. Recording stops only by
    relaunching without it: drains have no size cap. Watch the disk rows
    the recording's pre-check prints.
-5. **Record.** Start, in the background, with its output in a log:
+5. **Record.** In a harness that sandboxes commands, run `$HV` outside the
+   sandbox where the conventions say so (Sandboxed shells): `$HV stop` inside
+   it can damage a live recording. Start, in the background, with its output
+   in a log:
    `$HV record <run_dir> --spec spec.toml --aiperf-dir <dir> --confirm`.
    It installs the runtime, runs the pre-check (a refused row stops it
    before any observer), starts the observers and waits for AIPerf. Tell

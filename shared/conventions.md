@@ -114,6 +114,43 @@ batch-mode ssh `fetch` uses. Without a
 shared file system the runtime is written through the same prefix
 (`install_file`) and the results come back as a tar stream on stdout.
 
+## Sandboxed shells
+
+Codex and DeepSeek Harness (dsh) run shell commands in a sandbox by default,
+and other harnesses can. Inside it the host's processes and `/dev/kfd` are
+missing, ssh fails, and only the workspace is writable. Codex also blocks
+docker and every port, 127.0.0.1 included. dsh gives each command its own
+empty `/tmp`.
+
+Run these outside the sandbox:
+
+| Command | Inside the sandbox |
+|---|---|
+| L1's `$HV init --discover`, `record`, `status` and `stop` | they look processes up in `/proc`: `status` calls a live recorder not running, and `stop` then tears the recording down beside it |
+| in Codex, every `$HV` command that reads a trace (`analyze`, `card`, `verdict`, `query`, `compare`, `capacity`, `sessions` and the like) and `tools/accept.py l1` on a run with a host view | trace_processor answers on a 127.0.0.1 port, so they fail |
+| L2's `l2_window.py` | it calls the server's port and reads its `/proc` |
+| `fetch` and `clock_offset` for another host, and any other ssh or rsync | no connection |
+| in Codex, docker and a request to a server or a Prometheus | no connection |
+| anything else that reads another process's `/proc/<pid>`, lists processes or signals one, such as L3's `kill -- -<pgid>` of an overdue run | the process looks absent, and a signal never reaches it: the run keeps its GPUs |
+| L3's engine, rocprofv3 and repro runs, and anything else on a GPU | no GPU |
+| an install, a download, or a write outside the workspace, such as to the tool cache or a `<run_dir>` elsewhere | the write is refused |
+| in dsh, copying an input that lies under `/tmp` into `<run_dir>` | the input looks absent |
+
+The rest works inside: reading files, `l1_report.py`, `l1_timeline.py`,
+`l2_steps.py`, `overview.py` and the other checks.
+
+What `docker exec` starts runs outside the sandbox already, so once the
+sandbox lets `docker exec` through, or the user approves it, the command in
+the container needs no approval of its own.
+
+Ask for each command through the harness's own approval, saying what it
+does. That approval does not replace the consent an intrusion needs. Never
+ask the user to turn the sandbox off for the session. When the approval is
+refused or nobody can give it, stop that step and name the command: a
+process, device, file or host missing inside the sandbox says nothing about
+the deployment, so never report it as a measurement. Keep intermediate files
+under `<run_dir>`, not `/tmp`.
+
 ## Clocks
 
 Timelines from different hosts are compared only after

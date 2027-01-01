@@ -8,7 +8,8 @@ description: "Break down one ATOM forward step across ranks on AMD GPUs (L2): a 
 Layer 2 of the ATOM profiling skills: forward-step analysis over per-rank kineto traces, handing the kernel-pipeline layer one kernel with its grid, block and shapes.
 
 `<skill-dir>` is this skill's own directory: `${CLAUDE_PLUGIN_ROOT}/skills/l2-forward-step`
-if that exists, otherwise the directory this file was read from. Read
+if that exists, otherwise the directory this file was read from, with
+symlinks resolved (`realpath`), since `../..` has to reach this repository. Read
 `<skill-dir>/../../shared/conventions.md` first: it fixes the run directory,
 the findings file and its handoff block, how ATOM is located, remote inputs,
 clocks, dependencies and timeline naming for every layer.

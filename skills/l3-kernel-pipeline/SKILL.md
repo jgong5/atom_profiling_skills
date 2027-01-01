@@ -8,7 +8,8 @@ description: "Explain why one GPU kernel in an ATOM model is slow on AMD Instinc
 Layer 3 of the ATOM profiling skills: kernel-pipeline analysis, the only layer that launches processes.
 
 `<skill-dir>` is this skill's own directory: `${CLAUDE_PLUGIN_ROOT}/skills/l3-kernel-pipeline`
-if that exists, otherwise the directory this file was read from. Read
+if that exists, otherwise the directory this file was read from, with
+symlinks resolved (`realpath`), since `../..` has to reach this repository. Read
 `<skill-dir>/../../shared/conventions.md` first: it fixes the run directory,
 the findings file and its handoff block, how ATOM is located, remote inputs,
 clocks, dependencies and timeline naming for every layer.

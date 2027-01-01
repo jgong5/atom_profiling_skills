@@ -9,9 +9,10 @@ Puts the run directories the layer skills wrote on one page that opens
 offline in any browser.
 
 `<skill-dir>` is this skill's own directory: `${CLAUDE_PLUGIN_ROOT}/skills/overview`
-if that exists, otherwise the directory this file was read from. `<repo>` is
-`<skill-dir>/../..`; `<repo>/shared/conventions.md` describes a run
-directory and its findings block.
+if that exists, otherwise the directory this file was read from, with
+symlinks resolved (`realpath`), since `../..` has to reach this repository.
+`<repo>` is `<skill-dir>/../..`; `<repo>/shared/conventions.md` describes a
+run directory and its findings block.
 
 ## Which runs
 
